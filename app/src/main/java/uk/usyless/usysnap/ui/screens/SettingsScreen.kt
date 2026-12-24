@@ -53,6 +53,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import uk.usyless.usysnap.R
+import uk.usyless.usysnap.ai.EmbeddingRunner
 import uk.usyless.usysnap.ai.InspectedModelInfo
 import uk.usyless.usysnap.ai.ModelDownloadOption
 import uk.usyless.usysnap.ai.ModelSlot
@@ -89,6 +90,7 @@ fun SettingsScreen(
     onSelectGemmaBackend: (AcceleratorBackend) -> Unit,
     onSelectEmbeddingBackend: (AcceleratorBackend) -> Unit,
     onChangeTranscriptionLanguage: (String) -> Unit,
+    onToggleDeleteOriginalAfterImport: (Boolean) -> Unit,
     onPurgeAiIndex: () -> Unit,
     onSelectAudioSource: (AudioSourceOption) -> Unit,
     onSelectSampleRate: (SampleRateOption) -> Unit,
@@ -255,6 +257,35 @@ fun SettingsScreen(
                                 label = { Text(lang) },
                             )
                         }
+                    }
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 12.dp),
+                        ) {
+                            Text(
+                                text = "Delete original after import",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Text(
+                                text = "Removes the picked .litertlm from Downloads once verified in app storage so it doesn't use double space.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Switch(
+                            checked = settings.deleteOriginalModelAfterImport,
+                            onCheckedChange = onToggleDeleteOriginalAfterImport,
+                        )
                     }
 
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
@@ -976,7 +1007,13 @@ private fun ModelSlotConfigBlock(
                             append(" · Error: ${inspectedInfo.error}")
                         } else {
                             append(" · ${inspectedInfo.modalitiesSummary}")
-                            inspectedInfo.embeddingDimension?.let { append(" · ${it}d") }
+                            inspectedInfo.embeddingDimension?.let { rawDim ->
+                                if (slot == ModelSlot.EMBEDDING && rawDim > EmbeddingRunner.MRL_EMBEDDING_DIM) {
+                                    append(" · ${rawDim}d → ${EmbeddingRunner.MRL_EMBEDDING_DIM}d MRL")
+                                } else {
+                                    append(" · ${rawDim}d")
+                                }
+                            }
                             if (slot == ModelSlot.EMBEDDING) {
                                 append(
                                     if (inspectedInfo.supportsVision) {
@@ -1054,9 +1091,9 @@ private fun ModelSlotConfigBlock(
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
 
-        // Download links on Hugging Face
+        // Direct 1-tap download links on Hugging Face (zero INTERNET permission needed)
         Text(
-            text = "Download Links (opens browser):",
+            text = "1-Tap Direct Download (opens browser):",
             style = MaterialTheme.typography.labelMedium,
             color = MaterialTheme.colorScheme.primary,
         )
@@ -1070,7 +1107,7 @@ private fun ModelSlotConfigBlock(
                         .clickable { onOpenUrl(opt.url) },
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        modifier = Modifier.padding(start = 12.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
@@ -1092,11 +1129,16 @@ private fun ModelSlotConfigBlock(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
-                        Icon(
-                            painter = painterResource(R.drawable.ic_open_in_new),
-                            contentDescription = "Open download page",
-                            modifier = Modifier.size(16.dp),
-                        )
+                        IconButton(
+                            onClick = { onOpenUrl(opt.repoUrl) },
+                            modifier = Modifier.size(36.dp),
+                        ) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_open_in_new),
+                                contentDescription = "Open Hugging Face repo",
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
                     }
                 }
             }

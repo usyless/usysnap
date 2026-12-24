@@ -15,24 +15,25 @@ Inspired by the logcat mechanism in [snapkey-mapper](https://github.com/Damien-l
 ## Key Features & Architecture
 
 ### 1. Offline Mind Timeline & Gallery (LiteRT-LM + Gemma 4 E4B + EmbeddingGemma 2)
-- **User-supplied `.litertlm` models**: UsySnap has no network permissions; **Settings → On-Device AI Models** links directly to the official Hugging Face `litert-community` pages and lets you import `.litertlm` files via the system picker or drop them zero-copy into `Android/data/uk.usyless.usysnap/files/models/`.
+- **User-supplied `.litertlm` models**: UsySnap has no network permissions; **Settings → On-Device AI Models** provides 1-tap direct `.litertlm` download links (opening your browser) plus Hugging Face repo links, lets you import via the system picker with an optional **Delete original after import** toggle, or drop files zero-copy into `Android/data/uk.usyless.usysnap/files/models/`.
 - **Gemma 4 E4B multimodal indexing**:
   - Voice notes (WAV 32f/24/16-bit or AAC M4A) are decoded to 16 kHz mono WAV, split into ≤ 30-second silence-aware chunks, and transcribed with the official Gemma 4 ASR prompt, followed by structured title/summary/tag/signal extraction.
-  - Screenshots are analyzed with Gemma 4 vision for OCR text, visual context, summary, tags, dates/times, locations, and action items.
-- **EmbeddingGemma 2 (Text or Text + Vision)**:
+  - Screenshots are scaled to a ~1.3M pixel OCR budget (preserving Find X9 Pro's tall aspect ratio) and analyzed with Gemma 4 vision for OCR text, visual context, summary, tags, dates/times, locations, and action items.
+- **EmbeddingGemma 2 (Text or Text + Vision) with 256d MRL**:
+  - Vectors are truncated from 768d to **256 dimensions via Matryoshka Representation Learning (MRL)** (`EmbeddingOptions(normalize = true, outputSize = 256)`) with float32 L2 re-normalization, cutting vector storage and search RAM by 3× with minimal quality loss.
   - Automatically inspects the loaded `.litertlm` bundle via `ModelInfo`:
     - **Text-only (`270M`)**: embeds timestamped transcript and screenshot OCR/description chunks using `title: ... | text: ...`.
-    - **Text + Vision (`440M` / `740M`)**: embeds **both** the text chunks **and** the screenshot pixels directly into the shared vector space so visual concepts match text queries too.
+    - **Text + Vision (`440M` / `740M`)**: embeds **both** the text chunks **and** the screenshot pixels (scaled to EmbeddingGemma 2's ~645K pixel / 280 soft-token budget) directly into the shared vector space so visual concepts match text queries too.
   - Changing either model automatically purges the AI index, embeddings, and suggestions to be recreated cleanly.
 - **Manual-only indexing & post-index suggestions**:
   - Nothing runs in the background — indexing is toggled manually from the top of the **Timeline** tab.
   - At the end of an indexing run, Gemma 4 generates concise **Mind Space Suggestions** at the top of the Timeline (to-dos, upcoming dates/times, ideas, and places mentioned in recent captures).
 - **Time-aware smart search bar**:
-  - Automatically decides between **instant ranked results** (EmbeddingGemma 2 semantic similarity + SQLite FTS4 + temporal window & recency weighting) and **structured Gemma 4 Mind Space answers** (answer, key points, dates/times, locations, and clickable source captures — never calling into external apps), with manual `Auto` / `Results` / `Ask Gemma` overrides.
+  - Automatically decides between **instant ranked results** (EmbeddingGemma 2 semantic similarity + bundled SQLite **FTS5** weighted `bm25()` with Porter stemming + temporal window & recency weighting) and **structured Gemma 4 Mind Space answers** (answer, key points, dates/times, locations, and clickable source captures — never calling into external apps), with manual `Auto` / `Results` / `Ask Gemma` overrides.
 - **Timeline & Gallery UX**:
-  - Date-grouped timeline list + 2-column gallery grid toggle backed by WAL-mode SQLite + FTS4 + binary Float32 vector chunks and a bounded in-memory thumbnail cache.
+  - Date-grouped timeline list + 2-column gallery grid toggle backed by standalone bundled WAL-mode SQLite (`androidx.sqlite:sqlite-bundled`, `arm64-v8a` only) + **FTS5** + 256d binary Float32 vector chunks and a bounded in-memory thumbnail cache that evicts automatically when the UI backgrounds.
   - **Long-press multi-selection** for batch sharing or deletion.
-  - Screenshot removal supports both **Remove from Timeline (Keep File)** and **Move File to Recycling Bin** (`MediaStore.createTrashRequest`).
+  - Screenshot removal supports both **Remove from Timeline (Keep File)** and **Move File to Recycling Bin** (`MediaStore.createTrashRequest`), and screenshots deleted or trashed outside UsySnap are automatically pruned on app open/resume and before indexing via a single batched MediaStore check (< 3 ms, zero background polling).
 
 ### 2. Isolated `:ai` Process & Strict Memory Reclamation
 - **Never loads both models at once & never runs queries in parallel**: All inference is serialized through a single mutex; Gemma 4 E4B and EmbeddingGemma 2 are strictly mutually exclusive in RAM.

@@ -1,7 +1,11 @@
 package uk.usyless.usysnap.data
 
+import android.Manifest
+import android.content.ContentUris
 import android.content.Context
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.provider.MediaStore
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -10,6 +14,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import uk.usyless.usysnap.ui.ThumbnailLoader
 import java.io.File
 import java.time.Instant
 import java.time.ZoneId
@@ -41,21 +46,119 @@ class TimelineRepository(
     suspend fun load() = withContext(Dispatchers.IO) {
         mutex.withLock {
             val loaded = database.getAllItems()
-            // Clean up voice notes whose audio file was externally removed
-            val valid = mutableListOf<TimelineItem>()
+            val removedIds = ArrayList<String>()
+            val surviving = ArrayList<TimelineItem>(loaded.size)
+
+            // 1. Prune voice notes whose internal audio file was removed
             for (item in loaded) {
                 if (item.isVoiceNote) {
                     val fileName = item.audioFileName
                     if (fileName == null || !File(recordingsDir, fileName).exists()) {
-                        database.deleteItem(item.id)
+                        removedIds.add(item.id)
                         continue
                     }
                 }
-                valid.add(item)
+                surviving.add(item)
             }
+
+            // 2. Prune screenshots deleted or moved to system Recycling Bin in MediaStore
+            val missingShotIds = findDeletedScreenshotIds(surviving)
+            val valid = if (missingShotIds.isEmpty()) {
+                surviving
+            } else {
+                val filtered = ArrayList<TimelineItem>(surviving.size)
+                for (item in surviving) {
+                    if (item.id in missingShotIds) {
+                        item.thumbFileName?.let { File(thumbsDir, it).delete() }
+                        ThumbnailLoader.evict(item.id)
+                        removedIds.add(item.id)
+                    } else {
+                        filtered.add(item)
+                    }
+                }
+                filtered
+            }
+
+            if (removedIds.isNotEmpty()) {
+                database.deleteItems(removedIds)
+            }
+
             _items.value = valid
             _suggestions.value = database.getActiveSuggestions()
         }
+    }
+
+    /**
+     * Performs a fast batched MediaStore lookup (typically < 3 ms) to detect screenshots that
+     * were deleted or trashed outside UsySnap. Never prunes if `READ_MEDIA_IMAGES` is missing
+     * or if the MediaStore query fails.
+     */
+    private fun findDeletedScreenshotIds(items: List<TimelineItem>): Set<String> {
+        if (context.checkSelfPermission(Manifest.permission.READ_MEDIA_IMAGES) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            return emptySet()
+        }
+
+        val mediaEntries = ArrayList<Pair<TimelineItem, Long>>()
+        for (item in items) {
+            if (!item.isScreenshot) continue
+            val uriStr = item.mediaUri ?: continue
+            val mediaId = runCatching {
+                val uri = Uri.parse(uriStr)
+                if (uri.scheme == "content" && uri.authority == MediaStore.AUTHORITY) {
+                    ContentUris.parseId(uri)
+                } else {
+                    -1L
+                }
+            }.getOrDefault(-1L)
+            if (mediaId >= 0L) {
+                mediaEntries.add(item to mediaId)
+            }
+        }
+        if (mediaEntries.isEmpty()) return emptySet()
+
+        val liveMediaIds = HashSet<Long>(mediaEntries.size)
+        val distinctIds = mediaEntries.map { it.second }.distinct()
+
+        for (batch in distinctIds.chunked(MEDIASTORE_BATCH_SIZE)) {
+            val placeholders = batch.joinToString(",") { "?" }
+            val selection = "${MediaStore.Images.Media._ID} IN ($placeholders)"
+            val args = Array(batch.size) { idx -> batch[idx].toString() }
+            val projection = arrayOf(
+                MediaStore.Images.Media._ID,
+                MediaStore.Images.Media.IS_TRASHED,
+            )
+            val queriedOk = runCatching {
+                context.contentResolver.query(
+                    MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                    projection,
+                    selection,
+                    args,
+                    null,
+                )?.use { cursor ->
+                    val idCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
+                    val trashedCol = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.IS_TRASHED)
+                    while (cursor.moveToNext()) {
+                        if (cursor.getInt(trashedCol) == 0) {
+                            liveMediaIds.add(cursor.getLong(idCol))
+                        }
+                    }
+                    true
+                } ?: false
+            }.getOrDefault(false)
+
+            // Abort pruning if MediaStore is temporarily unavailable to avoid false deletions
+            if (!queriedOk) return emptySet()
+        }
+
+        val missingIds = HashSet<String>()
+        for ((item, mediaId) in mediaEntries) {
+            if (mediaId !in liveMediaIds) {
+                missingIds.add(item.id)
+            }
+        }
+        return missingIds
     }
 
     fun createRecordingFile(fileName: String): File = File(recordingsDir, fileName)
@@ -279,6 +382,7 @@ class TimelineRepository(
     }
 
     companion object {
+        private const val MEDIASTORE_BATCH_SIZE = 400
         private val TITLE_STAMP_FORMAT: DateTimeFormatter = DateTimeFormatter.ofPattern("MMM d, HH:mm")
     }
 }

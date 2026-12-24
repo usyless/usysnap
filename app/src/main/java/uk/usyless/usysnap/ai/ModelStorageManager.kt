@@ -2,6 +2,7 @@ package uk.usyless.usysnap.ai
 
 import android.content.Context
 import android.net.Uri
+import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import com.google.ai.edge.litertlm.BackendType
 import com.google.ai.edge.litertlm.Modality
@@ -23,6 +24,7 @@ data class ModelDownloadOption(
     val title: String,
     val subtitle: String,
     val url: String,
+    val repoUrl: String,
 )
 
 data class InspectedModelInfo(
@@ -154,6 +156,34 @@ class ModelStorageManager(private val context: Context) {
 
     fun validateForSlot(slot: ModelSlot, info: InspectedModelInfo): String? = validateSlot(slot, info)
 
+    /**
+     * Deletes the user-picked source document (e.g. from `Downloads/`) after a successful import
+     * if the underlying document provider advertises [DocumentsContract.Document.FLAG_SUPPORTS_DELETE].
+     */
+    suspend fun deleteOriginalDocumentIfSupported(uri: Uri): Boolean = withContext(Dispatchers.IO) {
+        if (!DocumentsContract.isDocumentUri(context, uri)) return@withContext false
+        val supportsDelete = runCatching {
+            context.contentResolver.query(
+                uri,
+                arrayOf(DocumentsContract.Document.COLUMN_FLAGS),
+                null,
+                null,
+                null,
+            )?.use { cursor ->
+                if (cursor.moveToFirst() && !cursor.isNull(0)) {
+                    (cursor.getInt(0) and DocumentsContract.Document.FLAG_SUPPORTS_DELETE) != 0
+                } else {
+                    false
+                }
+            } ?: false
+        }.getOrDefault(false)
+
+        if (!supportsDelete) return@withContext false
+        runCatching {
+            DocumentsContract.deleteDocument(context.contentResolver, uri)
+        }.getOrDefault(false)
+    }
+
     suspend fun inspectModelPath(path: String?): InspectedModelInfo? = withContext(Dispatchers.IO) {
         if (path.isNullOrBlank()) return@withContext null
         val file = File(path)
@@ -274,26 +304,30 @@ class ModelStorageManager(private val context: Context) {
         val GEMMA_DOWNLOAD_LINKS: List<ModelDownloadOption> = listOf(
             ModelDownloadOption(
                 title = "Gemma 4 E4B (LiteRT-LM)",
-                subtitle = "Multimodal audio + vision + text (~3.65 GB, GPU/CPU)",
-                url = "https://huggingface.co/litert-community/gemma-4-E4B-it-litert-lm",
+                subtitle = "Direct .litertlm · Multimodal audio + vision + text (~3.65 GB)",
+                url = "https://huggingface.co/litert-community/gemma-4-E4B-it-litert-lm/resolve/main/gemma-4-E4B-it.litertlm?download=true",
+                repoUrl = "https://huggingface.co/litert-community/gemma-4-E4B-it-litert-lm",
             ),
         )
 
         val EMBEDDING_DOWNLOAD_LINKS: List<ModelDownloadOption> = listOf(
             ModelDownloadOption(
-                title = "EmbeddingGemma 2 Text 270M (Recommended)",
-                subtitle = "Fastest & lightest text embeddings (~230 MB, GPU/CPU)",
-                url = "https://huggingface.co/litert-community/embeddinggemma-2-text-270m-litert-lm",
+                title = "EmbeddingGemma 2 Text + Vision 440M (Recommended)",
+                subtitle = "Direct .litertlm · Multimodal text & screenshot embeddings (~517 MB)",
+                url = "https://huggingface.co/litert-community/embeddinggemma-2-text-vision-440m-litert-lm/resolve/main/embeddinggemma-2-text-vision-440m.litertlm?download=true",
+                repoUrl = "https://huggingface.co/litert-community/embeddinggemma-2-text-vision-440m-litert-lm",
             ),
             ModelDownloadOption(
-                title = "EmbeddingGemma 2 Text + Vision 440M",
-                subtitle = "Multimodal text & screenshot embeddings (~517 MB)",
-                url = "https://huggingface.co/litert-community/embeddinggemma-2-text-vision-440m-litert-lm",
+                title = "EmbeddingGemma 2 Text 270M",
+                subtitle = "Direct .litertlm · Fastest & lightest text-only embeddings (~230 MB)",
+                url = "https://huggingface.co/litert-community/embeddinggemma-2-text-270m-litert-lm/resolve/main/embeddinggemma-2-text-270m.litertlm?download=true",
+                repoUrl = "https://huggingface.co/litert-community/embeddinggemma-2-text-270m-litert-lm",
             ),
             ModelDownloadOption(
                 title = "EmbeddingGemma 2 Multimodal 740M",
-                subtitle = "Full multimodal unified vector space (~614 MB)",
-                url = "https://huggingface.co/litert-community/embeddinggemma-2-740m-litert-lm",
+                subtitle = "Direct .litertlm · Full multimodal unified vector space (~614 MB)",
+                url = "https://huggingface.co/litert-community/embeddinggemma-2-740m-litert-lm/resolve/main/embeddinggemma-2-740m.litertlm?download=true",
+                repoUrl = "https://huggingface.co/litert-community/embeddinggemma-2-740m-litert-lm",
             ),
         )
     }

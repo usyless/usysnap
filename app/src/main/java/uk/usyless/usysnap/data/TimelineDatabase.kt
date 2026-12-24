@@ -1,222 +1,274 @@
 package uk.usyless.usysnap.data
 
-import android.content.ContentValues
 import android.content.Context
-import android.database.Cursor
-import android.database.sqlite.SQLiteDatabase
-import android.database.sqlite.SQLiteOpenHelper
+import androidx.sqlite.SQLiteConnection
+import androidx.sqlite.SQLiteStatement
+import androidx.sqlite.driver.bundled.BundledSQLiteDriver
+import androidx.sqlite.execSQL
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
 /**
- * Scalable SQLite + FTS5 local database for UsySnap's Mind-Timeline.
+ * Standalone bundled SQLite + native FTS5 database for UsySnap's Mind-Timeline.
  *
- * Uses WAL mode and raw binary Float32 BLOBs for vector chunks so thousands of entries
- * and embeddings load and scan in milliseconds without annotation-processor bloat.
+ * Uses `androidx.sqlite:sqlite-bundled` (`BundledSQLiteDriver`) directly—zero Room/KSP codegen
+ * overhead—with WAL mode, `busy_timeout = 5000` for safe multi-process access with `:ai`,
+ * FTS5 (`porter unicode61` + `bm25()` weighted ranking), and binary Float32 BLOB vector chunks.
  */
-class TimelineDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null, DB_VERSION) {
+class TimelineDatabase private constructor(
+    private val dbPath: String,
+) : AutoCloseable {
+
+    constructor(context: Context) : this(
+        context.getDatabasePath(DB_NAME).apply { parentFile?.mkdirs() }.absolutePath,
+    )
+
+    private val driver = BundledSQLiteDriver()
+    private val dbLock = Any()
+    private var connection: SQLiteConnection? = null
 
     private val json = Json {
         ignoreUnknownKeys = true
         encodeDefaults = true
     }
 
-    init {
-        setWriteAheadLoggingEnabled(true)
+    private fun ensureConnectionLocked(): SQLiteConnection {
+        connection?.let { return it }
+        val conn = driver.open(dbPath)
+        try {
+            conn.execSQL("PRAGMA busy_timeout = 5000")
+            conn.execSQL("PRAGMA journal_mode = WAL")
+            conn.execSQL("PRAGMA synchronous = NORMAL")
+            conn.execSQL("PRAGMA foreign_keys = ON")
+
+            val currentVersion = conn.prepare("PRAGMA user_version").use { stmt ->
+                if (stmt.step()) stmt.getLong(0).toInt() else 0
+            }
+            if (currentVersion < DB_VERSION) {
+                recreateSchemaLocked(conn)
+            }
+            connection = conn
+            return conn
+        } catch (t: Throwable) {
+            try {
+                conn.close()
+            } catch (_: Throwable) {}
+            throw t
+        }
     }
 
-    override fun onConfigure(db: SQLiteDatabase) {
-        super.onConfigure(db)
-        db.setForeignKeyConstraintsEnabled(true)
-        db.rawQuery("PRAGMA busy_timeout = 5000", null).close()
+    private fun recreateSchemaLocked(conn: SQLiteConnection) {
+        inWriteTransactionLocked(conn) {
+            // Pre-release clean recreate (upgrades from legacy platform SQLite FTS4 -> bundled FTS5)
+            conn.execSQL("DROP TABLE IF EXISTS timeline_suggestions")
+            conn.execSQL("DROP TABLE IF EXISTS timeline_fts")
+            conn.execSQL("DROP TABLE IF EXISTS timeline_chunks")
+            conn.execSQL("DROP TABLE IF EXISTS timeline_items")
+
+            conn.execSQL(
+                """
+                CREATE TABLE timeline_items (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    type TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    is_default_title INTEGER NOT NULL DEFAULT 1,
+                    created_at_ms INTEGER NOT NULL,
+                    updated_at_ms INTEGER NOT NULL,
+                    audio_file_name TEXT,
+                    duration_ms INTEGER NOT NULL DEFAULT 0,
+                    file_size_bytes INTEGER NOT NULL DEFAULT 0,
+                    audio_meta_json TEXT,
+                    media_uri TEXT,
+                    thumb_file_name TEXT,
+                    image_width INTEGER NOT NULL DEFAULT 0,
+                    image_height INTEGER NOT NULL DEFAULT 0,
+                    content_text TEXT,
+                    summary TEXT,
+                    tags_json TEXT NOT NULL DEFAULT '[]',
+                    signals_json TEXT NOT NULL DEFAULT '{}',
+                    processing_status TEXT NOT NULL DEFAULT 'NONE',
+                    processing_error TEXT,
+                    llm_model_sig TEXT,
+                    embed_model_sig TEXT
+                )
+                """.trimIndent(),
+            )
+            conn.execSQL("CREATE INDEX idx_timeline_created ON timeline_items(created_at_ms DESC)")
+            conn.execSQL("CREATE INDEX idx_timeline_status ON timeline_items(processing_status)")
+            conn.execSQL("CREATE INDEX idx_timeline_media_uri ON timeline_items(media_uri)")
+
+            conn.execSQL(
+                """
+                CREATE TABLE timeline_chunks (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    item_id TEXT NOT NULL,
+                    chunk_index INTEGER NOT NULL,
+                    chunk_text TEXT NOT NULL,
+                    embedding_blob BLOB NOT NULL,
+                    embedding_dim INTEGER NOT NULL,
+                    model_sig TEXT NOT NULL,
+                    FOREIGN KEY(item_id) REFERENCES timeline_items(id) ON DELETE CASCADE
+                )
+                """.trimIndent(),
+            )
+            conn.execSQL("CREATE INDEX idx_chunks_item ON timeline_chunks(item_id)")
+            conn.execSQL("CREATE INDEX idx_chunks_model ON timeline_chunks(model_sig)")
+
+            conn.execSQL(
+                """
+                CREATE VIRTUAL TABLE timeline_fts USING fts5(
+                    item_id UNINDEXED,
+                    title,
+                    content_text,
+                    summary,
+                    tags_text,
+                    tokenize='porter unicode61 remove_diacritics 2',
+                    prefix='2 3'
+                )
+                """.trimIndent(),
+            )
+
+            conn.execSQL(
+                """
+                CREATE TABLE timeline_suggestions (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    category TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    detail TEXT NOT NULL,
+                    time_hint TEXT,
+                    location_hint TEXT,
+                    source_item_ids_json TEXT NOT NULL DEFAULT '[]',
+                    created_at_ms INTEGER NOT NULL,
+                    dismissed INTEGER NOT NULL DEFAULT 0
+                )
+                """.trimIndent(),
+            )
+            conn.execSQL("CREATE INDEX idx_suggestions_created ON timeline_suggestions(created_at_ms DESC)")
+            conn.execSQL("PRAGMA user_version = $DB_VERSION")
+        }
     }
 
-    override fun onCreate(db: SQLiteDatabase) {
-        db.execSQL(
-            """
-            CREATE TABLE timeline_items (
-                id TEXT PRIMARY KEY NOT NULL,
-                type TEXT NOT NULL,
-                title TEXT NOT NULL,
-                is_default_title INTEGER NOT NULL DEFAULT 1,
-                created_at_ms INTEGER NOT NULL,
-                updated_at_ms INTEGER NOT NULL,
-                audio_file_name TEXT,
-                duration_ms INTEGER NOT NULL DEFAULT 0,
-                file_size_bytes INTEGER NOT NULL DEFAULT 0,
-                audio_meta_json TEXT,
-                media_uri TEXT,
-                thumb_file_name TEXT,
-                image_width INTEGER NOT NULL DEFAULT 0,
-                image_height INTEGER NOT NULL DEFAULT 0,
-                content_text TEXT,
-                summary TEXT,
-                tags_json TEXT NOT NULL DEFAULT '[]',
-                signals_json TEXT NOT NULL DEFAULT '{}',
-                processing_status TEXT NOT NULL DEFAULT 'NONE',
-                processing_error TEXT,
-                llm_model_sig TEXT,
-                embed_model_sig TEXT
-            )
-            """.trimIndent(),
-        )
-        db.execSQL("CREATE INDEX idx_timeline_created ON timeline_items(created_at_ms DESC)")
-        db.execSQL("CREATE INDEX idx_timeline_status ON timeline_items(processing_status)")
-        db.execSQL("CREATE INDEX idx_timeline_media_uri ON timeline_items(media_uri)")
-
-        db.execSQL(
-            """
-            CREATE TABLE timeline_chunks (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                item_id TEXT NOT NULL,
-                chunk_index INTEGER NOT NULL,
-                chunk_text TEXT NOT NULL,
-                embedding_blob BLOB NOT NULL,
-                embedding_dim INTEGER NOT NULL,
-                model_sig TEXT NOT NULL,
-                FOREIGN KEY(item_id) REFERENCES timeline_items(id) ON DELETE CASCADE
-            )
-            """.trimIndent(),
-        )
-        db.execSQL("CREATE INDEX idx_chunks_item ON timeline_chunks(item_id)")
-        db.execSQL("CREATE INDEX idx_chunks_model ON timeline_chunks(model_sig)")
-
-        db.execSQL(
-            """
-            CREATE VIRTUAL TABLE timeline_fts USING fts4(
-                item_id,
-                title,
-                content_text,
-                summary,
-                tags_text,
-                notindexed=item_id,
-                tokenize=unicode61
-            )
-            """.trimIndent(),
-        )
-
-        db.execSQL(
-            """
-            CREATE TABLE timeline_suggestions (
-                id TEXT PRIMARY KEY NOT NULL,
-                category TEXT NOT NULL,
-                title TEXT NOT NULL,
-                detail TEXT NOT NULL,
-                time_hint TEXT,
-                location_hint TEXT,
-                source_item_ids_json TEXT NOT NULL DEFAULT '[]',
-                created_at_ms INTEGER NOT NULL,
-                dismissed INTEGER NOT NULL DEFAULT 0
-            )
-            """.trimIndent(),
-        )
-        db.execSQL("CREATE INDEX idx_suggestions_created ON timeline_suggestions(created_at_ms DESC)")
+    private inline fun <T> withDb(block: (SQLiteConnection) -> T): T = synchronized(dbLock) {
+        block(ensureConnectionLocked())
     }
 
-    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        // Pre-release: clean recreate on schema bump
-        db.execSQL("DROP TABLE IF EXISTS timeline_suggestions")
-        db.execSQL("DROP TABLE IF EXISTS timeline_fts")
-        db.execSQL("DROP TABLE IF EXISTS timeline_chunks")
-        db.execSQL("DROP TABLE IF EXISTS timeline_items")
-        onCreate(db)
+    private inline fun <T> inWriteTransactionLocked(
+        conn: SQLiteConnection,
+        block: () -> T,
+    ): T {
+        conn.execSQL("BEGIN IMMEDIATE")
+        try {
+            val result = block()
+            conn.execSQL("COMMIT")
+            return result
+        } catch (t: Throwable) {
+            try {
+                conn.execSQL("ROLLBACK")
+            } catch (_: Throwable) {}
+            throw t
+        }
     }
 
-    fun getAllItems(): List<TimelineItem> {
-        val db = readableDatabase
+    override fun close() = synchronized(dbLock) {
+        try {
+            connection?.close()
+        } catch (_: Throwable) {}
+        connection = null
+    }
+
+    fun getAllItems(): List<TimelineItem> = withDb { conn ->
         val result = ArrayList<TimelineItem>()
-        db.query(
-            "timeline_items",
-            null,
-            null,
-            null,
-            null,
-            null,
-            "created_at_ms DESC",
-        ).use { cursor ->
-            while (cursor.moveToNext()) {
-                result.add(cursor.toTimelineItem())
+        conn.prepare("$SELECT_ALL_ITEMS_SQL ORDER BY created_at_ms DESC").use { stmt ->
+            while (stmt.step()) {
+                result.add(stmt.toTimelineItem())
             }
         }
-        return result
+        result
     }
 
-    fun getItemById(id: String): TimelineItem? {
-        val db = readableDatabase
-        db.query(
-            "timeline_items",
-            null,
-            "id = ?",
-            arrayOf(id),
-            null,
-            null,
-            null,
-            "1",
-        ).use { cursor ->
-            return if (cursor.moveToFirst()) cursor.toTimelineItem() else null
+    fun getItemById(id: String): TimelineItem? = withDb { conn ->
+        getItemByIdLocked(conn, id)
+    }
+
+    private fun getItemByIdLocked(conn: SQLiteConnection, id: String): TimelineItem? {
+        return conn.prepare("$SELECT_ALL_ITEMS_SQL WHERE id = ? LIMIT 1").use { stmt ->
+            stmt.bindText(1, id)
+            if (stmt.step()) stmt.toTimelineItem() else null
         }
     }
 
-    fun hasMediaUri(mediaUri: String): Boolean {
-        val db = readableDatabase
-        db.rawQuery(
-            "SELECT 1 FROM timeline_items WHERE media_uri = ? LIMIT 1",
-            arrayOf(mediaUri),
-        ).use { cursor ->
-            return cursor.moveToFirst()
+    fun hasMediaUri(mediaUri: String): Boolean = withDb { conn ->
+        conn.prepare("SELECT 1 FROM timeline_items WHERE media_uri = ? LIMIT 1").use { stmt ->
+            stmt.bindText(1, mediaUri)
+            stmt.step()
         }
     }
 
-    fun upsertItem(item: TimelineItem) {
-        val db = writableDatabase
-        db.beginTransaction()
-        try {
-            db.insertWithOnConflict(
-                "timeline_items",
-                null,
-                item.toContentValues(),
-                SQLiteDatabase.CONFLICT_REPLACE,
+    fun upsertItem(item: TimelineItem) = withDb { conn ->
+        inWriteTransactionLocked(conn) {
+            conn.prepare(UPSERT_ITEM_SQL).use { stmt ->
+                stmt.bindText(1, item.id)
+                stmt.bindText(2, item.type.name)
+                stmt.bindText(3, item.title)
+                stmt.bindLong(4, if (item.isDefaultTitle) 1L else 0L)
+                stmt.bindLong(5, item.createdAtEpochMs)
+                stmt.bindLong(6, item.updatedAtEpochMs)
+                stmt.bindTextOrNull(7, item.audioFileName)
+                stmt.bindLong(8, item.durationMs)
+                stmt.bindLong(9, item.fileSizeBytes)
+                stmt.bindTextOrNull(10, item.audioMeta?.let { json.encodeToString(it) })
+                stmt.bindTextOrNull(11, item.mediaUri)
+                stmt.bindTextOrNull(12, item.thumbFileName)
+                stmt.bindLong(13, item.imageWidth.toLong())
+                stmt.bindLong(14, item.imageHeight.toLong())
+                stmt.bindTextOrNull(15, item.contentText)
+                stmt.bindTextOrNull(16, item.summary)
+                stmt.bindText(17, json.encodeToString(item.tags))
+                stmt.bindText(18, json.encodeToString(item.signals))
+                stmt.bindText(19, item.processingStatus.name)
+                stmt.bindTextOrNull(20, item.processingError)
+                stmt.bindTextOrNull(21, item.llmModelSignature)
+                stmt.bindTextOrNull(22, item.embedModelSignature)
+                stmt.step()
+            }
+            syncFtsLocked(conn, item)
+        }
+    }
+
+    fun renameItem(id: String, newTitle: String) = withDb { conn ->
+        inWriteTransactionLocked(conn) {
+            val existing = getItemByIdLocked(conn, id) ?: return@inWriteTransactionLocked
+            val updated = existing.copy(
+                title = newTitle,
+                isDefaultTitle = false,
+                updatedAtEpochMs = System.currentTimeMillis(),
             )
-            syncFtsLocked(db, item)
-            db.setTransactionSuccessful()
-        } finally {
-            db.endTransaction()
-        }
-    }
-
-    fun renameItem(id: String, newTitle: String) {
-        val db = writableDatabase
-        val existing = getItemById(id) ?: return
-        val updated = existing.copy(
-            title = newTitle,
-            isDefaultTitle = false,
-            updatedAtEpochMs = System.currentTimeMillis(),
-        )
-        db.beginTransaction()
-        try {
-            val cv = ContentValues().apply {
-                put("title", updated.title)
-                put("is_default_title", 0)
-                put("updated_at_ms", updated.updatedAtEpochMs)
+            conn.prepare(
+                "UPDATE timeline_items SET title = ?, is_default_title = 0, updated_at_ms = ? WHERE id = ?",
+            ).use { stmt ->
+                stmt.bindText(1, updated.title)
+                stmt.bindLong(2, updated.updatedAtEpochMs)
+                stmt.bindText(3, id)
+                stmt.step()
             }
-            db.update("timeline_items", cv, "id = ?", arrayOf(id))
-            syncFtsLocked(db, updated)
-            db.setTransactionSuccessful()
-        } finally {
-            db.endTransaction()
+            syncFtsLocked(conn, updated)
         }
     }
 
-    fun updateProcessingStatus(id: String, status: ProcessingStatus, error: String? = null) {
-        val db = writableDatabase
-        val cv = ContentValues().apply {
-            put("processing_status", status.name)
-            put("processing_error", error)
-            put("updated_at_ms", System.currentTimeMillis())
+    fun updateProcessingStatus(id: String, status: ProcessingStatus, error: String? = null) = withDb { conn ->
+        inWriteTransactionLocked(conn) {
+            conn.prepare(
+                "UPDATE timeline_items SET processing_status = ?, processing_error = ?, updated_at_ms = ? WHERE id = ?",
+            ).use { stmt ->
+                stmt.bindText(1, status.name)
+                stmt.bindTextOrNull(2, error)
+                stmt.bindLong(3, System.currentTimeMillis())
+                stmt.bindText(4, id)
+                stmt.step()
+            }
         }
-        db.update("timeline_items", cv, "id = ?", arrayOf(id))
     }
 
     fun saveLlmExtraction(
@@ -228,43 +280,52 @@ class TimelineDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, nu
         signals: ExtractedSignals,
         llmModelSignature: String,
         status: ProcessingStatus,
-    ) {
-        val db = writableDatabase
-        val existing = getItemById(id) ?: return
-        val resolvedTitle = if (existing.isDefaultTitle && !newTitle.isNullOrBlank()) {
-            newTitle.trim()
-        } else {
-            existing.title
-        }
-        val updated = existing.copy(
-            title = resolvedTitle,
-            contentText = contentText,
-            summary = summary,
-            tags = tags,
-            signals = signals,
-            llmModelSignature = llmModelSignature,
-            processingStatus = status,
-            processingError = null,
-            updatedAtEpochMs = System.currentTimeMillis(),
-        )
-        db.beginTransaction()
-        try {
-            val cv = ContentValues().apply {
-                put("title", updated.title)
-                put("content_text", updated.contentText)
-                put("summary", updated.summary)
-                put("tags_json", json.encodeToString(updated.tags))
-                put("signals_json", json.encodeToString(updated.signals))
-                put("llm_model_sig", updated.llmModelSignature)
-                put("processing_status", updated.processingStatus.name)
-                putNull("processing_error")
-                put("updated_at_ms", updated.updatedAtEpochMs)
+    ) = withDb { conn ->
+        inWriteTransactionLocked(conn) {
+            val existing = getItemByIdLocked(conn, id) ?: return@inWriteTransactionLocked
+            val resolvedTitle = if (existing.isDefaultTitle && !newTitle.isNullOrBlank()) {
+                newTitle.trim()
+            } else {
+                existing.title
             }
-            db.update("timeline_items", cv, "id = ?", arrayOf(id))
-            syncFtsLocked(db, updated)
-            db.setTransactionSuccessful()
-        } finally {
-            db.endTransaction()
+            val updated = existing.copy(
+                title = resolvedTitle,
+                contentText = contentText,
+                summary = summary,
+                tags = tags,
+                signals = signals,
+                llmModelSignature = llmModelSignature,
+                processingStatus = status,
+                processingError = null,
+                updatedAtEpochMs = System.currentTimeMillis(),
+            )
+            conn.prepare(
+                """
+                UPDATE timeline_items
+                SET title = ?,
+                    content_text = ?,
+                    summary = ?,
+                    tags_json = ?,
+                    signals_json = ?,
+                    llm_model_sig = ?,
+                    processing_status = ?,
+                    processing_error = NULL,
+                    updated_at_ms = ?
+                WHERE id = ?
+                """.trimIndent(),
+            ).use { stmt ->
+                stmt.bindText(1, updated.title)
+                stmt.bindTextOrNull(2, updated.contentText)
+                stmt.bindTextOrNull(3, updated.summary)
+                stmt.bindText(4, json.encodeToString(updated.tags))
+                stmt.bindText(5, json.encodeToString(updated.signals))
+                stmt.bindTextOrNull(6, updated.llmModelSignature)
+                stmt.bindText(7, updated.processingStatus.name)
+                stmt.bindLong(8, updated.updatedAtEpochMs)
+                stmt.bindText(9, id)
+                stmt.step()
+            }
+            syncFtsLocked(conn, updated)
         }
     }
 
@@ -272,112 +333,130 @@ class TimelineDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, nu
         itemId: String,
         chunks: List<TimelineChunk>,
         embedModelSignature: String,
-    ) {
-        val db = writableDatabase
-        db.beginTransaction()
-        try {
-            db.delete("timeline_chunks", "item_id = ?", arrayOf(itemId))
-            for (chunk in chunks) {
-                val cv = ContentValues().apply {
-                    put("item_id", itemId)
-                    put("chunk_index", chunk.chunkIndex)
-                    put("chunk_text", chunk.chunkText)
-                    put("embedding_blob", encodeFloatArray(chunk.embedding))
-                    put("embedding_dim", chunk.embedding.size)
-                    put("model_sig", embedModelSignature)
+    ) = withDb { conn ->
+        inWriteTransactionLocked(conn) {
+            conn.prepare("DELETE FROM timeline_chunks WHERE item_id = ?").use { stmt ->
+                stmt.bindText(1, itemId)
+                stmt.step()
+            }
+            conn.prepare(
+                """
+                INSERT INTO timeline_chunks (item_id, chunk_index, chunk_text, embedding_blob, embedding_dim, model_sig)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """.trimIndent(),
+            ).use { stmt ->
+                for (chunk in chunks) {
+                    stmt.reset()
+                    stmt.clearBindings()
+                    stmt.bindText(1, itemId)
+                    stmt.bindLong(2, chunk.chunkIndex.toLong())
+                    stmt.bindText(3, chunk.chunkText)
+                    stmt.bindBlob(4, encodeFloatArray(chunk.embedding))
+                    stmt.bindLong(5, chunk.embedding.size.toLong())
+                    stmt.bindText(6, embedModelSignature)
+                    stmt.step()
                 }
-                db.insert("timeline_chunks", null, cv)
             }
-            val itemCv = ContentValues().apply {
-                put("embed_model_sig", embedModelSignature)
-                put("processing_status", ProcessingStatus.COMPLETED.name)
-                putNull("processing_error")
-                put("updated_at_ms", System.currentTimeMillis())
+            conn.prepare(
+                """
+                UPDATE timeline_items
+                SET embed_model_sig = ?,
+                    processing_status = ?,
+                    processing_error = NULL,
+                    updated_at_ms = ?
+                WHERE id = ?
+                """.trimIndent(),
+            ).use { stmt ->
+                stmt.bindText(1, embedModelSignature)
+                stmt.bindText(2, ProcessingStatus.COMPLETED.name)
+                stmt.bindLong(3, System.currentTimeMillis())
+                stmt.bindText(4, itemId)
+                stmt.step()
             }
-            db.update("timeline_items", itemCv, "id = ?", arrayOf(itemId))
-            db.setTransactionSuccessful()
-        } finally {
-            db.endTransaction()
         }
     }
 
-    fun loadAllChunks(expectedModelSignature: String? = null): List<StoredChunkSummary> {
-        val db = readableDatabase
+    fun loadAllChunks(expectedModelSignature: String? = null): List<StoredChunkSummary> = withDb { conn ->
         val result = ArrayList<StoredChunkSummary>()
-        val selection = if (expectedModelSignature != null) "model_sig = ?" else null
-        val args = if (expectedModelSignature != null) arrayOf(expectedModelSignature) else null
-        db.query(
-            "timeline_chunks",
-            arrayOf("item_id", "chunk_index", "chunk_text", "embedding_blob"),
-            selection,
-            args,
-            null,
-            null,
-            null,
-        ).use { cursor ->
-            while (cursor.moveToNext()) {
-                val itemId = cursor.getString(0)
-                val chunkIndex = cursor.getInt(1)
-                val text = cursor.getString(2)
-                val blob = cursor.getBlob(3)
+        val sql = if (expectedModelSignature != null) {
+            "SELECT item_id, chunk_index, chunk_text, embedding_blob FROM timeline_chunks WHERE model_sig = ?"
+        } else {
+            "SELECT item_id, chunk_index, chunk_text, embedding_blob FROM timeline_chunks"
+        }
+        conn.prepare(sql).use { stmt ->
+            if (expectedModelSignature != null) {
+                stmt.bindText(1, expectedModelSignature)
+            }
+            while (stmt.step()) {
+                val itemId = stmt.getText(0)
+                val chunkIndex = stmt.getLong(1).toInt()
+                val text = stmt.getText(2)
+                val blob = stmt.getBlob(3)
                 val vector = decodeFloatArray(blob)
                 if (vector.isNotEmpty()) {
                     result.add(StoredChunkSummary(itemId, chunkIndex, text, vector))
                 }
             }
         }
-        return result
+        result
     }
 
-    fun searchFts(queryText: String, limit: Int = 50): Map<String, Double> {
-        val tokens = queryText
-            .lowercase()
-            .split(Regex("[^\\p{L}\\p{N}]+"))
-            .filter { it.length >= 2 }
-            .distinct()
-            .take(8)
-        if (tokens.isEmpty()) return emptyMap()
-
-        // Prefix match each token with OR so natural language questions still match keywords
-        val matchExpr = tokens.joinToString(" OR ") { "$it*" }
-        val db = readableDatabase
+    /**
+     * Native FTS5 lexical search using weighted `bm25()` ranking across title (4.0), tags (3.0),
+     * summary (2.5), and full content/transcript (1.0), with Porter stemming & 2/3-char prefix index.
+     */
+    fun searchFts(queryText: String, limit: Int = 50): Map<String, Double> = withDb { conn ->
+        val matchExpr = buildFts5MatchQuery(queryText) ?: return@withDb emptyMap()
         val scores = LinkedHashMap<String, Double>()
         try {
-            db.rawQuery(
-                "SELECT item_id, title, content_text, summary, tags_text FROM timeline_fts WHERE timeline_fts MATCH ? LIMIT ?",
-                arrayOf(matchExpr, limit.toString()),
-            ).use { cursor ->
-                while (cursor.moveToNext()) {
-                    val itemId = cursor.getString(0)
-                    val titleLower = cursor.getString(1).orEmpty().lowercase()
-                    val contentLower = cursor.getString(2).orEmpty().lowercase()
-                    val summaryLower = cursor.getString(3).orEmpty().lowercase()
-                    val tagsLower = cursor.getString(4).orEmpty().lowercase()
-
-                    var score = 0.0
-                    for (tok in tokens) {
-                        if (titleLower.contains(tok)) score += 3.0
-                        if (tagsLower.contains(tok)) score += 2.5
-                        if (summaryLower.contains(tok)) score += 2.0
-                        if (contentLower.contains(tok)) score += 1.0
-                    }
-                    scores[itemId] = score.coerceAtLeast(0.5)
+            conn.prepare(
+                """
+                SELECT item_id, -bm25(timeline_fts, 0.0, 4.0, 1.0, 2.5, 3.0) AS rank
+                FROM timeline_fts
+                WHERE timeline_fts MATCH ?
+                ORDER BY bm25(timeline_fts, 0.0, 4.0, 1.0, 2.5, 3.0) ASC
+                LIMIT ?
+                """.trimIndent(),
+            ).use { stmt ->
+                stmt.bindText(1, matchExpr)
+                stmt.bindLong(2, limit.toLong())
+                while (stmt.step()) {
+                    val itemId = stmt.getText(0)
+                    val rank = stmt.getDouble(1).coerceAtLeast(0.01)
+                    scores[itemId] = rank
                 }
             }
         } catch (_: Exception) {}
-        return scores
+        scores
     }
 
-    fun deleteItem(id: String) {
-        val db = writableDatabase
-        db.beginTransaction()
-        try {
-            db.delete("timeline_chunks", "item_id = ?", arrayOf(id))
-            db.delete("timeline_fts", "item_id = ?", arrayOf(id))
-            db.delete("timeline_items", "id = ?", arrayOf(id))
-            db.setTransactionSuccessful()
-        } finally {
-            db.endTransaction()
+    fun deleteItem(id: String) = withDb { conn ->
+        inWriteTransactionLocked(conn) {
+            deleteItemLocked(conn, id)
+        }
+    }
+
+    fun deleteItems(ids: Collection<String>) = withDb { conn ->
+        if (ids.isEmpty()) return@withDb
+        inWriteTransactionLocked(conn) {
+            for (id in ids) {
+                deleteItemLocked(conn, id)
+            }
+        }
+    }
+
+    private fun deleteItemLocked(conn: SQLiteConnection, id: String) {
+        conn.prepare("DELETE FROM timeline_chunks WHERE item_id = ?").use { stmt ->
+            stmt.bindText(1, id)
+            stmt.step()
+        }
+        conn.prepare("DELETE FROM timeline_fts WHERE item_id = ?").use { stmt ->
+            stmt.bindText(1, id)
+            stmt.step()
+        }
+        conn.prepare("DELETE FROM timeline_items WHERE id = ?").use { stmt ->
+            stmt.bindText(1, id)
+            stmt.step()
         }
     }
 
@@ -385,43 +464,49 @@ class TimelineDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, nu
      * Purges all AI-derived content (transcripts/OCR, summaries, tags, signals, vector chunks,
      * and suggestions) so the entire timeline is cleanly re-indexed under a new model.
      */
-    fun purgeAllAiIndex() {
-        val db = writableDatabase
-        db.beginTransaction()
-        try {
-            db.delete("timeline_chunks", null, null)
-            db.delete("timeline_suggestions", null, null)
-            db.delete("timeline_fts", null, null)
+    fun purgeAllAiIndex() = withDb { conn ->
+        inWriteTransactionLocked(conn) {
+            conn.execSQL("DELETE FROM timeline_chunks")
+            conn.execSQL("DELETE FROM timeline_suggestions")
+            conn.execSQL("DELETE FROM timeline_fts")
 
-            val cv = ContentValues().apply {
-                putNull("content_text")
-                putNull("summary")
-                put("tags_json", "[]")
-                put("signals_json", "{}")
-                put("processing_status", ProcessingStatus.NONE.name)
-                putNull("processing_error")
-                putNull("llm_model_sig")
-                putNull("embed_model_sig")
-                put("updated_at_ms", System.currentTimeMillis())
+            conn.prepare(
+                """
+                UPDATE timeline_items
+                SET content_text = NULL,
+                    summary = NULL,
+                    tags_json = '[]',
+                    signals_json = '{}',
+                    processing_status = ?,
+                    processing_error = NULL,
+                    llm_model_sig = NULL,
+                    embed_model_sig = NULL,
+                    updated_at_ms = ?
+                """.trimIndent(),
+            ).use { stmt ->
+                stmt.bindText(1, ProcessingStatus.NONE.name)
+                stmt.bindLong(2, System.currentTimeMillis())
+                stmt.step()
             }
-            db.update("timeline_items", cv, null, null)
 
-            // Re-seed FTS with item titles so title search keeps working immediately
-            db.rawQuery("SELECT id, title FROM timeline_items", null).use { cursor ->
-                while (cursor.moveToNext()) {
-                    val ftsCv = ContentValues().apply {
-                        put("item_id", cursor.getString(0))
-                        put("title", cursor.getString(1))
-                        put("content_text", "")
-                        put("summary", "")
-                        put("tags_text", "")
-                    }
-                    db.insert("timeline_fts", null, ftsCv)
+            // Re-seed FTS5 with item titles so title search keeps working immediately
+            val titles = ArrayList<Pair<String, String>>()
+            conn.prepare("SELECT id, title FROM timeline_items").use { stmt ->
+                while (stmt.step()) {
+                    titles.add(stmt.getText(0) to stmt.getText(1))
                 }
             }
-            db.setTransactionSuccessful()
-        } finally {
-            db.endTransaction()
+            conn.prepare(
+                "INSERT INTO timeline_fts (item_id, title, content_text, summary, tags_text) VALUES (?, ?, '', '', '')",
+            ).use { stmt ->
+                for ((itemId, title) in titles) {
+                    stmt.reset()
+                    stmt.clearBindings()
+                    stmt.bindText(1, itemId)
+                    stmt.bindText(2, title)
+                    stmt.step()
+                }
+            }
         }
     }
 
@@ -429,186 +514,208 @@ class TimelineDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, nu
      * Purges only vector embeddings when only the embedding model changes, preserving
      * expensive Gemma 4 transcriptions & screenshot analyses.
      */
-    fun purgeEmbeddingsOnly() {
-        val db = writableDatabase
-        db.beginTransaction()
-        try {
-            db.delete("timeline_chunks", null, null)
-            val cv = ContentValues().apply {
-                putNull("embed_model_sig")
-                put("processing_status", ProcessingStatus.QUEUED.name)
-                putNull("processing_error")
-                put("updated_at_ms", System.currentTimeMillis())
+    fun purgeEmbeddingsOnly() = withDb { conn ->
+        inWriteTransactionLocked(conn) {
+            conn.execSQL("DELETE FROM timeline_chunks")
+            conn.prepare(
+                """
+                UPDATE timeline_items
+                SET embed_model_sig = NULL,
+                    processing_status = ?,
+                    processing_error = NULL,
+                    updated_at_ms = ?
+                WHERE content_text IS NOT NULL AND content_text != ''
+                """.trimIndent(),
+            ).use { stmt ->
+                stmt.bindText(1, ProcessingStatus.QUEUED.name)
+                stmt.bindLong(2, System.currentTimeMillis())
+                stmt.step()
             }
-            db.update(
-                "timeline_items",
-                cv,
-                "content_text IS NOT NULL AND content_text != ''",
-                null,
-            )
-            db.setTransactionSuccessful()
-        } finally {
-            db.endTransaction()
         }
     }
 
-    fun getActiveSuggestions(): List<TimelineSuggestion> {
-        val db = readableDatabase
+    fun getActiveSuggestions(): List<TimelineSuggestion> = withDb { conn ->
         val result = ArrayList<TimelineSuggestion>()
-        db.query(
-            "timeline_suggestions",
-            null,
-            "dismissed = 0",
-            null,
-            null,
-            null,
-            "created_at_ms DESC",
-        ).use { cursor ->
-            while (cursor.moveToNext()) {
-                val catName = cursor.getString(cursor.getColumnIndexOrThrow("category"))
+        conn.prepare(
+            """
+            SELECT id, category, title, detail, time_hint, location_hint, source_item_ids_json, created_at_ms, dismissed
+            FROM timeline_suggestions
+            WHERE dismissed = 0
+            ORDER BY created_at_ms DESC
+            """.trimIndent(),
+        ).use { stmt ->
+            while (stmt.step()) {
+                val catName = stmt.getText(1)
                 val category = runCatching { SuggestionCategory.valueOf(catName) }
                     .getOrDefault(SuggestionCategory.NOTE)
-                val sourcesJson = cursor.getString(cursor.getColumnIndexOrThrow("source_item_ids_json"))
+                val sourcesJson = stmt.getText(6)
                 val sources = runCatching { json.decodeFromString<List<String>>(sourcesJson) }
                     .getOrDefault(emptyList())
                 result.add(
                     TimelineSuggestion(
-                        id = cursor.getString(cursor.getColumnIndexOrThrow("id")),
+                        id = stmt.getText(0),
                         category = category,
-                        title = cursor.getString(cursor.getColumnIndexOrThrow("title")),
-                        detail = cursor.getString(cursor.getColumnIndexOrThrow("detail")),
-                        timeHint = cursor.getString(cursor.getColumnIndexOrThrow("time_hint")),
-                        locationHint = cursor.getString(cursor.getColumnIndexOrThrow("location_hint")),
+                        title = stmt.getText(2),
+                        detail = stmt.getText(3),
+                        timeHint = stmt.getTextOrNull(4),
+                        locationHint = stmt.getTextOrNull(5),
                         sourceItemIds = sources,
-                        createdAtEpochMs = cursor.getLong(cursor.getColumnIndexOrThrow("created_at_ms")),
-                        dismissed = cursor.getInt(cursor.getColumnIndexOrThrow("dismissed")) != 0,
+                        createdAtEpochMs = stmt.getLong(7),
+                        dismissed = stmt.getLong(8) != 0L,
                     ),
                 )
             }
         }
-        return result
+        result
     }
 
-    fun replaceSuggestions(suggestions: List<TimelineSuggestion>) {
-        val db = writableDatabase
-        db.beginTransaction()
-        try {
-            db.delete("timeline_suggestions", null, null)
-            for (s in suggestions) {
-                val cv = ContentValues().apply {
-                    put("id", s.id)
-                    put("category", s.category.name)
-                    put("title", s.title)
-                    put("detail", s.detail)
-                    put("time_hint", s.timeHint)
-                    put("location_hint", s.locationHint)
-                    put("source_item_ids_json", json.encodeToString(s.sourceItemIds))
-                    put("created_at_ms", s.createdAtEpochMs)
-                    put("dismissed", if (s.dismissed) 1 else 0)
+    fun replaceSuggestions(suggestions: List<TimelineSuggestion>) = withDb { conn ->
+        inWriteTransactionLocked(conn) {
+            conn.execSQL("DELETE FROM timeline_suggestions")
+            conn.prepare(
+                """
+                INSERT OR REPLACE INTO timeline_suggestions
+                    (id, category, title, detail, time_hint, location_hint, source_item_ids_json, created_at_ms, dismissed)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """.trimIndent(),
+            ).use { stmt ->
+                for (s in suggestions) {
+                    stmt.reset()
+                    stmt.clearBindings()
+                    stmt.bindText(1, s.id)
+                    stmt.bindText(2, s.category.name)
+                    stmt.bindText(3, s.title)
+                    stmt.bindText(4, s.detail)
+                    stmt.bindTextOrNull(5, s.timeHint)
+                    stmt.bindTextOrNull(6, s.locationHint)
+                    stmt.bindText(7, json.encodeToString(s.sourceItemIds))
+                    stmt.bindLong(8, s.createdAtEpochMs)
+                    stmt.bindLong(9, if (s.dismissed) 1L else 0L)
+                    stmt.step()
                 }
-                db.insertWithOnConflict(
-                    "timeline_suggestions",
-                    null,
-                    cv,
-                    SQLiteDatabase.CONFLICT_REPLACE,
-                )
             }
-            db.setTransactionSuccessful()
-        } finally {
-            db.endTransaction()
         }
     }
 
-    fun dismissSuggestion(id: String) {
-        val db = writableDatabase
-        val cv = ContentValues().apply { put("dismissed", 1) }
-        db.update("timeline_suggestions", cv, "id = ?", arrayOf(id))
-    }
-
-    private fun syncFtsLocked(db: SQLiteDatabase, item: TimelineItem) {
-        db.delete("timeline_fts", "item_id = ?", arrayOf(item.id))
-        val cv = ContentValues().apply {
-            put("item_id", item.id)
-            put("title", item.title)
-            put("content_text", item.contentText.orEmpty())
-            put("summary", item.summary.orEmpty())
-            put("tags_text", item.tags.joinToString(" "))
+    fun dismissSuggestion(id: String) = withDb { conn ->
+        inWriteTransactionLocked(conn) {
+            conn.prepare("UPDATE timeline_suggestions SET dismissed = 1 WHERE id = ?").use { stmt ->
+                stmt.bindText(1, id)
+                stmt.step()
+            }
         }
-        db.insert("timeline_fts", null, cv)
     }
 
-    private fun TimelineItem.toContentValues(): ContentValues = ContentValues().apply {
-        put("id", id)
-        put("type", type.name)
-        put("title", title)
-        put("is_default_title", if (isDefaultTitle) 1 else 0)
-        put("created_at_ms", createdAtEpochMs)
-        put("updated_at_ms", updatedAtEpochMs)
-        put("audio_file_name", audioFileName)
-        put("duration_ms", durationMs)
-        put("file_size_bytes", fileSizeBytes)
-        put("audio_meta_json", audioMeta?.let { json.encodeToString(it) })
-        put("media_uri", mediaUri)
-        put("thumb_file_name", thumbFileName)
-        put("image_width", imageWidth)
-        put("image_height", imageHeight)
-        put("content_text", contentText)
-        put("summary", summary)
-        put("tags_json", json.encodeToString(tags))
-        put("signals_json", json.encodeToString(signals))
-        put("processing_status", processingStatus.name)
-        put("processing_error", processingError)
-        put("llm_model_sig", llmModelSignature)
-        put("embed_model_sig", embedModelSignature)
+    private fun syncFtsLocked(conn: SQLiteConnection, item: TimelineItem) {
+        conn.prepare("DELETE FROM timeline_fts WHERE item_id = ?").use { stmt ->
+            stmt.bindText(1, item.id)
+            stmt.step()
+        }
+        conn.prepare(
+            """
+            INSERT INTO timeline_fts (item_id, title, content_text, summary, tags_text)
+            VALUES (?, ?, ?, ?, ?)
+            """.trimIndent(),
+        ).use { stmt ->
+            stmt.bindText(1, item.id)
+            stmt.bindText(2, item.title)
+            stmt.bindText(3, item.contentText.orEmpty())
+            stmt.bindText(4, item.summary.orEmpty())
+            stmt.bindText(5, item.tags.joinToString(" "))
+            stmt.step()
+        }
     }
 
-    private fun Cursor.toTimelineItem(): TimelineItem {
+    private fun SQLiteStatement.toTimelineItem(): TimelineItem {
         val type = runCatching {
-            TimelineItemType.valueOf(getString(getColumnIndexOrThrow("type")))
+            TimelineItemType.valueOf(getText(1))
         }.getOrDefault(TimelineItemType.VOICE_NOTE)
 
-        val audioMetaJson = getString(getColumnIndexOrThrow("audio_meta_json"))
+        val audioMetaJson = getTextOrNull(9)
         val audioMeta = audioMetaJson?.let {
             runCatching { json.decodeFromString<AudioMetadata>(it) }.getOrNull()
         }
-        val tagsJson = getString(getColumnIndexOrThrow("tags_json")).orEmpty()
+        val tagsJson = getText(16)
         val tags = runCatching { json.decodeFromString<List<String>>(tagsJson) }.getOrDefault(emptyList())
-        val signalsJson = getString(getColumnIndexOrThrow("signals_json")).orEmpty()
+        val signalsJson = getText(17)
         val signals = runCatching { json.decodeFromString<ExtractedSignals>(signalsJson) }
             .getOrDefault(ExtractedSignals())
         val status = runCatching {
-            ProcessingStatus.valueOf(getString(getColumnIndexOrThrow("processing_status")))
+            ProcessingStatus.valueOf(getText(18))
         }.getOrDefault(ProcessingStatus.NONE)
 
         return TimelineItem(
-            id = getString(getColumnIndexOrThrow("id")),
+            id = getText(0),
             type = type,
-            title = getString(getColumnIndexOrThrow("title")),
-            isDefaultTitle = getInt(getColumnIndexOrThrow("is_default_title")) != 0,
-            createdAtEpochMs = getLong(getColumnIndexOrThrow("created_at_ms")),
-            updatedAtEpochMs = getLong(getColumnIndexOrThrow("updated_at_ms")),
-            audioFileName = getString(getColumnIndexOrThrow("audio_file_name")),
-            durationMs = getLong(getColumnIndexOrThrow("duration_ms")),
-            fileSizeBytes = getLong(getColumnIndexOrThrow("file_size_bytes")),
+            title = getText(2),
+            isDefaultTitle = getLong(3) != 0L,
+            createdAtEpochMs = getLong(4),
+            updatedAtEpochMs = getLong(5),
+            audioFileName = getTextOrNull(6),
+            durationMs = getLong(7),
+            fileSizeBytes = getLong(8),
             audioMeta = audioMeta,
-            mediaUri = getString(getColumnIndexOrThrow("media_uri")),
-            thumbFileName = getString(getColumnIndexOrThrow("thumb_file_name")),
-            imageWidth = getInt(getColumnIndexOrThrow("image_width")),
-            imageHeight = getInt(getColumnIndexOrThrow("image_height")),
-            contentText = getString(getColumnIndexOrThrow("content_text")),
-            summary = getString(getColumnIndexOrThrow("summary")),
+            mediaUri = getTextOrNull(10),
+            thumbFileName = getTextOrNull(11),
+            imageWidth = getLong(12).toInt(),
+            imageHeight = getLong(13).toInt(),
+            contentText = getTextOrNull(14),
+            summary = getTextOrNull(15),
             tags = tags,
             signals = signals,
             processingStatus = status,
-            processingError = getString(getColumnIndexOrThrow("processing_error")),
-            llmModelSignature = getString(getColumnIndexOrThrow("llm_model_sig")),
-            embedModelSignature = getString(getColumnIndexOrThrow("embed_model_sig")),
+            processingError = getTextOrNull(19),
+            llmModelSignature = getTextOrNull(20),
+            embedModelSignature = getTextOrNull(21),
         )
     }
 
+    private fun SQLiteStatement.bindTextOrNull(index: Int, value: String?) {
+        if (value == null) bindNull(index) else bindText(index, value)
+    }
+
+    private fun SQLiteStatement.getTextOrNull(index: Int): String? =
+        if (isNull(index)) null else getText(index)
+
     companion object {
         private const val DB_NAME = "usysnap_timeline.db"
-        private const val DB_VERSION = 1
+        private const val DB_VERSION = 2
+
+        private const val SELECT_ALL_ITEMS_SQL = """
+            SELECT
+                id, type, title, is_default_title, created_at_ms, updated_at_ms,
+                audio_file_name, duration_ms, file_size_bytes, audio_meta_json,
+                media_uri, thumb_file_name, image_width, image_height,
+                content_text, summary, tags_json, signals_json,
+                processing_status, processing_error, llm_model_sig, embed_model_sig
+            FROM timeline_items
+        """
+
+        private const val UPSERT_ITEM_SQL = """
+            INSERT OR REPLACE INTO timeline_items (
+                id, type, title, is_default_title, created_at_ms, updated_at_ms,
+                audio_file_name, duration_ms, file_size_bytes, audio_meta_json,
+                media_uri, thumb_file_name, image_width, image_height,
+                content_text, summary, tags_json, signals_json,
+                processing_status, processing_error, llm_model_sig, embed_model_sig
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """
+
+        /**
+         * Builds a safe FTS5 `MATCH` expression from arbitrary user text.
+         * Quotes every alphanumeric token so FTS5 operators (`AND`, `OR`, `NOT`, `NEAR`) never
+         * cause syntax errors, and appends `*` for fast prefix matching.
+         */
+        internal fun buildFts5MatchQuery(queryText: String): String? {
+            val tokens = queryText
+                .lowercase()
+                .split(Regex("[^\\p{L}\\p{N}]+"))
+                .filter { it.length >= 2 }
+                .distinct()
+                .take(8)
+            if (tokens.isEmpty()) return null
+            return tokens.joinToString(" OR ") { "\"$it\"*" }
+        }
 
         fun encodeFloatArray(values: FloatArray): ByteArray {
             val buf = ByteBuffer.allocate(values.size * 4).order(ByteOrder.LITTLE_ENDIAN)

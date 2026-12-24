@@ -1,6 +1,7 @@
 package uk.usyless.usysnap
 
 import android.app.Application
+import android.content.ComponentCallbacks2
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -17,6 +18,7 @@ import uk.usyless.usysnap.data.TimelineRepository
 import uk.usyless.usysnap.data.VoiceNoteProcessor
 import uk.usyless.usysnap.snapkey.ScreenshotCaptureTracker
 import uk.usyless.usysnap.snapkey.SnapKeyListenerService
+import uk.usyless.usysnap.ui.ThumbnailLoader
 
 /**
  * Main-process dependency container.
@@ -57,6 +59,13 @@ class UsySnapApp : Application() {
         SnapKeyListenerService.ensureChannels(this)
         appScope.launch {
             container.timelineRepository.load()
+        }
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (!getProcessName().endsWith(":ai") && level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
+            ThumbnailLoader.clearAll()
         }
     }
 }

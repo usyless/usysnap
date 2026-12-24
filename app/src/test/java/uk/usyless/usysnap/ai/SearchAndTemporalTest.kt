@@ -97,4 +97,53 @@ class SearchAndTemporalTest {
         assertTrue("Expected multiple chunks, got ${chunks.size}", chunks.size >= 5)
         assertTrue(chunks.all { it.length <= 420 })
     }
+
+    @Test
+    fun mrlTruncationCuts768To256AndReNormalizesToUnitLength() {
+        val raw768 = FloatArray(768) { idx -> if (idx % 2 == 0) 2.5f else -1.5f }
+        val truncated = EmbeddingRunner.truncateAndL2Normalize(raw768, EmbeddingRunner.MRL_EMBEDDING_DIM)
+        assertEquals(256, truncated.size)
+        val selfDot = EmbeddingRunner.cosineSimilarity(truncated, truncated)
+        assertEquals(1.0f, selfDot, 0.0002f)
+    }
+
+    @Test
+    fun pixelBudgetScalingPreservesFindX9ProAspectRatioWithoutUpscaling() {
+        // Find X9 Pro native screenshot: 1272 x 2772
+        val (embedW, embedH) = TimelineIndexer.computePixelBudgetSize(
+            width = 1272,
+            height = 2772,
+            maxPixels = TimelineIndexer.EMBED_VISION_MAX_PIXELS,
+            maxEdgePx = TimelineIndexer.EMBED_VISION_MAX_EDGE_PX,
+        )
+        assertTrue("Expected width ~544, got $embedW", embedW in 538..550)
+        assertTrue("Expected height ~1186, got $embedH", embedH in 1175..1195)
+        assertTrue("Expected <= ~646k px", embedW.toLong() * embedH.toLong() <= 646_500L)
+
+        val (ocrW, ocrH) = TimelineIndexer.computePixelBudgetSize(
+            width = 1272,
+            height = 2772,
+            maxPixels = TimelineIndexer.LLM_VISION_MAX_PIXELS,
+            maxEdgePx = TimelineIndexer.LLM_VISION_MAX_EDGE_PX,
+        )
+        assertTrue("Expected crisp OCR width >= 760, got $ocrW", ocrW in 760..780)
+        assertEquals(1680, ocrH)
+
+        // Small image must never be upscaled
+        val (smallW, smallH) = TimelineIndexer.computePixelBudgetSize(
+            width = 400,
+            height = 600,
+            maxPixels = TimelineIndexer.EMBED_VISION_MAX_PIXELS,
+            maxEdgePx = TimelineIndexer.EMBED_VISION_MAX_EDGE_PX,
+        )
+        assertEquals(400, smallW)
+        assertEquals(600, smallH)
+    }
+
+    @Test
+    fun fts5MatchQueryQuotesReservedOperatorsAndPrefixesTokens() {
+        val expr = TimelineDatabase.buildFts5MatchQuery("not working OR near café")
+        assertEquals("\"not\"* OR \"working\"* OR \"or\"* OR \"near\"* OR \"café\"*", expr)
+        assertEquals(null, TimelineDatabase.buildFts5MatchQuery("a ! ?"))
+    }
 }

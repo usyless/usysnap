@@ -33,6 +33,8 @@ import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.UUID
+import kotlin.math.roundToInt
+import kotlin.math.sqrt
 
 enum class IndexingPhase(val label: String) {
     IDLE("Idle"),
@@ -167,6 +169,8 @@ class TimelineIndexer(
     ) {
         var extractedAny = false
         try {
+            // Re-sync with SQLite & prune any voice notes or system-deleted screenshots before indexing
+            repository.load()
             val allItems = repository.items.value
             val gemmaSig = settings.gemmaModelSignature.orEmpty()
             val embedSig = settings.embeddingModelSignature.orEmpty()
@@ -318,7 +322,12 @@ class TimelineIndexer(
                             // If the user loaded a vision-capable EmbeddingGemma 2 (e.g. 440M or 740M),
                             // also embed the actual screenshot pixels directly into the shared vector space!
                             if (item.isScreenshot && embedder.supportsVision) {
-                                val imgBytes = loadScreenshotJpegBytes(item)
+                                val imgBytes = loadScreenshotJpegBytes(
+                                    item = item,
+                                    maxPixels = EMBED_VISION_MAX_PIXELS,
+                                    maxEdgePx = EMBED_VISION_MAX_EDGE_PX,
+                                    jpegQuality = EMBED_VISION_JPEG_QUALITY,
+                                )
                                 if (imgBytes != null && imgBytes.isNotEmpty()) {
                                     currentCoroutineContext().ensureActive()
                                     val visualVec = embedder.embedImage(imgBytes)
@@ -493,8 +502,12 @@ class TimelineIndexer(
         settings: AppSettings,
         hasEmbeddingModel: Boolean,
     ) {
-        val imageBytes = loadScreenshotJpegBytes(item)
-            ?: error("Could not read screenshot image for ${item.title}")
+        val imageBytes = loadScreenshotJpegBytes(
+            item = item,
+            maxPixels = LLM_VISION_MAX_PIXELS,
+            maxEdgePx = LLM_VISION_MAX_EDGE_PX,
+            jpegQuality = LLM_VISION_JPEG_QUALITY,
+        ) ?: error("Original screenshot missing or unreadable for ${item.title}")
 
         val timestampLabel = FULL_TIME_FORMAT.format(
             Instant.ofEpochMilli(item.createdAtEpochMs).atZone(ZoneId.systemDefault()),
@@ -670,32 +683,38 @@ class TimelineIndexer(
         }
     }
 
-    private fun loadScreenshotJpegBytes(item: TimelineItem): ByteArray? {
-        val uriSource = item.mediaUri?.let { uriStr ->
-            runCatching { ImageDecoder.createSource(context.contentResolver, Uri.parse(uriStr)) }.getOrNull()
-        }
-        val fileSource = repository.thumbFileFor(item)?.let { file ->
-            runCatching { ImageDecoder.createSource(file) }.getOrNull()
-        }
-        val source = uriSource ?: fileSource ?: return null
+    private fun loadScreenshotJpegBytes(
+        item: TimelineItem,
+        maxPixels: Int,
+        maxEdgePx: Int,
+        jpegQuality: Int,
+    ): ByteArray? {
+        val source = if (!item.mediaUri.isNullOrBlank()) {
+            // Read directly from the original system MediaStore image; never silently fall back
+            // to a stale cached thumbnail if the user deleted the screenshot from Gallery.
+            runCatching { ImageDecoder.createSource(context.contentResolver, Uri.parse(item.mediaUri)) }.getOrNull()
+        } else {
+            repository.thumbFileFor(item)?.let { file ->
+                runCatching { ImageDecoder.createSource(file) }.getOrNull()
+            }
+        } ?: return null
 
         return runCatching {
             val bitmap = ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
                 decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
-                val w = info.size.width
-                val h = info.size.height
-                val longest = maxOf(w, h)
-                if (longest > MAX_VISION_EDGE_PX) {
-                    val scale = MAX_VISION_EDGE_PX.toFloat() / longest.toFloat()
-                    decoder.setTargetSize(
-                        (w * scale).toInt().coerceAtLeast(1),
-                        (h * scale).toInt().coerceAtLeast(1),
-                    )
+                val (targetW, targetH) = computePixelBudgetSize(
+                    width = info.size.width,
+                    height = info.size.height,
+                    maxPixels = maxPixels,
+                    maxEdgePx = maxEdgePx,
+                )
+                if (targetW != info.size.width || targetH != info.size.height) {
+                    decoder.setTargetSize(targetW, targetH)
                 }
             }
             try {
                 ByteArrayOutputStream().use { out ->
-                    bitmap.compress(Bitmap.CompressFormat.JPEG, 86, out)
+                    bitmap.compress(Bitmap.CompressFormat.JPEG, jpegQuality, out)
                     out.toByteArray()
                 }
             } finally {
@@ -708,8 +727,47 @@ class TimelineIndexer(
 
     companion object {
         private const val TAG = "TimelineIndexer"
-        private const val MAX_VISION_EDGE_PX = 1024
+
+        // Gemma 4 E4B screenshot OCR budget: ~1.3M pixels keeps small UI text crisp on 1272x2772 screenshots (~771x1680)
+        internal const val LLM_VISION_MAX_PIXELS = 1_300_000
+        internal const val LLM_VISION_MAX_EDGE_PX = 1680
+        private const val LLM_VISION_JPEG_QUALITY = 92
+
+        // EmbeddingGemma 2 native 280-soft-token pixel ceiling: 280 * 9 * 256 = 645,120 px (~544x1186 on Find X9 Pro)
+        internal const val EMBED_VISION_MAX_PIXELS = 645_120
+        internal const val EMBED_VISION_MAX_EDGE_PX = 1344
+        private const val EMBED_VISION_JPEG_QUALITY = 90
+
         private val FULL_TIME_FORMAT: DateTimeFormatter =
             DateTimeFormatter.ofPattern("EEE, MMM d, yyyy 'at' HH:mm")
+
+        /**
+         * Preserves original aspect ratio while respecting both a total pixel-area ceiling
+         * and a longest-edge cap (never upscales smaller images).
+         */
+        internal fun computePixelBudgetSize(
+            width: Int,
+            height: Int,
+            maxPixels: Int,
+            maxEdgePx: Int,
+        ): Pair<Int, Int> {
+            if (width <= 0 || height <= 0) return 1 to 1
+            val totalPixels = width.toLong() * height.toLong()
+            val pixelScale = if (totalPixels > maxPixels.toLong()) {
+                sqrt(maxPixels.toDouble() / totalPixels.toDouble())
+            } else {
+                1.0
+            }
+            val longest = maxOf(width, height)
+            val edgeScale = if (longest > maxEdgePx) {
+                maxEdgePx.toDouble() / longest.toDouble()
+            } else {
+                1.0
+            }
+            val scale = minOf(1.0, pixelScale, edgeScale)
+            if (scale >= 1.0) return width to height
+            return (width * scale).roundToInt().coerceAtLeast(1) to
+                (height * scale).roundToInt().coerceAtLeast(1)
+        }
     }
 }

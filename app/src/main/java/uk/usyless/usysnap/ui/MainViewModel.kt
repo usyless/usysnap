@@ -160,6 +160,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         refreshTick.value += 1
         _hardwareCapabilities.value = AudioDeviceInspector.inspect(app)
         scanModelsDirectory()
+        viewModelScope.launch {
+            container.timelineRepository.load()
+        }
     }
 
     fun scanModelsDirectory() {
@@ -584,7 +587,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             )
             _modelImportState.value = ModelImportState()
             finalized.onSuccess { info ->
-                applyNewModelAndPurge(slot, info)
+                val deletedOriginal = if (settings.value.deleteOriginalModelAfterImport) {
+                    container.modelStorageManager.deleteOriginalDocumentIfSupported(uri)
+                } else {
+                    false
+                }
+                applyNewModelAndPurge(
+                    slot = slot,
+                    info = info,
+                    extraSuffix = if (deletedOriginal) " Original download removed." else "",
+                )
             }.onFailure { err ->
                 _messages.tryEmit(err.message ?: "Failed to import model")
             }
@@ -616,7 +628,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private suspend fun applyNewModelAndPurge(slot: ModelSlot, info: InspectedModelInfo) {
+    private suspend fun applyNewModelAndPurge(
+        slot: ModelSlot,
+        info: InspectedModelInfo,
+        extraSuffix: String = "",
+    ) {
         val current = settings.value
         val previousSig = when (slot) {
             ModelSlot.GEMMA_LLM -> current.gemmaModelSignature
@@ -650,9 +666,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (previousSig != info.signature) {
             container.timelineRepository.purgeAllAiIndex()
             _searchState.value = SearchUiState(modePreference = _searchState.value.modePreference)
-            _messages.tryEmit("${slot.label} updated — AI index purged and ready to recreate.")
+            _messages.tryEmit("${slot.label} updated — AI index purged and ready to recreate.$extraSuffix")
         } else {
-            _messages.tryEmit("${slot.label} ready (${info.displayName})")
+            _messages.tryEmit("${slot.label} ready (${info.displayName}).$extraSuffix")
         }
         scanModelsDirectory()
     }
@@ -703,6 +719,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setTranscriptionLanguage(language: String) {
         viewModelScope.launch { container.settingsRepository.setTranscriptionLanguage(language) }
+    }
+
+    fun setDeleteOriginalModelAfterImport(enabled: Boolean) {
+        viewModelScope.launch { container.settingsRepository.setDeleteOriginalModelAfterImport(enabled) }
     }
 
     // --- Existing Audio & Snap Key Settings ---

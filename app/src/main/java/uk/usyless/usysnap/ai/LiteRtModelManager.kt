@@ -281,6 +281,7 @@ class LiteRtModelManager(private val context: Context) {
             backend = backend,
             visionBackend = visionBackend,
             cacheDir = cacheDir,
+            visionTokensPerImage = if (supportsVision) EmbeddingRunner.DEFAULT_VISION_TOKENS_PER_IMAGE else null,
         )
         val engine = EmbeddingEngine(config)
         try {
@@ -461,18 +462,49 @@ class EmbeddingRunner(
      */
     fun embedImage(imageBytes: ByteArray): FloatArray {
         require(supportsVision) { "Loaded EmbeddingGemma 2 model does not support vision inputs." }
-        return embedRaw(listOf(InputData.Image(imageBytes)))
+        return embedRaw(
+            inputs = listOf(InputData.Image(imageBytes)),
+            visionTokensPerImage = DEFAULT_VISION_TOKENS_PER_IMAGE,
+        )
     }
 
-    private fun embedRaw(inputs: List<InputData>): FloatArray {
+    private fun embedRaw(
+        inputs: List<InputData>,
+        visionTokensPerImage: Int? = null,
+    ): FloatArray {
         val response = engine.computeEmbedding(
             inputs,
-            EmbeddingOptions(normalize = true),
+            EmbeddingOptions(
+                normalize = true,
+                outputSize = MRL_EMBEDDING_DIM,
+                visionTokensPerImage = visionTokensPerImage,
+            ),
         )
-        return l2Normalize(response.embedding)
+        return truncateAndL2Normalize(response.embedding, MRL_EMBEDDING_DIM)
     }
 
     companion object {
+        /**
+         * Matryoshka Representation Learning (MRL) truncation dimension for EmbeddingGemma 2.
+         * Cuts vector storage and cosine scan memory by 3x (768d -> 256d) with minimal quality loss.
+         */
+        const val MRL_EMBEDDING_DIM = 256
+
+        /**
+         * Default soft vision token budget for EmbeddingGemma 2 (supported: 70, 140, 280, 560, 1120).
+         */
+        const val DEFAULT_VISION_TOKENS_PER_IMAGE = 280
+
+        fun truncateAndL2Normalize(vector: FloatArray, targetDim: Int = MRL_EMBEDDING_DIM): FloatArray {
+            if (vector.isEmpty()) return vector
+            val sliced = if (targetDim > 0 && vector.size > targetDim) {
+                vector.copyOf(targetDim)
+            } else {
+                vector
+            }
+            return l2Normalize(sliced)
+        }
+
         fun l2Normalize(vector: FloatArray): FloatArray {
             if (vector.isEmpty()) return vector
             var sumSq = 0.0

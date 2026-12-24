@@ -181,6 +181,7 @@ fun UsySnapRoot(
                     onSelectGemmaBackend = viewModel::setGemmaBackend,
                     onSelectEmbeddingBackend = viewModel::setEmbeddingBackend,
                     onChangeTranscriptionLanguage = viewModel::setTranscriptionLanguage,
+                    onToggleDeleteOriginalAfterImport = viewModel::setDeleteOriginalModelAfterImport,
                     onPurgeAiIndex = viewModel::purgeAiIndexManually,
                     onSelectAudioSource = viewModel::setAudioSource,
                     onSelectSampleRate = viewModel::setSampleRate,

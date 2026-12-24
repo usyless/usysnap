@@ -88,6 +88,13 @@ class MainActivity : ComponentActivity() {
         viewModel.refreshSystemState()
     }
 
+    override fun onStop() {
+        super.onStop()
+        if (!isChangingConfigurations) {
+            ThumbnailLoader.clearAll()
+        }
+    }
+
     private fun handleLaunchIntent(intent: Intent?) {
         if (intent?.getBooleanExtra(EXTRA_START_LISTENER, false) == true) {
             intent.removeExtra(EXTRA_START_LISTENER)

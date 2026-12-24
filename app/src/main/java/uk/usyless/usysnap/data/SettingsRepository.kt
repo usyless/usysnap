@@ -40,6 +40,7 @@ class SettingsRepository(private val context: Context) {
         val EMBEDDING_MODEL_SIGNATURE = stringPreferencesKey("embedding_model_signature")
         val EMBEDDING_BACKEND = stringPreferencesKey("embedding_backend")
         val TRANSCRIPTION_LANGUAGE = stringPreferencesKey("transcription_language")
+        val DELETE_ORIGINAL_MODEL_AFTER_IMPORT = booleanPreferencesKey("delete_original_model_after_import")
     }
 
     val settingsFlow: Flow<AppSettings> = context.settingsDataStore.data.map { prefs ->
@@ -78,6 +79,7 @@ class SettingsRepository(private val context: Context) {
                 ?.let { runCatching { AcceleratorBackend.valueOf(it) }.getOrNull() }
                 ?: AcceleratorBackend.GPU,
             transcriptionLanguage = prefs[Keys.TRANSCRIPTION_LANGUAGE]?.takeIf { it.isNotBlank() } ?: "English",
+            deleteOriginalModelAfterImport = prefs[Keys.DELETE_ORIGINAL_MODEL_AFTER_IMPORT] ?: false,
         )
     }
 
@@ -180,5 +182,9 @@ class SettingsRepository(private val context: Context) {
     suspend fun setTranscriptionLanguage(language: String) {
         val trimmed = language.trim().ifEmpty { "English" }
         context.settingsDataStore.edit { it[Keys.TRANSCRIPTION_LANGUAGE] = trimmed }
+    }
+
+    suspend fun setDeleteOriginalModelAfterImport(enabled: Boolean) {
+        context.settingsDataStore.edit { it[Keys.DELETE_ORIGINAL_MODEL_AFTER_IMPORT] = enabled }
     }
 }

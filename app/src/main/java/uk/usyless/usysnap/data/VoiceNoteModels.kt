@@ -228,4 +228,5 @@ data class AppSettings(
     val embeddingModelSignature: String? = null,
     val embeddingBackend: AcceleratorBackend = AcceleratorBackend.GPU,
     val transcriptionLanguage: String = "English",
+    val deleteOriginalModelAfterImport: Boolean = false,
 )

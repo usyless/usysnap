@@ -66,6 +66,14 @@ object ThumbnailLoader {
             .forEach { cache.remove(it) }
     }
 
+    /**
+     * Releases all cached bitmaps (called when the UI moves to background so the always-on
+     * Snap Key listener process stays lean in RAM).
+     */
+    fun clearAll() {
+        cache.evictAll()
+    }
+
     private fun decodeScaled(
         context: Context,
         thumbFile: File?,
