@@ -17,6 +17,8 @@ import com.google.ai.edge.litertlm.InputData
 import com.google.ai.edge.litertlm.Modality
 import com.google.ai.edge.litertlm.ModelInfo
 import com.google.ai.edge.litertlm.SamplerConfig
+import com.google.ai.edge.litertlm.SpeculativeDecodingConfig
+import com.google.ai.edge.litertlm.SpeculativeDecodingMode
 import com.google.ai.edge.litertlm.ThinkingConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -59,6 +61,7 @@ class LiteRtModelManager(private val context: Context) {
 
     private var llmEngine: Engine? = null
     private var loadedLlmKey: String? = null
+    private var loadedLlmSpeculativeConfig: SpeculativeDecodingConfig? = null
 
     @Volatile
     private var activeConversation: Conversation? = null
@@ -73,12 +76,17 @@ class LiteRtModelManager(private val context: Context) {
 
     /**
      * Runs a serialized block with Gemma 4 E4B loaded (and EmbeddingGemma 2 guaranteed unloaded).
+     * Only initializes vision/audio sub-models when [requireVision] / [requireAudio] is true so
+     * text-only runs (Insights, Mind Space Q&A) initialize significantly faster.
      * Automatically unloads Gemma 4 afterward when [unloadAfter] is true.
      */
     suspend fun <T> withGemmaLlm(
         modelPath: String,
         preferredBackend: AcceleratorBackend,
         reason: String,
+        requireVision: Boolean = false,
+        requireAudio: Boolean = false,
+        maxNumTokens: Int = DEFAULT_TEXT_MAX_TOKENS,
         unloadAfter: Boolean = false,
         block: suspend (GemmaSessionRunner) -> T,
     ): T = withContext(Dispatchers.IO) {
@@ -89,8 +97,18 @@ class LiteRtModelManager(private val context: Context) {
                 busyReason = reason,
             )
             try {
-                val engine = ensureLlmLoadedLocked(modelPath, preferredBackend)
-                val runner = GemmaSessionRunner(engine) { conv -> activeConversation = conv }
+                val engine = ensureLlmLoadedLocked(
+                    modelPath = modelPath,
+                    preferredBackend = preferredBackend,
+                    requireVision = requireVision,
+                    requireAudio = requireAudio,
+                    maxNumTokens = maxNumTokens,
+                )
+                val runner = GemmaSessionRunner(
+                    engine = engine,
+                    speculativeDecodingConfig = loadedLlmSpeculativeConfig,
+                    onActiveConversation = { conv -> activeConversation = conv },
+                )
                 block(runner)
             } finally {
                 if (unloadAfter) {
@@ -172,11 +190,14 @@ class LiteRtModelManager(private val context: Context) {
     private fun ensureLlmLoadedLocked(
         modelPath: String,
         preferredBackend: AcceleratorBackend,
+        requireVision: Boolean,
+        requireAudio: Boolean,
+        maxNumTokens: Int,
     ): Engine {
         // Strict invariant: NEVER have EmbeddingGemma loaded at the same time as Gemma 4
         closeEmbeddingLocked()
 
-        val key = "$modelPath|${preferredBackend.name}"
+        val key = "$modelPath|${preferredBackend.name}|v=$requireVision|a=$requireAudio|tok=$maxNumTokens"
         val existing = llmEngine
         if (existing != null && loadedLlmKey == key && existing.isInitialized()) {
             return existing
@@ -188,6 +209,7 @@ class LiteRtModelManager(private val context: Context) {
 
         var supportsVision = false
         var supportsAudio = false
+        var supportsSpeculative = false
         var visionSupportedBackends: List<BackendType> = emptyList()
         var audioSupportedBackends: List<BackendType> = emptyList()
         try {
@@ -195,11 +217,14 @@ class LiteRtModelManager(private val context: Context) {
                 val mod = info.inputModalities()
                 supportsVision = mod.vision
                 supportsAudio = mod.audio
-                if (supportsVision) {
+                supportsSpeculative = runCatching {
+                    (info as? ModelInfo.Llm)?.hasSpeculativeDecodingSupport() == true
+                }.getOrDefault(false)
+                if (requireVision && supportsVision) {
                     visionSupportedBackends = runCatching { info.supportedBackends(Modality.VISION) }
                         .getOrDefault(emptyList())
                 }
-                if (supportsAudio) {
+                if (requireAudio && supportsAudio) {
                     audioSupportedBackends = runCatching { info.supportedBackends(Modality.AUDIO) }
                         .getOrDefault(emptyList())
                 }
@@ -207,7 +232,7 @@ class LiteRtModelManager(private val context: Context) {
         } catch (_: Throwable) {}
 
         val mainBackend = toLiteRtBackend(preferredBackend)
-        val visionBackend = if (supportsVision) {
+        val visionBackend = if (requireVision && supportsVision) {
             pickSubModalityBackend(
                 preferred = preferredBackend,
                 supported = visionSupportedBackends,
@@ -216,7 +241,7 @@ class LiteRtModelManager(private val context: Context) {
         } else {
             null
         }
-        val audioBackend = if (supportsAudio) {
+        val audioBackend = if (requireAudio && supportsAudio) {
             // Gemma 4 audio encoder runs on CPU in standard .litertlm bundles unless GPU/NPU is declared
             pickSubModalityBackend(
                 preferred = preferredBackend,
@@ -226,11 +251,18 @@ class LiteRtModelManager(private val context: Context) {
         } else {
             null
         }
+        val speculativeConfig = if (supportsSpeculative) {
+            SpeculativeDecodingConfig(mode = SpeculativeDecodingMode.ADAPTIVE)
+        } else {
+            null
+        }
 
         val cacheDir = File(cacheRootDir, "llm").apply { mkdirs() }.absolutePath
+        val initStartMs = System.currentTimeMillis()
         Log.i(
             TAG,
-            "Initializing Gemma 4 LLM: main=${mainBackend.name} vision=${visionBackend?.name} audio=${audioBackend?.name}",
+            "Initializing Gemma 4 LLM: main=${mainBackend.name} vision=${visionBackend?.name} " +
+                "audio=${audioBackend?.name} maxTokens=$maxNumTokens speculative=$supportsSpeculative",
         )
 
         val config = EngineConfig(
@@ -238,9 +270,10 @@ class LiteRtModelManager(private val context: Context) {
             backend = mainBackend,
             visionBackend = visionBackend,
             audioBackend = audioBackend,
-            maxNumTokens = 4096,
-            maxNumImages = if (supportsVision) 1 else null,
+            maxNumTokens = maxNumTokens,
+            maxNumImages = if (visionBackend != null) 1 else null,
             cacheDir = cacheDir,
+            speculativeDecodingConfig = speculativeConfig,
         )
 
         val engine = Engine(config)
@@ -250,8 +283,10 @@ class LiteRtModelManager(private val context: Context) {
             try { engine.close() } catch (_: Throwable) {}
             throw t
         }
+        Log.i(TAG, "Gemma 4 LLM initialized in ${System.currentTimeMillis() - initStartMs} ms")
         llmEngine = engine
         loadedLlmKey = key
+        loadedLlmSpeculativeConfig = speculativeConfig
         return engine
     }
 
@@ -367,6 +402,7 @@ class LiteRtModelManager(private val context: Context) {
         }
         llmEngine = null
         loadedLlmKey = null
+        loadedLlmSpeculativeConfig = null
     }
 
     private fun closeEmbeddingLocked() {
@@ -392,6 +428,8 @@ class LiteRtModelManager(private val context: Context) {
 
     companion object {
         private const val TAG = "LiteRtModelManager"
+        const val DEFAULT_TEXT_MAX_TOKENS = 2048
+        const val MULTIMODAL_MAX_TOKENS = 3072
 
         /**
          * Chooses the best supported vision token budget from the model's compiled signatures
@@ -419,6 +457,7 @@ class LiteRtModelManager(private val context: Context) {
 
 class GemmaSessionRunner(
     private val engine: Engine,
+    private val speculativeDecodingConfig: SpeculativeDecodingConfig? = null,
     private val onActiveConversation: (Conversation?) -> Unit = {},
 ) {
 
@@ -431,6 +470,7 @@ class GemmaSessionRunner(
             samplerConfig = SamplerConfig(topK = 20, topP = 0.9, temperature = 0.05),
             maxOutputToken = 512,
             thinkingConfig = ThinkingConfig(enableThinking = false),
+            speculativeDecodingConfig = speculativeDecodingConfig,
         )
         engine.createConversation(config).use { conversation ->
             onActiveConversation(conversation)
@@ -455,13 +495,14 @@ class GemmaSessionRunner(
         imageBytes: ByteArray,
         prompt: String,
         systemInstruction: String? = null,
-        maxOutputTokens: Int = 768,
+        maxOutputTokens: Int = 512,
     ): String {
         val config = ConversationConfig(
             systemInstruction = systemInstruction?.let { Contents.of(it) },
             samplerConfig = SamplerConfig(topK = 32, topP = 0.9, temperature = 0.15),
             maxOutputToken = maxOutputTokens,
             thinkingConfig = ThinkingConfig(enableThinking = false),
+            speculativeDecodingConfig = speculativeDecodingConfig,
         )
         engine.createConversation(config).use { conversation ->
             onActiveConversation(conversation)
@@ -482,7 +523,7 @@ class GemmaSessionRunner(
     fun generateText(
         prompt: String,
         systemInstruction: String? = null,
-        maxOutputTokens: Int = 768,
+        maxOutputTokens: Int = 448,
         temperature: Double = 0.2,
     ): String {
         val config = ConversationConfig(
@@ -490,6 +531,7 @@ class GemmaSessionRunner(
             samplerConfig = SamplerConfig(topK = 40, topP = 0.9, temperature = temperature),
             maxOutputToken = maxOutputTokens,
             thinkingConfig = ThinkingConfig(enableThinking = false),
+            speculativeDecodingConfig = speculativeDecodingConfig,
         )
         engine.createConversation(config).use { conversation ->
             onActiveConversation(conversation)

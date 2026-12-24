@@ -16,7 +16,8 @@ Inspired by the logcat mechanism in [snapkey-mapper](https://github.com/Damien-l
 
 ### 1. Offline Mind Timeline & Gallery (LiteRT-LM + Gemma 4 E4B + EmbeddingGemma 2)
 - **User-supplied `.litertlm` models**: UsySnap has no network permissions; **Settings → On-Device AI Models** provides 1-tap direct `.litertlm` download links (opening your browser) plus Hugging Face repo links, lets you import via the system picker with an optional **Delete original after import** toggle, or drop files zero-copy into `Android/data/uk.usyless.usysnap/files/models/`.
-- **Gemma 4 E4B multimodal indexing**:
+- **Gemma 4 E4B multimodal indexing & GPU acceleration**:
+  - Automatically enables **MTP speculative decoding (`ADAPTIVE`)** when supported by the `.litertlm` bundle, selectively loads only the needed vision/audio sub-models (text-only **Insights** and **Mind Space Q&A** skip both encoders with a 2048-token KV cache), and generates Mind Space suggestions in the same warm Gemma 4 session as extraction before unloading to avoid reloading Gemma 4 twice.
   - Voice notes (WAV 32f/24/16-bit or AAC M4A) are decoded to 16 kHz mono WAV, split into ≤ 30-second silence-aware chunks, and transcribed with the official Gemma 4 ASR prompt, followed by structured title/summary/tag/signal extraction.
   - Screenshots are scaled to a ~1.3M pixel OCR budget (preserving Find X9 Pro's tall aspect ratio) and analyzed with Gemma 4 vision for OCR text, visual context, summary, tags, dates/times, locations, and action items.
 - **EmbeddingGemma 2 (Text or Text + Vision) with 256d MRL**:

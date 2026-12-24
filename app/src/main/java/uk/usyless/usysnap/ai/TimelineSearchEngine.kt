@@ -43,7 +43,7 @@ private data class StructuredAnswerDto(
     val keyPoints: List<String> = emptyList(),
     val datesOrTimes: List<String> = emptyList(),
     val locations: List<String> = emptyList(),
-    val citedIds: List<String> = emptyList(),
+    val cited: List<Int> = emptyList(),
 )
 
 /**
@@ -81,7 +81,6 @@ class TimelineSearchEngine(
         val nowMs = System.currentTimeMillis()
         val temporalHint = TemporalQueryAnalyzer.analyze(query, nowMs)
         val allItems = repository.items.value
-        val itemsById = allItems.associateBy { it.id }
 
         if (allItems.isEmpty()) {
             return@withContext TimelineSearchResult(
@@ -266,41 +265,30 @@ class TimelineSearchEngine(
 
         onProgress("Thinking with Gemma 4 E4B (${settings.gemmaBackend.label})…")
         val nowLabel = FULL_TIME_FORMAT.format(Instant.ofEpochMilli(nowMs).atZone(ZoneId.systemDefault()))
-        val contextBlock = contextHits.joinToString("\n\n") { hit ->
+        val contextBlock = contextHits.mapIndexed { idx, hit ->
+            val num = idx + 1
             val item = hit.item
             val stamp = FULL_TIME_FORMAT.format(
                 Instant.ofEpochMilli(item.createdAtEpochMs).atZone(ZoneId.systemDefault()),
             )
-            val body = (item.contentText ?: hit.bestSnippet).orEmpty().take(750)
-            """
-            [ID: ${item.id}]
-            Type: ${if (item.isVoiceNote) "Voice Note" else "Screenshot"}
-            Captured: $stamp
-            Title: ${item.title}
-            Summary: ${item.summary.orEmpty()}
-            Content: $body
-            """.trimIndent()
-        }
+            val body = (item.contentText ?: hit.bestSnippet).orEmpty().take(650)
+            buildString {
+                append("[$num] ${if (item.isVoiceNote) "Voice" else "Shot"} ($stamp): ${item.title}")
+                if (!item.summary.isNullOrBlank()) append("\nSummary: ${item.summary}")
+                if (body.isNotBlank()) append("\nContent: $body")
+            }
+        }.joinToString("\n\n")
 
         val llmPrompt = """
-            Current local date and time: $nowLabel.
-            ${temporalHint.label?.let { "User time focus: $it." }.orEmpty()}
+            Now: $nowLabel.${temporalHint.label?.let { " Time focus: $it." }.orEmpty()}
+            Question: "$query"
 
-            User question: "$query"
-
-            Relevant timeline entries (ordered by relevance & time):
+            Relevant entries:
             $contextBlock
 
-            Answer the user's question directly and accurately using ONLY the timeline entries above. Pay careful attention to capture timestamps relative to the current date/time. If the entries do not contain the answer, say so clearly. Do NOT suggest calling external apps or setting system alarms/timers.
-
-            Respond ONLY with valid JSON matching this schema:
-            {
-              "answer": "clear, direct 1-3 sentence answer",
-              "keyPoints": ["concise bullet points of supporting facts"],
-              "datesOrTimes": ["relevant dates or times mentioned, if any"],
-              "locations": ["relevant places or addresses mentioned, if any"],
-              "citedIds": ["exact IDs from [ID: ...] that support this answer"]
-            }
+            Answer directly using ONLY the entries above, paying attention to capture timestamps. If not present, say so. Never suggest external apps.
+            Compact JSON only:
+            {"answer":"1-3 sentences","keyPoints":["short facts"],"datesOrTimes":[],"locations":[],"cited":[1]}
         """.trimIndent()
 
         val rawResponse = runCatching {
@@ -308,12 +296,15 @@ class TimelineSearchEngine(
                 modelPath = gemmaPath,
                 preferredBackend = settings.gemmaBackend,
                 reason = "Answering Mind Space query",
+                requireVision = false,
+                requireAudio = false,
+                maxNumTokens = LiteRtModelManager.DEFAULT_TEXT_MAX_TOKENS,
                 unloadAfter = true,
             ) { gemma ->
                 gemma.generateText(
                     prompt = llmPrompt,
-                    systemInstruction = "You are UsySnap Mind Space, a private offline personal memory assistant. Always return strict JSON.",
-                    maxOutputTokens = 640,
+                    systemInstruction = "You are UsySnap Mind Space, a private offline assistant. Output compact valid JSON only with integer entry numbers in cited.",
+                    maxOutputTokens = 448,
                     temperature = 0.2,
                 )
             }
@@ -336,9 +327,10 @@ class TimelineSearchEngine(
         }.getOrNull()
 
         val structured = if (parsed != null && parsed.answer.isNotBlank()) {
-            val cited = parsed.citedIds.mapNotNull { itemsById[it] }.ifEmpty {
-                contextHits.take(3).map { it.item }
-            }
+            val cited = parsed.cited
+                .mapNotNull { num -> contextHits.getOrNull(num - 1)?.item }
+                .distinctBy { it.id }
+                .ifEmpty { contextHits.take(3).map { it.item } }
             StructuredMindAnswer(
                 answer = parsed.answer.trim(),
                 keyPoints = parsed.keyPoints.map { it.trim() }.filter { it.isNotEmpty() },
