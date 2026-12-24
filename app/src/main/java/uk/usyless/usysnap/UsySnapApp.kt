@@ -58,7 +58,7 @@ class UsySnapApp : Application() {
         container = AppContainer(this)
         SnapKeyListenerService.ensureChannels(this)
         appScope.launch {
-            container.timelineRepository.load()
+            container.timelineRepository.load(recoverInterrupted = true)
         }
     }
 

@@ -41,6 +41,7 @@ enum class IndexingPhase(val label: String) {
     EXTRACTING_GEMMA("Transcribing & analyzing with Gemma 4"),
     EMBEDDING_VECTORS("Embedding timeline with EmbeddingGemma 2"),
     GENERATING_SUGGESTIONS("Refreshing Mind Space suggestions"),
+    CANCELLING("Cancelling indexing…"),
     DONE("Index up to date"),
     CANCELLED("Indexing paused"),
     ERROR("Indexing stopped with error"),
@@ -48,6 +49,7 @@ enum class IndexingPhase(val label: String) {
 
 data class IndexingState(
     val isRunning: Boolean = false,
+    val isCancelling: Boolean = false,
     val phase: IndexingPhase = IndexingPhase.IDLE,
     val completedCount: Int = 0,
     val totalCount: Int = 0,
@@ -122,6 +124,9 @@ class TimelineIndexer(
 
     private var activeJob: Job? = null
 
+    @Volatile
+    private var cancelRequested: Boolean = false
+
     fun startIndexing(settings: AppSettings, forceSuggestionsRefresh: Boolean = false) {
         if (_state.value.isRunning) return
 
@@ -137,6 +142,13 @@ class TimelineIndexer(
             return
         }
 
+        cancelRequested = false
+        _state.value = IndexingState(
+            isRunning = true,
+            isCancelling = false,
+            phase = if (forceSuggestionsRefresh) IndexingPhase.GENERATING_SUGGESTIONS else IndexingPhase.EXTRACTING_GEMMA,
+            currentDetail = "Preparing timeline…",
+        )
         activeJob = scope.launch {
             runPipeline(
                 settings = settings,
@@ -148,13 +160,33 @@ class TimelineIndexer(
     }
 
     fun stopIndexing() {
+        if (!_state.value.isRunning && activeJob == null) return
+        if (cancelRequested) return
+        cancelRequested = true
+
+        // Immediately surface Cancelling state to BOTH the UI and the foreground notification
+        _state.value = _state.value.copy(
+            isRunning = true,
+            isCancelling = true,
+            phase = IndexingPhase.CANCELLING,
+            currentDetail = "Stopping active model & freeing memory…",
+        )
+
+        // Interrupt any active LiteRT-LM native decode immediately (returns in ms instead of waiting)
+        modelManager.cancelActiveInference()
+
         val job = activeJob
         activeJob = null
         job?.cancel()
+
         scope.launch {
+            try {
+                job?.join()
+            } catch (_: Throwable) {}
             modelManager.unloadAll()
-            _state.value = _state.value.copy(
+            _state.value = IndexingState(
                 isRunning = false,
+                isCancelling = false,
                 phase = IndexingPhase.CANCELLED,
                 currentDetail = "Indexing stopped. Models unloaded.",
             )
@@ -169,8 +201,9 @@ class TimelineIndexer(
     ) {
         var extractedAny = false
         try {
-            // Re-sync with SQLite & prune any voice notes or system-deleted screenshots before indexing
-            repository.load()
+            // Re-sync with SQLite, recover any rows interrupted by a prior force-stop/crash,
+            // and prune any missing voice notes or system-deleted screenshots before indexing.
+            repository.load(recoverInterrupted = true)
             val allItems = repository.items.value
             val gemmaSig = settings.gemmaModelSignature.orEmpty()
             val embedSig = settings.embeddingModelSignature.orEmpty()
@@ -180,6 +213,7 @@ class TimelineIndexer(
                     item.contentText.isNullOrBlank() ||
                         item.llmModelSignature != gemmaSig ||
                         item.processingStatus == ProcessingStatus.NONE ||
+                        item.processingStatus == ProcessingStatus.PROCESSING ||
                         item.processingStatus == ProcessingStatus.FAILED
                 }
             } else {
@@ -236,6 +270,10 @@ class TimelineIndexer(
                             repository.updateProcessingStatus(item.id, ProcessingStatus.NONE)
                             throw ce
                         } catch (e: Throwable) {
+                            if (cancelRequested) {
+                                repository.updateProcessingStatus(item.id, ProcessingStatus.NONE)
+                                throw CancellationException("Indexing cancelled", e)
+                            }
                             Log.e(TAG, "Failed extracting item ${item.id}", e)
                             repository.updateProcessingStatus(
                                 item.id,
@@ -322,25 +360,33 @@ class TimelineIndexer(
                             // If the user loaded a vision-capable EmbeddingGemma 2 (e.g. 440M or 740M),
                             // also embed the actual screenshot pixels directly into the shared vector space!
                             if (item.isScreenshot && embedder.supportsVision) {
+                                val visionPixels = ((embedder.visionTokensPerImage ?: 140) * 9 * 256)
+                                    .coerceIn(161_280, EMBED_VISION_MAX_PIXELS)
                                 val imgBytes = loadScreenshotJpegBytes(
                                     item = item,
-                                    maxPixels = EMBED_VISION_MAX_PIXELS,
+                                    maxPixels = visionPixels,
                                     maxEdgePx = EMBED_VISION_MAX_EDGE_PX,
                                     jpegQuality = EMBED_VISION_JPEG_QUALITY,
                                 )
                                 if (imgBytes != null && imgBytes.isNotEmpty()) {
                                     currentCoroutineContext().ensureActive()
-                                    val visualVec = embedder.embedImage(imgBytes)
-                                    chunkEntities.add(
-                                        TimelineChunk(
-                                            itemId = item.id,
-                                            chunkIndex = nextChunkIdx++,
-                                            chunkText = item.summary?.takeIf { it.isNotBlank() }
-                                                ?: "[Visual screenshot embedding: ${item.title}]",
-                                            embedding = visualVec,
-                                            modelSignature = embedSig,
-                                        ),
-                                    )
+                                    val visualVec = runCatching {
+                                        embedder.embedImage(imgBytes)
+                                    }.onFailure { err ->
+                                        Log.w(TAG, "Visual embedding skipped for ${item.id}: ${err.message}", err)
+                                    }.getOrNull()
+                                    if (visualVec != null && visualVec.isNotEmpty()) {
+                                        chunkEntities.add(
+                                            TimelineChunk(
+                                                itemId = item.id,
+                                                chunkIndex = nextChunkIdx++,
+                                                chunkText = item.summary?.takeIf { it.isNotBlank() }
+                                                    ?: "[Visual screenshot embedding: ${item.title}]",
+                                                embedding = visualVec,
+                                                modelSignature = embedSig,
+                                            ),
+                                        )
+                                    }
                                 }
                             }
 
@@ -354,6 +400,9 @@ class TimelineIndexer(
                         } catch (ce: CancellationException) {
                             throw ce
                         } catch (e: Throwable) {
+                            if (cancelRequested) {
+                                throw CancellationException("Indexing cancelled", e)
+                            }
                             Log.e(TAG, "Failed embedding item ${item.id}", e)
                             repository.updateProcessingStatus(
                                 item.id,
@@ -388,8 +437,13 @@ class TimelineIndexer(
                 )
             }
 
+            if (cancelRequested) {
+                throw CancellationException("Indexing cancelled")
+            }
+
             _state.value = IndexingState(
                 isRunning = false,
+                isCancelling = false,
                 phase = IndexingPhase.DONE,
                 completedCount = 1,
                 totalCount = 1,
@@ -397,19 +451,27 @@ class TimelineIndexer(
                 lastCompletedAtMs = System.currentTimeMillis(),
             )
         } catch (ce: CancellationException) {
-            _state.value = _state.value.copy(
-                isRunning = false,
-                phase = IndexingPhase.CANCELLED,
-                currentDetail = "Indexing paused. Models unloaded.",
-            )
+            if (!cancelRequested) {
+                _state.value = IndexingState(
+                    isRunning = false,
+                    isCancelling = false,
+                    phase = IndexingPhase.CANCELLED,
+                    currentDetail = "Indexing paused. Models unloaded.",
+                )
+            }
         } catch (t: Throwable) {
-            Log.e(TAG, "Indexing pipeline failed", t)
-            _state.value = IndexingState(
-                isRunning = false,
-                phase = IndexingPhase.ERROR,
-                currentDetail = "Indexing failed",
-                lastError = t.message ?: t.javaClass.simpleName,
-            )
+            if (cancelRequested) {
+                // Cancellation already handled by stopIndexing()
+            } else {
+                Log.e(TAG, "Indexing pipeline failed", t)
+                _state.value = IndexingState(
+                    isRunning = false,
+                    isCancelling = false,
+                    phase = IndexingPhase.ERROR,
+                    currentDetail = "Indexing failed",
+                    lastError = t.message ?: t.javaClass.simpleName,
+                )
+            }
         } finally {
             // Strictly release native memory when indexing finishes or aborts
             modelManager.unloadAll()

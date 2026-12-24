@@ -271,6 +271,34 @@ class TimelineDatabase private constructor(
         }
     }
 
+    /**
+     * Resets any rows left in `PROCESSING` after a force-stop, crash, or OOM kill so they never
+     * stay stuck showing an active indexing spinner. Items that already finished Gemma 4 extraction
+     * drop back to `QUEUED` (ready for embedding); items with no text yet drop back to `NONE`.
+     */
+    fun recoverInterruptedProcessing() = withDb { conn ->
+        inWriteTransactionLocked(conn) {
+            val now = System.currentTimeMillis()
+            conn.prepare(
+                """
+                UPDATE timeline_items
+                SET processing_status = CASE
+                        WHEN content_text IS NOT NULL AND content_text != '' THEN ?
+                        ELSE ?
+                    END,
+                    updated_at_ms = ?
+                WHERE processing_status = ?
+                """.trimIndent(),
+            ).use { stmt ->
+                stmt.bindText(1, ProcessingStatus.QUEUED.name)
+                stmt.bindText(2, ProcessingStatus.NONE.name)
+                stmt.bindLong(3, now)
+                stmt.bindText(4, ProcessingStatus.PROCESSING.name)
+                stmt.step()
+            }
+        }
+    }
+
     fun saveLlmExtraction(
         id: String,
         newTitle: String?,

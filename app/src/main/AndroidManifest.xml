@@ -48,11 +48,16 @@
             android:name="libvndksupport.so"
             android:required="false" />
 
-        <!-- Isolated on-demand process for LiteRT-LM inference; exits when idle so Linux reclaims 100% of GPU/native RAM -->
+        <!-- Isolated on-demand process for LiteRT-LM inference; runs foreground only while indexing and exits when idle -->
         <service
             android:name=".ai.AiWorkerService"
             android:exported="false"
-            android:process=":ai" />
+            android:foregroundServiceType="specialUse"
+            android:process=":ai">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Runs user-initiated offline AI transcription, screenshot OCR, and vector embedding indexing in an isolated process with a cancelable progress notification" />
+        </service>
 
         <activity
             android:name=".ui.MainActivity"

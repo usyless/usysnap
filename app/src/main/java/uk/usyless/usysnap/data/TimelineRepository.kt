@@ -43,8 +43,11 @@ class TimelineRepository(
     val thumbsDir: File
         get() = File(context.filesDir, "thumbs").apply { mkdirs() }
 
-    suspend fun load() = withContext(Dispatchers.IO) {
+    suspend fun load(recoverInterrupted: Boolean = false) = withContext(Dispatchers.IO) {
         mutex.withLock {
+            if (recoverInterrupted) {
+                database.recoverInterruptedProcessing()
+            }
             val loaded = database.getAllItems()
             val removedIds = ArrayList<String>()
             val surviving = ArrayList<TimelineItem>(loaded.size)

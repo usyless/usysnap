@@ -146,4 +146,35 @@ class SearchAndTemporalTest {
         assertEquals("\"not\"* OR \"working\"* OR \"or\"* OR \"near\"* OR \"café\"*", expr)
         assertEquals(null, TimelineDatabase.buildFts5MatchQuery("a ! ?"))
     }
+
+    @Test
+    fun visionTokenBudgetClampsToModelCompiledSignatureLimit() {
+        // Mobile 440M bundle supports up to 140 vision tokens
+        assertEquals(
+            140,
+            LiteRtModelManager.resolveVisionTokensPerImage(
+                supportsVision = true,
+                availableBudgets = intArrayOf(70, 140),
+                maxBudget = 140,
+            ),
+        )
+        // Larger bundle supporting 280+ picks 280
+        assertEquals(
+            280,
+            LiteRtModelManager.resolveVisionTokensPerImage(
+                supportsVision = true,
+                availableBudgets = intArrayOf(70, 140, 280, 560),
+                maxBudget = 560,
+            ),
+        )
+        // Text-only bundle gets null
+        assertEquals(
+            null,
+            LiteRtModelManager.resolveVisionTokensPerImage(
+                supportsVision = false,
+                availableBudgets = intArrayOf(140),
+                maxBudget = 140,
+            ),
+        )
+    }
 }

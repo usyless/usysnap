@@ -1,7 +1,13 @@
 package uk.usyless.usysnap.ai
 
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
+import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
@@ -15,12 +21,13 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import uk.usyless.usysnap.R
 import uk.usyless.usysnap.data.TimelineDatabase
 import uk.usyless.usysnap.data.TimelineRepository
+import uk.usyless.usysnap.ui.MainActivity
 import java.io.File
 
 /**
@@ -49,6 +56,12 @@ class AiWorkerService : Service() {
 
     @Volatile
     private var activeReplyTo: Messenger? = null
+
+    @Volatile
+    private var isInForeground: Boolean = false
+
+    @Volatile
+    private var shutdownRequested: Boolean = false
 
     private var indexObserverJob: Job? = null
     private var runtimeObserverJob: Job? = null
@@ -101,10 +114,19 @@ class AiWorkerService : Service() {
 
         indexObserverJob = serviceScope.launch {
             indexer.state.collect { state ->
+                if (state.isRunning) {
+                    promoteOrUpdateForeground(state)
+                } else {
+                    demoteFromForeground()
+                }
                 sendToClient(
                     what = AiWorkerProtocol.MSG_INDEX_STATE,
                     payloadJson = json.encodeToString(IndexingStatePayload.from(state)),
                 )
+                // If indexing finished/cancelled while no UI client is bound, reclaim :ai right away
+                if (!state.isRunning && state.phase != IndexingPhase.IDLE && activeReplyTo == null) {
+                    handleShutdown()
+                }
             }
         }
         runtimeObserverJob = serviceScope.launch {
@@ -126,20 +148,61 @@ class AiWorkerService : Service() {
         }
     }
 
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_START_FOREGROUND_INDEXING -> {
+                val current = indexer.state.value
+                val initial = if (current.isRunning) {
+                    current
+                } else {
+                    IndexingState(
+                        isRunning = true,
+                        phase = IndexingPhase.EXTRACTING_GEMMA,
+                        currentDetail = "Starting on-device indexing…",
+                    )
+                }
+                promoteOrUpdateForeground(initial)
+            }
+
+            ACTION_CANCEL_INDEXING -> {
+                Log.i(TAG, "User cancelled indexing from notification")
+                if (indexer.state.value.isRunning) {
+                    // Keep foreground notification visible showing "Cancelling indexing…"
+                    // until the active model finishes stopping and emits CANCELLED.
+                    indexer.stopIndexing()
+                } else {
+                    demoteFromForeground()
+                    if (activeReplyTo == null) {
+                        handleShutdown()
+                    }
+                }
+            }
+        }
+        return START_NOT_STICKY
+    }
+
     override fun onBind(intent: Intent?): IBinder = serviceMessenger.binder
 
     private fun handleStartIndexing(payloadJson: String) {
         serviceScope.launch {
             try {
                 val req = json.decodeFromString<StartIndexingPayload>(payloadJson)
-                // Always reload latest SQLite rows written by the main process
-                repository.load()
+                promoteOrUpdateForeground(
+                    IndexingState(
+                        isRunning = true,
+                        phase = IndexingPhase.EXTRACTING_GEMMA,
+                        currentDetail = "Preparing timeline for indexing…",
+                    ),
+                )
+                // Always reload latest SQLite rows written by the main process and recover stale rows
+                repository.load(recoverInterrupted = true)
                 indexer.startIndexing(
                     settings = req.settings.toAppSettings(),
                     forceSuggestionsRefresh = req.forceSuggestionsRefresh,
                 )
             } catch (t: Throwable) {
                 Log.e(TAG, "Failed starting indexing in :ai", t)
+                demoteFromForeground()
                 sendToClient(
                     what = AiWorkerProtocol.MSG_WORKER_ERROR,
                     payloadJson = t.message ?: t.javaClass.simpleName,
@@ -239,17 +302,102 @@ class AiWorkerService : Service() {
     }
 
     private fun handleShutdown() {
+        shutdownRequested = true
         serviceScope.launch {
             Log.i(TAG, "Shutting down :ai process so Linux reclaims all native/GPU memory")
             try {
-                indexer.stopIndexing()
+                // Only call stopIndexing() if a run is still active; preserve terminal ERROR / DONE states
+                if (indexer.state.value.isRunning) {
+                    indexer.stopIndexing()
+                }
                 modelManager.unloadAll()
             } catch (_: Throwable) {}
+            demoteFromForeground()
             try { database.close() } catch (_: Throwable) {}
             stopSelf()
-            delay(120L)
-            Process.killProcess(Process.myPid())
+            // Schedule kill on the main Looper so serviceScope.cancel() in onDestroy() cannot abort it.
+            Handler(Looper.getMainLooper()).postDelayed(
+                { Process.killProcess(Process.myPid()) },
+                150L,
+            )
         }
+    }
+
+    private fun promoteOrUpdateForeground(state: IndexingState) {
+        ensureIndexingChannel(this)
+        val notification = buildIndexingNotification(state)
+        if (!isInForeground) {
+            try {
+                startForeground(
+                    NOTIFICATION_ID_INDEXING,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE,
+                )
+                isInForeground = true
+            } catch (e: Throwable) {
+                Log.w(TAG, "Could not promote :ai to foreground service", e)
+            }
+        } else {
+            try {
+                getSystemService(NotificationManager::class.java)
+                    ?.notify(NOTIFICATION_ID_INDEXING, notification)
+            } catch (_: Throwable) {}
+        }
+    }
+
+    private fun demoteFromForeground() {
+        if (isInForeground) {
+            isInForeground = false
+            try {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+            } catch (_: Throwable) {}
+        }
+        try {
+            getSystemService(NotificationManager::class.java)?.cancel(NOTIFICATION_ID_INDEXING)
+        } catch (_: Throwable) {}
+    }
+
+    private fun buildIndexingNotification(state: IndexingState): Notification {
+        val openIntent = Intent(this, MainActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        }
+        val contentPi = PendingIntent.getActivity(
+            this,
+            101,
+            openIntent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+
+        val indeterminate = state.isCancelling || state.totalCount <= 1
+        val detail = state.currentDetail.ifBlank { state.phase.label }
+
+        val builder = Notification.Builder(this, CHANNEL_INDEXING)
+            .setSmallIcon(R.drawable.ic_stat_snap)
+            .setContentTitle(state.phase.label)
+            .setContentText(detail)
+            .setContentIntent(contentPi)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setProgress(
+                if (indeterminate) 0 else state.totalCount.coerceAtLeast(1),
+                if (indeterminate) 0 else state.completedCount.coerceIn(0, state.totalCount.coerceAtLeast(1)),
+                indeterminate,
+            )
+
+        if (!state.isCancelling) {
+            val cancelIntent = Intent(this, AiWorkerService::class.java).apply {
+                action = ACTION_CANCEL_INDEXING
+            }
+            val cancelPi = PendingIntent.getService(
+                this,
+                102,
+                cancelIntent,
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+            )
+            builder.addAction(Notification.Action.Builder(null, "Cancel", cancelPi).build())
+        }
+
+        return builder.build()
     }
 
     private fun sendToClient(what: Int, payloadJson: String?, requestId: String? = null) {
@@ -277,15 +425,40 @@ class AiWorkerService : Service() {
     }
 
     override fun onDestroy() {
+        demoteFromForeground()
         indexObserverJob?.cancel()
         runtimeObserverJob?.cancel()
         itemsObserverJob?.cancel()
         serviceScope.cancel()
         try { database.close() } catch (_: Throwable) {}
         super.onDestroy()
+        if (shutdownRequested) {
+            Handler(Looper.getMainLooper()).postDelayed(
+                { Process.killProcess(Process.myPid()) },
+                150L,
+            )
+        }
     }
 
     companion object {
         private const val TAG = "AiWorkerService"
+        const val ACTION_START_FOREGROUND_INDEXING = "uk.usyless.usysnap.action.START_FOREGROUND_INDEXING"
+        const val ACTION_CANCEL_INDEXING = "uk.usyless.usysnap.action.CANCEL_INDEXING"
+        const val CHANNEL_INDEXING = "usysnap_indexing_progress"
+        private const val NOTIFICATION_ID_INDEXING = 1003
+
+        fun ensureIndexingChannel(context: Context) {
+            val nm = context.getSystemService(NotificationManager::class.java) ?: return
+            nm.createNotificationChannel(
+                NotificationChannel(
+                    CHANNEL_INDEXING,
+                    "Mind Timeline Indexing",
+                    NotificationManager.IMPORTANCE_LOW,
+                ).apply {
+                    description = "Shows progress and a Cancel button while on-device AI indexing is active."
+                    setShowBadge(false)
+                },
+            )
+        }
     }
 }

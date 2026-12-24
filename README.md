@@ -26,8 +26,8 @@ Inspired by the logcat mechanism in [snapkey-mapper](https://github.com/Damien-l
     - **Text + Vision (`440M` / `740M`)**: embeds **both** the text chunks **and** the screenshot pixels (scaled to EmbeddingGemma 2's ~645K pixel / 280 soft-token budget) directly into the shared vector space so visual concepts match text queries too.
   - Changing either model automatically purges the AI index, embeddings, and suggestions to be recreated cleanly.
 - **Manual-only indexing & post-index suggestions**:
-  - Nothing runs in the background — indexing is toggled manually from the top of the **Timeline** tab.
-  - At the end of an indexing run, Gemma 4 generates concise **Mind Space Suggestions** at the top of the Timeline (to-dos, upcoming dates/times, ideas, and places mentioned in recent captures).
+  - Nothing runs in the background — indexing is toggled manually from the top of the **Timeline** tab (with an on-demand **Mind Timeline Indexing** foreground notification showing live progress and an instant **Cancel** button backed by `Conversation.cancelProcess()`, removed automatically when finished).
+  - At the end of an indexing run (or on demand via **Insights**), Gemma 4 generates concise **Mind Space Suggestions** at the top of the Timeline (to-dos, upcoming dates/times, ideas, and places mentioned in recent captures).
 - **Time-aware smart search bar**:
   - Automatically decides between **instant ranked results** (EmbeddingGemma 2 semantic similarity + bundled SQLite **FTS5** weighted `bm25()` with Porter stemming + temporal window & recency weighting) and **structured Gemma 4 Mind Space answers** (answer, key points, dates/times, locations, and clickable source captures — never calling into external apps), with manual `Auto` / `Results` / `Ask Gemma` overrides.
 - **Timeline & Gallery UX**:

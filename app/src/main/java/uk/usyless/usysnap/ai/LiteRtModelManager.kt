@@ -6,6 +6,7 @@ import com.google.ai.edge.litertlm.Backend
 import com.google.ai.edge.litertlm.BackendType
 import com.google.ai.edge.litertlm.Content
 import com.google.ai.edge.litertlm.Contents
+import com.google.ai.edge.litertlm.Conversation
 import com.google.ai.edge.litertlm.ConversationConfig
 import com.google.ai.edge.litertlm.EmbeddingEngine
 import com.google.ai.edge.litertlm.EmbeddingEngineConfig
@@ -59,9 +60,13 @@ class LiteRtModelManager(private val context: Context) {
     private var llmEngine: Engine? = null
     private var loadedLlmKey: String? = null
 
+    @Volatile
+    private var activeConversation: Conversation? = null
+
     private var embeddingEngine: EmbeddingEngine? = null
     private var loadedEmbeddingKey: String? = null
     private var loadedEmbeddingSupportsVision: Boolean = false
+    private var loadedEmbeddingVisionTokens: Int? = null
 
     private val cacheRootDir: File
         get() = File(context.cacheDir, "litert_lm_cache").apply { mkdirs() }
@@ -85,7 +90,7 @@ class LiteRtModelManager(private val context: Context) {
             )
             try {
                 val engine = ensureLlmLoadedLocked(modelPath, preferredBackend)
-                val runner = GemmaSessionRunner(engine)
+                val runner = GemmaSessionRunner(engine) { conv -> activeConversation = conv }
                 block(runner)
             } finally {
                 if (unloadAfter) {
@@ -120,7 +125,11 @@ class LiteRtModelManager(private val context: Context) {
             )
             try {
                 val engine = ensureEmbeddingLoadedLocked(modelPath, preferredBackend)
-                val runner = EmbeddingRunner(engine, supportsVision = loadedEmbeddingSupportsVision)
+                val runner = EmbeddingRunner(
+                    engine = engine,
+                    supportsVision = loadedEmbeddingSupportsVision,
+                    visionTokensPerImage = loadedEmbeddingVisionTokens,
+                )
                 block(runner)
             } finally {
                 if (unloadAfter) {
@@ -137,9 +146,24 @@ class LiteRtModelManager(private val context: Context) {
     }
 
     /**
+     * Interrupts any in-flight Gemma 4 native generation immediately so cancellation does not
+     * wait for the full maxOutputTokens decode loop to finish.
+     */
+    fun cancelActiveInference() {
+        val conv = activeConversation ?: return
+        Log.i(TAG, "Interrupting active Gemma 4 conversation via cancelProcess()")
+        try {
+            conv.cancelProcess()
+        } catch (t: Throwable) {
+            Log.w(TAG, "cancelProcess() threw", t)
+        }
+    }
+
+    /**
      * Releases all loaded LiteRT-LM engines to free native RAM immediately.
      */
     suspend fun unloadAll() = withContext(Dispatchers.IO) {
+        cancelActiveInference()
         inferenceMutex.withLock {
             unloadAllLocked()
         }
@@ -250,12 +274,18 @@ class LiteRtModelManager(private val context: Context) {
 
         var supportsVision = false
         var visionSupportedBackends: List<BackendType> = emptyList()
+        var visionBudgets = IntArray(0)
+        var maxVisionBudget = 0
         try {
             ModelInfo.from(modelPath).use { info ->
                 supportsVision = info.inputModalities().vision
                 if (supportsVision) {
                     visionSupportedBackends = runCatching { info.supportedBackends(Modality.VISION) }
                         .getOrDefault(emptyList())
+                    visionBudgets = runCatching { info.visionSignatureSelection() ?: IntArray(0) }
+                        .getOrDefault(IntArray(0))
+                    maxVisionBudget = runCatching { info.maxVisionTokenBudget() }
+                        .getOrDefault(0)
                 }
             }
         } catch (_: Throwable) {}
@@ -270,10 +300,16 @@ class LiteRtModelManager(private val context: Context) {
         } else {
             null
         }
+        val resolvedVisionTokens = resolveVisionTokensPerImage(
+            supportsVision = supportsVision,
+            availableBudgets = visionBudgets,
+            maxBudget = maxVisionBudget,
+        )
         val cacheDir = File(cacheRootDir, "embed").apply { mkdirs() }.absolutePath
         Log.i(
             TAG,
-            "Initializing EmbeddingGemma 2: backend=${backend.name} vision=${visionBackend?.name}",
+            "Initializing EmbeddingGemma 2: backend=${backend.name} vision=${visionBackend?.name} " +
+                "visionTokens=$resolvedVisionTokens (supported=${visionBudgets.contentToString()} max=$maxVisionBudget)",
         )
 
         val config = EmbeddingEngineConfig(
@@ -281,7 +317,7 @@ class LiteRtModelManager(private val context: Context) {
             backend = backend,
             visionBackend = visionBackend,
             cacheDir = cacheDir,
-            visionTokensPerImage = if (supportsVision) EmbeddingRunner.DEFAULT_VISION_TOKENS_PER_IMAGE else null,
+            visionTokensPerImage = resolvedVisionTokens,
         )
         val engine = EmbeddingEngine(config)
         try {
@@ -293,6 +329,7 @@ class LiteRtModelManager(private val context: Context) {
         embeddingEngine = engine
         loadedEmbeddingKey = key
         loadedEmbeddingSupportsVision = supportsVision
+        loadedEmbeddingVisionTokens = resolvedVisionTokens
         return engine
     }
 
@@ -340,6 +377,7 @@ class LiteRtModelManager(private val context: Context) {
         embeddingEngine = null
         loadedEmbeddingKey = null
         loadedEmbeddingSupportsVision = false
+        loadedEmbeddingVisionTokens = null
     }
 
     private fun unloadAllLocked() {
@@ -354,10 +392,35 @@ class LiteRtModelManager(private val context: Context) {
 
     companion object {
         private const val TAG = "LiteRtModelManager"
+
+        /**
+         * Chooses the best supported vision token budget from the model's compiled signatures
+         * without ever exceeding the bundle's maximum capacity (e.g., 140 on mobile 440M bundles,
+         * 280 on larger bundles).
+         */
+        internal fun resolveVisionTokensPerImage(
+            supportsVision: Boolean,
+            availableBudgets: IntArray,
+            maxBudget: Int,
+            preferredTarget: Int = EmbeddingRunner.PREFERRED_VISION_TOKENS_PER_IMAGE,
+        ): Int? {
+            if (!supportsVision) return null
+            val positive = availableBudgets.filter { it > 0 }
+            if (positive.isNotEmpty()) {
+                return positive.filter { it <= preferredTarget }.maxOrNull() ?: positive.min()
+            }
+            if (maxBudget > 0) {
+                return minOf(preferredTarget, maxBudget)
+            }
+            return null
+        }
     }
 }
 
-class GemmaSessionRunner(private val engine: Engine) {
+class GemmaSessionRunner(
+    private val engine: Engine,
+    private val onActiveConversation: (Conversation?) -> Unit = {},
+) {
 
     /**
      * Transcribes a <=30s 16 kHz mono WAV segment using the official Gemma 4 ASR prompt.
@@ -370,16 +433,21 @@ class GemmaSessionRunner(private val engine: Engine) {
             thinkingConfig = ThinkingConfig(enableThinking = false),
         )
         engine.createConversation(config).use { conversation ->
-            val response = conversation.sendMessage(
-                Contents.of(
-                    Content.AudioBytes(wavBytes),
-                    Content.Text(prompt),
-                ),
-            )
-            return response.extractPlainText()
-                .replace('\n', ' ')
-                .replace(Regex("\\s+"), " ")
-                .trim()
+            onActiveConversation(conversation)
+            try {
+                val response = conversation.sendMessage(
+                    Contents.of(
+                        Content.AudioBytes(wavBytes),
+                        Content.Text(prompt),
+                    ),
+                )
+                return response.extractPlainText()
+                    .replace('\n', ' ')
+                    .replace(Regex("\\s+"), " ")
+                    .trim()
+            } finally {
+                onActiveConversation(null)
+            }
         }
     }
 
@@ -396,13 +464,18 @@ class GemmaSessionRunner(private val engine: Engine) {
             thinkingConfig = ThinkingConfig(enableThinking = false),
         )
         engine.createConversation(config).use { conversation ->
-            val response = conversation.sendMessage(
-                Contents.of(
-                    Content.ImageBytes(imageBytes),
-                    Content.Text(prompt),
-                ),
-            )
-            return response.extractPlainText().trim()
+            onActiveConversation(conversation)
+            try {
+                val response = conversation.sendMessage(
+                    Contents.of(
+                        Content.ImageBytes(imageBytes),
+                        Content.Text(prompt),
+                    ),
+                )
+                return response.extractPlainText().trim()
+            } finally {
+                onActiveConversation(null)
+            }
         }
     }
 
@@ -419,8 +492,13 @@ class GemmaSessionRunner(private val engine: Engine) {
             thinkingConfig = ThinkingConfig(enableThinking = false),
         )
         engine.createConversation(config).use { conversation ->
-            val response = conversation.sendMessage(prompt)
-            return response.extractPlainText().trim()
+            onActiveConversation(conversation)
+            try {
+                val response = conversation.sendMessage(prompt)
+                return response.extractPlainText().trim()
+            } finally {
+                onActiveConversation(null)
+            }
         }
     }
 
@@ -443,6 +521,7 @@ class GemmaSessionRunner(private val engine: Engine) {
 class EmbeddingRunner(
     private val engine: EmbeddingEngine,
     val supportsVision: Boolean = false,
+    val visionTokensPerImage: Int? = null,
 ) {
 
     fun embedDocument(title: String?, content: String): FloatArray {
@@ -464,7 +543,7 @@ class EmbeddingRunner(
         require(supportsVision) { "Loaded EmbeddingGemma 2 model does not support vision inputs." }
         return embedRaw(
             inputs = listOf(InputData.Image(imageBytes)),
-            visionTokensPerImage = DEFAULT_VISION_TOKENS_PER_IMAGE,
+            visionTokensPerImage = visionTokensPerImage,
         )
     }
 
@@ -491,9 +570,10 @@ class EmbeddingRunner(
         const val MRL_EMBEDDING_DIM = 256
 
         /**
-         * Default soft vision token budget for EmbeddingGemma 2 (supported: 70, 140, 280, 560, 1120).
+         * Preferred soft vision token budget ceiling; automatically clamped to each model's
+         * compiled signature limit (e.g., 140 on mobile 440M bundles, 280 when supported).
          */
-        const val DEFAULT_VISION_TOKENS_PER_IMAGE = 280
+        const val PREFERRED_VISION_TOKENS_PER_IMAGE = 280
 
         fun truncateAndL2Normalize(vector: FloatArray, targetDim: Int = MRL_EMBEDDING_DIM): FloatArray {
             if (vector.isEmpty()) return vector

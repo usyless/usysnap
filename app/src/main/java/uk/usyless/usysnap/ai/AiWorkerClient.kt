@@ -59,6 +59,7 @@ class AiWorkerClient(
     private var isBound = false
     private var pendingConnect: CompletableDeferred<Messenger>? = null
     private var idleShutdownJob: Job? = null
+    private var cancelWatchdogJob: Job? = null
 
     private val pendingSearches = ConcurrentHashMap<String, CompletableDeferred<SearchResultPayload>>()
     private val searchProgressCallbacks = ConcurrentHashMap<String, (String) -> Unit>()
@@ -78,6 +79,8 @@ class AiWorkerClient(
                         if (decoded != null) {
                             _indexingState.value = decoded
                             if (!decoded.isRunning && decoded.phase != IndexingPhase.IDLE) {
+                                cancelWatchdogJob?.cancel()
+                                cancelWatchdogJob = null
                                 scope.launch {
                                     timelineRepository.load()
                                     scheduleShutdownIfIdle(delayMs = 1_500L)
@@ -176,9 +179,26 @@ class AiWorkerClient(
     }
 
     fun startIndexing(settings: AppSettings, forceSuggestionsRefresh: Boolean = false) {
+        if (_indexingState.value.isRunning) return
+        _indexingState.value = IndexingState(
+            isRunning = true,
+            isCancelling = false,
+            phase = if (forceSuggestionsRefresh) IndexingPhase.GENERATING_SUGGESTIONS else IndexingPhase.EXTRACTING_GEMMA,
+            currentDetail = "Starting isolated AI worker…",
+        )
         scope.launch {
             idleShutdownJob?.cancel()
+            cancelWatchdogJob?.cancel()
             try {
+                // Promote :ai to a short-lived foreground service while indexing is active
+                // so switching apps or locking the screen does not kill Gemma 4 / EmbeddingGemma 2 mid-run.
+                try {
+                    context.startForegroundService(
+                        Intent(context, AiWorkerService::class.java).apply {
+                            action = AiWorkerService.ACTION_START_FOREGROUND_INDEXING
+                        },
+                    )
+                } catch (_: Exception) {}
                 val remote = ensureConnected()
                 val payload = StartIndexingPayload(
                     settings = AiSettingsPayload.from(settings),
@@ -192,6 +212,7 @@ class AiWorkerClient(
             } catch (t: Throwable) {
                 _indexingState.value = IndexingState(
                     isRunning = false,
+                    isCancelling = false,
                     phase = IndexingPhase.ERROR,
                     lastError = t.message ?: "Failed to start AI worker",
                 )
@@ -200,19 +221,45 @@ class AiWorkerClient(
     }
 
     fun stopIndexing() {
+        val current = _indexingState.value
+        if (!current.isRunning || current.isCancelling) return
+
+        // Immediate UI feedback while :ai interrupts native inference & unloads the model
+        _indexingState.value = current.copy(
+            isRunning = true,
+            isCancelling = true,
+            phase = IndexingPhase.CANCELLING,
+            currentDetail = "Stopping active model & freeing memory…",
+        )
+
         scope.launch {
             val remote = remoteMessenger
             if (remote != null) {
                 try {
                     sendRemote(remote, AiWorkerProtocol.MSG_STOP_INDEXING, null)
                 } catch (_: Exception) {}
+                // Safety watchdog in case a native GPU call takes unusually long to unwind
+                cancelWatchdogJob?.cancel()
+                cancelWatchdogJob = scope.launch {
+                    delay(15_000L)
+                    if (_indexingState.value.isCancelling) {
+                        shutdownLocked()
+                        _indexingState.value = IndexingState(
+                            isRunning = false,
+                            isCancelling = false,
+                            phase = IndexingPhase.CANCELLED,
+                            currentDetail = "Indexing stopped.",
+                        )
+                    }
+                }
             } else {
-                _indexingState.value = _indexingState.value.copy(
+                _indexingState.value = IndexingState(
                     isRunning = false,
+                    isCancelling = false,
                     phase = IndexingPhase.CANCELLED,
+                    currentDetail = "Indexing stopped.",
                 )
             }
-            scheduleShutdownIfIdle(delayMs = 1_200L)
         }
     }
 
@@ -374,12 +421,24 @@ class AiWorkerClient(
         pendingConnect = null
         _runtimeStatus.value = ModelRuntimeStatus()
 
+        cancelWatchdogJob?.cancel()
+        cancelWatchdogJob = null
         if (_indexingState.value.isRunning) {
-            _indexingState.value = _indexingState.value.copy(
-                isRunning = false,
-                phase = IndexingPhase.ERROR,
-                lastError = reason,
-            )
+            if (_indexingState.value.isCancelling) {
+                _indexingState.value = IndexingState(
+                    isRunning = false,
+                    isCancelling = false,
+                    phase = IndexingPhase.CANCELLED,
+                    currentDetail = "Indexing stopped. Models unloaded.",
+                )
+            } else {
+                _indexingState.value = _indexingState.value.copy(
+                    isRunning = false,
+                    isCancelling = false,
+                    phase = IndexingPhase.ERROR,
+                    lastError = reason,
+                )
+            }
         }
         val err = IllegalStateException(reason)
         pendingSearches.keys.toList().forEach { id ->

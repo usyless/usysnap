@@ -134,8 +134,7 @@ fun TimelineScreen(
     onSelectSearchMode: (SearchModePreference) -> Unit,
     onSubmitSearch: (String?, SearchModePreference?) -> Unit,
     onClearSearch: () -> Unit,
-    onToggleIndexing: () -> Unit,
-    onRebuildIndex: () -> Unit,
+    onToggleIndexing: (Boolean) -> Unit,
     onDismissSuggestion: (String) -> Unit,
     onTogglePlay: (TimelineItem) -> Unit,
     onSeek: (TimelineItem, Float) -> Unit,
@@ -363,7 +362,6 @@ fun TimelineScreen(
                 indexingState = indexingState,
                 isSearching = searchState.isSearching,
                 onToggleIndexing = onToggleIndexing,
-                onRebuildIndex = onRebuildIndex,
                 onOpenModelSettings = onOpenModelSettings,
             )
         }
@@ -509,6 +507,7 @@ fun TimelineScreen(
                         playbackState = playbackState,
                         thumbFile = thumbFileFor(hit.item),
                         matchBadge = "%.0f%% match".format((hit.score * 100f).coerceIn(1f, 99f)),
+                        isIndexingRunning = indexingState.isRunning,
                         isSelected = isSelected,
                         isSelectionMode = isSelectionMode,
                         onTogglePlay = { onTogglePlay(hit.item) },
@@ -659,6 +658,7 @@ fun TimelineScreen(
                                 playbackState = playbackState,
                                 thumbFile = thumbFileFor(entry),
                                 matchBadge = null,
+                                isIndexingRunning = indexingState.isRunning,
                                 isSelected = entry.id in selectedIds,
                                 isSelectionMode = isSelectionMode,
                                 onTogglePlay = { onTogglePlay(entry) },
@@ -884,18 +884,22 @@ private fun ManualIndexingBar(
     hasEmbed: Boolean,
     indexingState: IndexingState,
     isSearching: Boolean,
-    onToggleIndexing: () -> Unit,
-    onRebuildIndex: () -> Unit,
+    onToggleIndexing: (Boolean) -> Unit,
     onOpenModelSettings: () -> Unit,
 ) {
     val modelsReady = hasGemma || hasEmbed
+    val isCancelling = indexingState.isRunning && indexingState.isCancelling
+    val hasError = !indexingState.isRunning &&
+        indexingState.phase == IndexingPhase.ERROR &&
+        !indexingState.lastError.isNullOrBlank()
     Card(
         shape = RoundedCornerShape(24.dp),
         colors = CardDefaults.cardColors(
-            containerColor = if (indexingState.isRunning) {
-                MaterialTheme.colorScheme.primaryContainer
-            } else {
-                MaterialTheme.colorScheme.surfaceContainerHigh
+            containerColor = when {
+                isCancelling -> MaterialTheme.colorScheme.secondaryContainer
+                indexingState.isRunning -> MaterialTheme.colorScheme.primaryContainer
+                hasError -> MaterialTheme.colorScheme.errorContainer
+                else -> MaterialTheme.colorScheme.surfaceContainerHigh
             },
         ),
         modifier = Modifier.fillMaxWidth(),
@@ -912,7 +916,9 @@ private fun ManualIndexingBar(
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = when {
+                            isCancelling -> "Cancelling indexing…"
                             indexingState.isRunning -> indexingState.phase.label
+                            hasError -> "Indexing stopped with error"
                             !modelsReady -> "On-Device AI Models Not Set"
                             totalItems == 0 -> "Manual Indexing Ready"
                             pendingCount > 0 -> "$pendingCount of $totalItems pending indexing"
@@ -920,19 +926,29 @@ private fun ManualIndexingBar(
                         },
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.Bold,
+                        color = if (hasError) {
+                            MaterialTheme.colorScheme.onErrorContainer
+                        } else {
+                            MaterialTheme.colorScheme.onSurface
+                        },
                     )
                     Text(
                         text = when {
+                            isCancelling -> indexingState.currentDetail.ifBlank { "Stopping active model & freeing memory…" }
                             indexingState.isRunning -> indexingState.currentDetail
-                            indexingState.phase == IndexingPhase.ERROR && !indexingState.lastError.isNullOrBlank() ->
-                                indexingState.lastError
+                            hasError -> indexingState.lastError.orEmpty()
                             !modelsReady -> "Add Gemma 4 E4B & EmbeddingGemma 2 in Settings (100% offline, zero idle battery)."
                             !hasGemma -> "EmbeddingGemma 2 ready · Add Gemma 4 E4B for transcription & Q&A."
                             !hasEmbed -> "Gemma 4 E4B ready · Add EmbeddingGemma 2 for semantic search."
+                            pendingCount == 0 && totalItems > 0 -> "Up to date. Tap Insights to refresh Mind Space suggestions."
                             else -> "Runs only when you toggle it on. Models unload automatically when finished."
                         },
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = if (hasError) {
+                            MaterialTheme.colorScheme.onErrorContainer
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
                     )
                 }
 
@@ -940,9 +956,16 @@ private fun ManualIndexingBar(
                     FilledTonalButton(onClick = onOpenModelSettings) {
                         Text("Models")
                     }
+                } else if (isCancelling) {
+                    FilledTonalButton(
+                        onClick = {},
+                        enabled = false,
+                    ) {
+                        Text("Stopping…")
+                    }
                 } else if (indexingState.isRunning) {
                     Button(
-                        onClick = onToggleIndexing,
+                        onClick = { onToggleIndexing(false) },
                         colors = ButtonDefaults.buttonColors(
                             containerColor = MaterialTheme.colorScheme.error,
                             contentColor = MaterialTheme.colorScheme.onError,
@@ -956,37 +979,37 @@ private fun ManualIndexingBar(
                         Spacer(modifier = Modifier.width(6.dp))
                         Text("Stop")
                     }
-                } else {
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Button(
-                            onClick = onToggleIndexing,
-                            enabled = !isSearching && totalItems > 0,
-                        ) {
-                            Icon(
-                                painter = painterResource(R.drawable.ic_sparkle),
-                                contentDescription = null,
-                                modifier = Modifier.size(16.dp),
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(if (pendingCount > 0) "Index ($pendingCount)" else "Refresh")
-                        }
-                        if (pendingCount == 0 && totalItems > 0) {
-                            IconButton(
-                                onClick = onRebuildIndex,
-                                enabled = !isSearching,
-                            ) {
-                                Icon(
-                                    painter = painterResource(R.drawable.ic_refresh),
-                                    contentDescription = "Rebuild full index",
-                                )
-                            }
-                        }
+                } else if (pendingCount > 0) {
+                    Button(
+                        onClick = { onToggleIndexing(false) },
+                        enabled = !isSearching && totalItems > 0,
+                    ) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_sparkle),
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Index ($pendingCount)")
+                    }
+                } else if (hasGemma && totalItems > 0) {
+                    FilledTonalButton(
+                        onClick = { onToggleIndexing(true) },
+                        enabled = !isSearching,
+                    ) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_sparkle),
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Insights")
                     }
                 }
             }
 
             if (indexingState.isRunning) {
-                if (indexingState.totalCount > 1) {
+                if (!isCancelling && indexingState.totalCount > 1) {
                     LinearProgressIndicator(
                         progress = { indexingState.progress },
                         modifier = Modifier
@@ -1352,6 +1375,7 @@ private fun TimelineEntryCard(
     playbackState: PlaybackState,
     thumbFile: File?,
     matchBadge: String?,
+    isIndexingRunning: Boolean,
     isSelected: Boolean,
     isSelectionMode: Boolean,
     onTogglePlay: () -> Unit,
@@ -1459,7 +1483,11 @@ private fun TimelineEntryCard(
                     )
                 }
 
-                StatusPill(status = item.processingStatus, matchBadge = matchBadge)
+                StatusPill(
+                    status = item.processingStatus,
+                    matchBadge = matchBadge,
+                    isIndexingRunning = isIndexingRunning,
+                )
             }
 
             // Voice waveform OR wide screenshot preview
@@ -1980,12 +2008,18 @@ private fun TimelineDetailDialog(
 }
 
 @Composable
-private fun StatusPill(status: ProcessingStatus, matchBadge: String?) {
+private fun StatusPill(
+    status: ProcessingStatus,
+    matchBadge: String?,
+    isIndexingRunning: Boolean,
+) {
     val (label, containerColor) = when {
         matchBadge != null -> matchBadge to MaterialTheme.colorScheme.primaryContainer
         status == ProcessingStatus.COMPLETED -> "Indexed" to MaterialTheme.colorScheme.primaryContainer
-        status == ProcessingStatus.PROCESSING -> "Indexing…" to MaterialTheme.colorScheme.tertiaryContainer
-        status == ProcessingStatus.QUEUED -> "Embedding…" to MaterialTheme.colorScheme.secondaryContainer
+        status == ProcessingStatus.PROCESSING -> (if (isIndexingRunning) "Indexing…" else "Pending") to
+            if (isIndexingRunning) MaterialTheme.colorScheme.tertiaryContainer else MaterialTheme.colorScheme.surfaceContainerHighest
+        status == ProcessingStatus.QUEUED -> (if (isIndexingRunning) "Embedding…" else "Needs embed") to
+            MaterialTheme.colorScheme.secondaryContainer
         status == ProcessingStatus.FAILED -> "Failed" to MaterialTheme.colorScheme.errorContainer
         else -> "Pending" to MaterialTheme.colorScheme.surfaceContainerHighest
     }

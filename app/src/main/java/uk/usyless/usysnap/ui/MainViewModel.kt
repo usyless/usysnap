@@ -161,7 +161,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _hardwareCapabilities.value = AudioDeviceInspector.inspect(app)
         scanModelsDirectory()
         viewModelScope.launch {
-            container.timelineRepository.load()
+            container.timelineRepository.load(recoverInterrupted = !indexingState.value.isRunning)
         }
     }
 
@@ -425,9 +425,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     // --- Manual Indexing (Zero background work) ---
 
-    fun toggleIndexing() {
+    fun toggleIndexing(forceSuggestionsRefresh: Boolean = false) {
         if (indexingState.value.isRunning) {
-            container.aiWorkerClient.stopIndexing()
+            if (!indexingState.value.isCancelling) {
+                container.aiWorkerClient.stopIndexing()
+            }
             return
         }
         if (_searchState.value.isSearching) {
@@ -441,26 +443,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _messages.tryEmit("Select Gemma 4 E4B & EmbeddingGemma 2 models in Settings first.")
             return
         }
-        container.aiWorkerClient.startIndexing(current, forceSuggestionsRefresh = false)
-    }
-
-    fun rebuildFullIndex() {
-        if (indexingState.value.isRunning || _searchState.value.isSearching) {
-            _messages.tryEmit("Finish or stop the active AI task first.")
+        if (forceSuggestionsRefresh && !hasGemma) {
+            _messages.tryEmit("Add Gemma 4 E4B in Settings to refresh Mind Space insights.")
             return
         }
-        val current = settings.value
-        val hasGemma = current.gemmaModelPath?.let { File(it).exists() } == true
-        val hasEmbed = current.embeddingModelPath?.let { File(it).exists() } == true
-        if (!hasGemma && !hasEmbed) {
-            _messages.tryEmit("Select models in Settings first.")
-            return
-        }
-        viewModelScope.launch {
-            container.aiWorkerClient.shutdownWorkerNow()
-            container.timelineRepository.purgeAllAiIndex()
-            container.aiWorkerClient.startIndexing(current, forceSuggestionsRefresh = true)
-        }
+        container.aiWorkerClient.startIndexing(current, forceSuggestionsRefresh = forceSuggestionsRefresh)
     }
 
     // --- Time-Aware Smart Search & Mind Space Q&A (Never parallel!) ---

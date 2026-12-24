@@ -463,6 +463,7 @@ class SnapKeyListenerService : Service() {
                     description = "Prompts to resume listening after a phone reboot or update."
                 },
             )
+            uk.usyless.usysnap.ai.AiWorkerService.ensureIndexingChannel(context)
         }
 
         fun showResumeNotification(context: Context) {

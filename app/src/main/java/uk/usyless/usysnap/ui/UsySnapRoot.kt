@@ -151,7 +151,6 @@ fun UsySnapRoot(
                     onSubmitSearch = { q, mode -> viewModel.submitSearch(q, mode) },
                     onClearSearch = viewModel::clearSearch,
                     onToggleIndexing = viewModel::toggleIndexing,
-                    onRebuildIndex = viewModel::rebuildFullIndex,
                     onDismissSuggestion = viewModel::dismissSuggestion,
                     onTogglePlay = viewModel::togglePlay,
                     onSeek = viewModel::seekPlay,

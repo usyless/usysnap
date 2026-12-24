@@ -93,6 +93,7 @@ data class InspectModelPayload(
 @Serializable
 data class IndexingStatePayload(
     val isRunning: Boolean,
+    val isCancelling: Boolean = false,
     val phase: IndexingPhase,
     val completedCount: Int,
     val totalCount: Int,
@@ -102,6 +103,7 @@ data class IndexingStatePayload(
 ) {
     fun toDomain(): IndexingState = IndexingState(
         isRunning = isRunning,
+        isCancelling = isCancelling,
         phase = phase,
         completedCount = completedCount,
         totalCount = totalCount,
@@ -113,6 +115,7 @@ data class IndexingStatePayload(
     companion object {
         fun from(s: IndexingState): IndexingStatePayload = IndexingStatePayload(
             isRunning = s.isRunning,
+            isCancelling = s.isCancelling,
             phase = s.phase,
             completedCount = s.completedCount,
             totalCount = s.totalCount,
