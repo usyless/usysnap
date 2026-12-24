@@ -34,7 +34,7 @@ kotlin {
 }
 
 android {
-    namespace = "dev.usy.usysnap"
+    namespace = "uk.usyless.usysnap"
     buildToolsVersion = "37.0.0"
     compileSdk {
         version = release(37) {
@@ -43,7 +43,7 @@ android {
     }
 
     defaultConfig {
-        applicationId = "dev.usy.usysnap"
+        applicationId = "uk.usyless.usysnap"
         minSdk = 37
         targetSdk = 37
         versionCode = appVersionCode

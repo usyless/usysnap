@@ -3,7 +3,7 @@
 A dedicated, Android 17–only, Material 3 Expressive utility for the **OPPO Find X9 Pro** that remaps the hardware **Snap Key** with minimal permissions and near-zero idle overhead:
 
 - **Single press** → Triggers the **native OPPO ColorOS screenshot** immediately (no double-tap wait), complete with OPPO's native animation, preview thumbnail, and scroll-screenshot toolbar.
-- **Press & hold** → Records an **uncompressed high-quality WAV voice note** using Android's `AudioRecord` API while the button is held, and saves it automatically when you release.
+- **Press & hold** → Records an **uncompressed high-quality WAV voice note** using Android's `AudioRecord` API while the button is held, displays a live animated recording pill physically next to the left-edge Snap Key, and saves automatically when you release.
 
 Inspired by the logcat mechanism in [snapkey-mapper](https://github.com/Damien-llado/snapkey-mapper), pared down to a "lite" PC-granted setup with **no `INTERNET` permission**, no wireless debugging stack, and a log reader tuned specifically for the OPPO Find X9 Pro.
 
@@ -25,7 +25,7 @@ logcat -v brief -v uid -T 1 -b main,system --uid=1000 -e KEYCODE_ACTION_BUTTON_C
 ### 2. Minimal Permissions (No Internet, No Overlay, No Screen Reading)
 - **`READ_LOGS`**: Granted once via ADB from your PC.
 - **`RECORD_AUDIO`** & **`FOREGROUND_SERVICE_MICROPHONE`**: Used for press-and-hold `AudioRecord` capture. The service starts from the foreground with `specialUse | microphone` so Android 17 grants valid While-In-Use microphone capability, while `AudioRecord` is only opened during an active hold — meaning the **green microphone privacy dot only appears while you are actively holding the button**.
-- **`AccessibilityService` (`SnapScreenshotService`)**: Configured with `canRetrieveWindowContent="false"` and zero subscribed event types. It exists solely to call `performGlobalAction(GLOBAL_ACTION_TAKE_SCREENSHOT)` for the native OPPO screenshot.
+- **`AccessibilityService` (`SnapScreenshotService`)**: Configured with `canRetrieveWindowContent="false"` and zero subscribed event types. Used strictly for calling `performGlobalAction(GLOBAL_ACTION_TAKE_SCREENSHOT)` and displaying the hardware-aligned recording animation pill via `TYPE_ACCESSIBILITY_OVERLAY` (so no `SYSTEM_ALERT_WINDOW` permission is needed).
 - **No `INTERNET` permission**, no `SYSTEM_ALERT_WINDOW`, no `QUERY_ALL_PACKAGES`.
 
 ### 3. Studio-Grade `AudioRecord` Capture
@@ -38,7 +38,7 @@ Configurable directly inside **Audio & Key**:
 
 ### 4. Extensible Architecture (Future Transcription & Screenshot Processing)
 - `VoiceNote` records include forward-compatible `transcript`, `summary`, `processingStatus`, and `tags` fields persisted alongside the uncompressed WAV files.
-- `VoiceNoteProcessor` and `ScreenshotProcessor` hooks in `dev.usy.usysnap.data.CapturePostProcessor` allow plugging in on-device or API transcription / OCR pipelines later without rewriting capture or storage.
+- `VoiceNoteProcessor` and `ScreenshotProcessor` hooks in `uk.usyless.usysnap.data.CapturePostProcessor` allow plugging in on-device or API transcription / OCR pipelines later without rewriting capture or storage.
 
 ---
 
@@ -54,7 +54,7 @@ The app detects missing permissions automatically and walks you through each ste
    - On ColorOS, turn on **Disable permission monitoring** (named **Disable system optimisation** on some builds — switch system language to English temporarily if it is hidden; if you toggled it off and back on, reboot once before granting).
    - Connect via USB and run:
      ```bash
-     adb shell pm grant dev.usy.usysnap android.permission.READ_LOGS
+     adb shell pm grant uk.usyless.usysnap android.permission.READ_LOGS
      ```
 3. **Enable Native Screenshot Service**:
    - Open **Accessibility → Downloaded apps → UsySnap Screenshot Trigger** and turn it on.

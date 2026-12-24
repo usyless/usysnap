@@ -8,10 +8,10 @@
 -keepclasseswithmembers class kotlinx.serialization.json.** {
     kotlinx.serialization.KSerializer serializer(...);
 }
--keep,includedescriptorclasses class dev.usy.usysnap.data.**$$serializer { *; }
--keepclassmembers class dev.usy.usysnap.data.** {
+-keep,includedescriptorclasses class uk.usyless.usysnap.data.**$$serializer { *; }
+-keepclassmembers class uk.usyless.usysnap.data.** {
     *** Companion;
 }
--keepclasseswithmembers class dev.usy.usysnap.data.** {
+-keepclasseswithmembers class uk.usyless.usysnap.data.** {
     kotlinx.serialization.KSerializer serializer(...);
 }
