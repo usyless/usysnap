@@ -2,8 +2,10 @@
 
 A dedicated, Android 17–only, Material 3 Expressive utility for the **OPPO Find X9 Pro** that remaps the hardware **Snap Key** with minimal permissions and near-zero idle overhead:
 
-- **Single press** → Triggers the **native OPPO ColorOS screenshot** immediately (no double-tap wait), complete with OPPO's native animation, preview thumbnail, and scroll-screenshot toolbar.
-- **Press & hold** → Records an **uncompressed high-quality WAV voice note** using Android's `AudioRecord` API while the button is held, displays a live animated recording pill physically next to the left-edge Snap Key, and saves automatically when you release.
+- **Single press** (screen on only) → Triggers the **native OPPO ColorOS screenshot**, complete with OPPO's native animation, preview thumbnail, and scroll-screenshot toolbar.
+- **Double press** → Toggles the **rear flashlight** (works with the screen off, zero extra permissions).
+- **Triple press** → Toggles **hands-free voice recording** (press once to stop & save immediately).
+- **Press & hold** → Records a high-quality voice note (**AAC M4A** or lossless **WAV**) using Android's `AudioRecord` API while the button is held, displays a live animated recording pill physically next to the left-edge Snap Key, and saves automatically when you release.
 
 Inspired by the logcat mechanism in [snapkey-mapper](https://github.com/Damien-llado/snapkey-mapper), pared down to a "lite" PC-granted setup with **no `INTERNET` permission**, no wireless debugging stack, and a log reader tuned specifically for the OPPO Find X9 Pro.
 

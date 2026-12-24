@@ -24,6 +24,7 @@ class SettingsRepository(private val context: Context) {
         val CHANNEL_MODE = stringPreferencesKey("channel_mode")
         val PREFERRED_INPUT_DEVICE_ID = intPreferencesKey("preferred_input_device_id")
         val HOLD_THRESHOLD_MS = longPreferencesKey("hold_threshold_ms")
+        val MULTI_PRESS_WINDOW_MS = longPreferencesKey("multi_press_window_ms")
         val HAPTICS_ENABLED = booleanPreferencesKey("haptics_enabled")
         val RECORDING_POPUP_ENABLED = booleanPreferencesKey("recording_popup_enabled")
         val POPUP_VERTICAL_OFFSET_DP = intPreferencesKey("popup_vertical_offset_dp")
@@ -48,6 +49,7 @@ class SettingsRepository(private val context: Context) {
                 ?: ChannelModeOption.MONO,
             preferredInputDeviceId = prefs[Keys.PREFERRED_INPUT_DEVICE_ID]?.takeIf { it >= 0 },
             holdThresholdMs = (prefs[Keys.HOLD_THRESHOLD_MS] ?: 280L).coerceIn(150L, 600L),
+            multiPressWindowMs = (prefs[Keys.MULTI_PRESS_WINDOW_MS] ?: 300L).coerceIn(200L, 450L),
             hapticsEnabled = prefs[Keys.HAPTICS_ENABLED] ?: true,
             recordingPopupEnabled = prefs[Keys.RECORDING_POPUP_ENABLED] ?: true,
             popupVerticalOffsetDp = (prefs[Keys.POPUP_VERTICAL_OFFSET_DP] ?: 0).coerceIn(-48, 48),
@@ -87,6 +89,10 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setHoldThresholdMs(ms: Long) {
         context.settingsDataStore.edit { it[Keys.HOLD_THRESHOLD_MS] = ms.coerceIn(150L, 600L) }
+    }
+
+    suspend fun setMultiPressWindowMs(ms: Long) {
+        context.settingsDataStore.edit { it[Keys.MULTI_PRESS_WINDOW_MS] = ms.coerceIn(200L, 450L) }
     }
 
     suspend fun setHapticsEnabled(enabled: Boolean) {

@@ -211,6 +211,7 @@ data class AppSettings(
     val channelMode: ChannelModeOption = ChannelModeOption.MONO,
     val preferredInputDeviceId: Int? = null,
     val holdThresholdMs: Long = 280L,
+    val multiPressWindowMs: Long = 300L,
     val hapticsEnabled: Boolean = true,
     val recordingPopupEnabled: Boolean = true,
     val popupVerticalOffsetDp: Int = 0,

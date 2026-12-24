@@ -69,6 +69,7 @@ fun HomeScreen(
     onStartListener: () -> Unit,
     onStopListener: () -> Unit,
     onRestartListener: () -> Unit,
+    onStopActiveRecording: () -> Unit,
     onTestScreenshot: () -> Unit,
     onStartTestRecording: () -> Unit,
     onStopTestRecording: () -> Unit,
@@ -112,6 +113,7 @@ fun HomeScreen(
                 onStartListener = onStartListener,
                 onStopListener = onStopListener,
                 onRestartListener = onRestartListener,
+                onStopActiveRecording = onStopActiveRecording,
             )
         }
 
@@ -203,10 +205,15 @@ fun HomeScreen(
         }
 
         item {
+            DoublePressFlashlightCard(isTorchOn = listenerStatus.isTorchOn)
+        }
+
+        item {
             PressAndHoldActionCard(
                 settings = settings,
                 hasAudioPermission = setupStatus.hasRecordAudio,
                 recordingState = recordingState,
+                isHandsFreeRecording = listenerStatus.isHandsFreeRecording,
                 recordingsCount = recordingsCount,
                 onStartTestRecording = onStartTestRecording,
                 onStopTestRecording = onStopTestRecording,
@@ -229,6 +236,7 @@ private fun HeroStatusCard(
     onStartListener: () -> Unit,
     onStopListener: () -> Unit,
     onRestartListener: () -> Unit,
+    onStopActiveRecording: () -> Unit,
 ) {
     val containerColor by animateColorAsState(
         targetValue = when {
@@ -282,6 +290,7 @@ private fun HeroStatusCard(
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = when {
+                            recordingState.isRecording && listenerStatus.isHandsFreeRecording -> "Hands-Free Recording"
                             recordingState.isRecording -> "Recording Voice Note"
                             listenerStatus.isRunning -> "Snap Key Active"
                             setupStatus.hasReadLogs -> "Listener Paused"
@@ -295,7 +304,12 @@ private fun HeroStatusCard(
                             recordingState.isRecording -> {
                                 val secs = "%.1fs".format(recordingState.elapsedMs / 1000.0)
                                 val src = recordingState.activeSource?.label ?: ""
-                                "$secs · $src · Release key to save"
+                                val hint = if (listenerStatus.isHandsFreeRecording) {
+                                    "Press Snap Key to stop"
+                                } else {
+                                    "Release key to save"
+                                }
+                                "$secs · $src · $hint"
                             }
                             listenerStatus.isRunning -> listenerStatus.lastEventMessage
                             setupStatus.hasReadLogs -> "Start from here so Android 17 grants log & mic access."
@@ -318,7 +332,23 @@ private fun HeroStatusCard(
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                if (listenerStatus.isRunning) {
+                if (recordingState.isRecording && listenerStatus.isHandsFreeRecording) {
+                    Button(
+                        onClick = onStopActiveRecording,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = contentColor,
+                            contentColor = containerColor,
+                        ),
+                    ) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_stop),
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Stop & Save")
+                    }
+                } else if (listenerStatus.isRunning) {
                     Button(
                         onClick = onStopListener,
                         colors = ButtonDefaults.buttonColors(
@@ -698,7 +728,7 @@ private fun SinglePressActionCard(
                         fontWeight = FontWeight.SemiBold,
                     )
                     Text(
-                        text = "Instant trigger (no double-tap delay). Uses ColorOS native screenshot with preview & scroll capture.",
+                        text = "Only fires when screen is on. Triggers ColorOS native screenshot with preview & scroll capture.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -729,10 +759,52 @@ private fun SinglePressActionCard(
 }
 
 @Composable
+private fun DoublePressFlashlightCard(
+    isTorchOn: Boolean,
+) {
+    Card(
+        shape = RoundedCornerShape(24.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(
+            modifier = Modifier.padding(18.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            FilledTonalIconButton(onClick = {}) {
+                Icon(
+                    painter = painterResource(R.drawable.ic_flashlight),
+                    contentDescription = null,
+                )
+            }
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "Double Press",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+                Text(
+                    text = if (isTorchOn) "Flashlight (On)" else "Toggle Flashlight",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text(
+                    text = "Works even with the screen off. Zero extra permissions required.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+    }
+}
+
+@Composable
 private fun PressAndHoldActionCard(
     settings: AppSettings,
     hasAudioPermission: Boolean,
     recordingState: LiveRecordingState,
+    isHandsFreeRecording: Boolean,
     recordingsCount: Int,
     onStartTestRecording: () -> Unit,
     onStopTestRecording: () -> Unit,
@@ -760,17 +832,17 @@ private fun PressAndHoldActionCard(
                 }
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "Press & Hold (${settings.holdThresholdMs} ms)",
+                        text = "Press & Hold (${settings.holdThresholdMs} ms) · Triple Press (Hands-Free)",
                         style = MaterialTheme.typography.labelLarge,
                         color = MaterialTheme.colorScheme.primary,
                     )
                     Text(
-                        text = "Studio Voice Note",
+                        text = if (isHandsFreeRecording) "Voice Note (Hands-Free Active)" else "Studio Voice Note",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold,
                     )
                     Text(
-                        text = "${settings.audioSource.label} · ${settings.sampleRate.label} · ${settings.encoding.shortLabel} · ${settings.channelMode.label}",
+                        text = "${settings.audioSource.label} · ${settings.sampleRate.label} · ${settings.encoding.shortLabel} · ${settings.channelMode.label}. Triple-press to start hands-free, press once to stop.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )

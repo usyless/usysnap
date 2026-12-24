@@ -66,6 +66,7 @@ fun SettingsScreen(
     onSelectChannelMode: (ChannelModeOption) -> Unit,
     onSelectInputDevice: (Int?) -> Unit,
     onChangeHoldThreshold: (Long) -> Unit,
+    onChangeMultiPressWindow: (Long) -> Unit,
     onToggleHaptics: (Boolean) -> Unit,
     onToggleRecordingPopup: (Boolean) -> Unit,
     onChangePopupOffset: (Int) -> Unit,
@@ -392,6 +393,45 @@ fun SettingsScreen(
                             onValueChange = { sliderState.value = it },
                             onValueChangeFinished = {
                                 onChangeHoldThreshold(((sliderState.value / 10f).roundToLong() * 10L))
+                            },
+                        )
+                    }
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+
+                    Column {
+                        val multiSlider = rememberSliderState(
+                            settings.multiPressWindowMs.toFloat(),
+                            0,
+                            200f..450f,
+                        )
+                        LaunchedEffect(settings.multiPressWindowMs) {
+                            val target = settings.multiPressWindowMs.toFloat()
+                            if (kotlin.math.abs(multiSlider.value - target) >= 10f) {
+                                multiSlider.value = target
+                            }
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text("Multi-Press Window", style = MaterialTheme.typography.titleSmall)
+                            Text(
+                                "${((multiSlider.value / 10f).roundToLong() * 10L)} ms",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                        }
+                        Text(
+                            text = "Max gap between clicks for double-press (flashlight) and triple-press (hands-free recording). Lower values make single-press screenshots snappier.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Slider(
+                            state = multiSlider,
+                            onValueChange = { multiSlider.value = it },
+                            onValueChangeFinished = {
+                                onChangeMultiPressWindow(((multiSlider.value / 10f).roundToLong() * 10L))
                             },
                         )
                     }

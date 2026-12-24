@@ -193,6 +193,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch { container.settingsRepository.setHoldThresholdMs(ms) }
     }
 
+    fun setMultiPressWindowMs(ms: Long) {
+        viewModelScope.launch { container.settingsRepository.setMultiPressWindowMs(ms) }
+    }
+
+    fun stopActiveRecording() {
+        if (listenerStatus.value.isRunning) {
+            SnapKeyListenerService.stopActiveRecording(app)
+        } else {
+            stopTestRecording()
+        }
+    }
+
     fun setHapticsEnabled(enabled: Boolean) {
         viewModelScope.launch { container.settingsRepository.setHapticsEnabled(enabled) }
     }

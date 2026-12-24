@@ -11,14 +11,10 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.IBinder
+import android.os.PowerManager
 import android.os.SystemClock
 import android.os.VibrationEffect
 import android.os.VibratorManager
-import uk.usyless.usysnap.R
-import uk.usyless.usysnap.UsySnapApp
-import uk.usyless.usysnap.data.AppSettings
-import uk.usyless.usysnap.data.ScreenshotRecord
-import uk.usyless.usysnap.ui.MainActivity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -27,6 +23,11 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import uk.usyless.usysnap.R
+import uk.usyless.usysnap.UsySnapApp
+import uk.usyless.usysnap.data.AppSettings
+import uk.usyless.usysnap.data.ScreenshotRecord
+import uk.usyless.usysnap.ui.MainActivity
 import java.io.BufferedReader
 import java.io.InputStreamReader
 import java.util.UUID
@@ -34,6 +35,8 @@ import java.util.UUID
 data class ListenerStatus(
     val isRunning: Boolean = false,
     val hasMicForegroundCapability: Boolean = false,
+    val isHandsFreeRecording: Boolean = false,
+    val isTorchOn: Boolean = false,
     val screenshotsTaken: Int = 0,
     val recordingsSaved: Int = 0,
     val lastEventMessage: String = "Idle",
@@ -41,11 +44,10 @@ data class ListenerStatus(
 
 /**
  * Foreground service dedicated exclusively to the OPPO Find X9 Pro Snap Key:
- * - Starts from the foreground with `specialUse | microphone` when RECORD_AUDIO is granted,
- *   granting valid Android 17 While-In-Use microphone capability without activating the green
- *   privacy indicator until the Snap Key is physically held.
- * - Spawns a strictly filtered `logcat` process (`--uid=1000 -e KEYCODE_ACTION_BUTTON_CLICK`)
- *   so this process sleeps at 0% CPU until the Snap Key is pressed.
+ * - Single press (screen on only): triggers native OPPO screenshot.
+ * - Double press: toggles rear flashlight (zero extra permissions, works screen-off).
+ * - Triple press: toggles hands-free high-quality recording (press once to stop & save).
+ * - Press & hold: records while held and saves on release.
  */
 class SnapKeyListenerService : Service() {
 
@@ -53,9 +55,13 @@ class SnapKeyListenerService : Service() {
     private var logProcess: Process? = null
     private var readerThread: Thread? = null
     private var gestureController: SnapKeyGestureController? = null
+    private var torchController: TorchController? = null
 
     @Volatile
     private var stopRequested = false
+
+    @Volatile
+    private var isHandsFreeRecording = false
 
     @Volatile
     private var latestSettings: AppSettings = AppSettings()
@@ -66,6 +72,16 @@ class SnapKeyListenerService : Service() {
     override fun onCreate() {
         super.onCreate()
         ensureChannels(this)
+
+        val torch = TorchController(this)
+        torch.register()
+        torchController = torch
+
+        serviceScope.launch {
+            torch.isTorchOn.collect { on ->
+                _statusFlow.value = _statusFlow.value.copy(isTorchOn = on)
+            }
+        }
         serviceScope.launch {
             appContainer.settingsRepository.settingsFlow.collect { settings ->
                 latestSettings = settings
@@ -77,12 +93,21 @@ class SnapKeyListenerService : Service() {
         when (intent?.action) {
             ACTION_STOP -> {
                 stopRequested = true
-                gestureController?.forceStopHold()
+                if (isHandsFreeRecording) {
+                    serviceScope.launch { handleRecordingEnd() }
+                } else {
+                    gestureController?.forceStopHold()
+                }
                 stopSelf()
                 return START_NOT_STICKY
             }
+
             ACTION_STOP_RECORDING -> {
-                gestureController?.forceStopHold()
+                if (isHandsFreeRecording) {
+                    serviceScope.launch { handleRecordingEnd() }
+                } else {
+                    gestureController?.forceStopHold()
+                }
                 return START_NOT_STICKY
             }
         }
@@ -100,16 +125,15 @@ class SnapKeyListenerService : Service() {
                 NOTIFICATION_ID_ONGOING,
                 buildOngoingNotification(
                     title = "UsySnap is listening",
-                    text = "Tap: native screenshot · Hold: voice note",
+                    text = "Tap: screenshot · 2×: torch · 3×/Hold: voice note",
                 ),
                 serviceType,
             )
-        } catch (e: SecurityException) {
-            // Fallback to specialUse only if microphone FGS start was rejected from background
+        } catch (_: SecurityException) {
             startForeground(
                 NOTIFICATION_ID_ONGOING,
                 buildOngoingNotification(
-                    title = "UsySnap is listening (screenshot only)",
+                    title = "UsySnap is listening (screenshot & torch)",
                     text = "Open app to grant microphone recording capability",
                 ),
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE,
@@ -125,7 +149,6 @@ class SnapKeyListenerService : Service() {
             return START_NOT_STICKY
         }
 
-        // Cancel any lingering "Tap to resume" notification
         getSystemService(NotificationManager::class.java)?.cancel(NOTIFICATION_ID_RESUME)
 
         if (logProcess == null) {
@@ -142,10 +165,15 @@ class SnapKeyListenerService : Service() {
         val controller = SnapKeyGestureController(
             scope = serviceScope,
             holdThresholdMsProvider = { latestSettings.holdThresholdMs },
+            multiPressWindowMsProvider = { latestSettings.multiPressWindowMs },
             minValidEventUptimeMs = (startUptimeMs - 150L).coerceAtLeast(0L),
+            isHandsFreeRecordingProvider = { isHandsFreeRecording },
             onSinglePress = { handleSinglePress() },
+            onDoublePress = { handleDoublePress() },
+            onTriplePress = { handleTriplePress() },
             onHoldStart = { handleHoldStart() },
-            onHoldEnd = { handleHoldEnd() },
+            onHoldEnd = { handleRecordingEnd() },
+            onHandsFreeStop = { handleRecordingEnd() },
         )
         gestureController = controller
 
@@ -155,11 +183,9 @@ class SnapKeyListenerService : Service() {
                 .start()
             logProcess = process
 
-            _statusFlow.value = ListenerStatus(
+            _statusFlow.value = _statusFlow.value.copy(
                 isRunning = true,
                 hasMicForegroundCapability = hasMicCap,
-                screenshotsTaken = _statusFlow.value.screenshotsTaken,
-                recordingsSaved = _statusFlow.value.recordingsSaved,
                 lastEventMessage = "Listening for Find X9 Pro Snap Key",
             )
 
@@ -188,7 +214,7 @@ class SnapKeyListenerService : Service() {
             thread.start()
             readerThread = thread
         } catch (e: Exception) {
-            _statusFlow.value = ListenerStatus(
+            _statusFlow.value = _statusFlow.value.copy(
                 isRunning = false,
                 lastEventMessage = "Log reader failed: ${e.message ?: e.javaClass.simpleName}",
             )
@@ -198,6 +224,14 @@ class SnapKeyListenerService : Service() {
     }
 
     private suspend fun handleSinglePress() {
+        val powerManager = getSystemService(PowerManager::class.java)
+        if (powerManager?.isInteractive != true) {
+            _statusFlow.value = _statusFlow.value.copy(
+                lastEventMessage = "Ignored screenshot (screen off)",
+            )
+            return
+        }
+
         val ok = SnapScreenshotService.takeNativeScreenshot()
         val now = System.currentTimeMillis()
         appContainer.screenshotProcessor.onScreenshotTriggered(
@@ -220,6 +254,45 @@ class SnapKeyListenerService : Service() {
         }
     }
 
+    private fun handleDoublePress() {
+        val newState = torchController?.toggle()
+        if (newState != null) {
+            if (latestSettings.hapticsEnabled) {
+                vibrateTick()
+            }
+            _statusFlow.value = _statusFlow.value.copy(
+                isTorchOn = newState,
+                lastEventMessage = if (newState) "Flashlight turned on" else "Flashlight turned off",
+            )
+        } else {
+            _statusFlow.value = _statusFlow.value.copy(
+                lastEventMessage = "Flashlight unavailable (camera in use)",
+            )
+        }
+    }
+
+    private suspend fun handleTriplePress() {
+        if (isHandsFreeRecording) {
+            handleRecordingEnd()
+            return
+        }
+        val settings = appContainer.settingsRepository.current()
+        if (settings.hapticsEnabled) {
+            vibrateStart()
+        }
+        val started = appContainer.audioRecorder.start(settings)
+        if (started) {
+            isHandsFreeRecording = true
+            _statusFlow.value = _statusFlow.value.copy(
+                isHandsFreeRecording = true,
+                lastEventMessage = "Hands-free recording (${settings.audioSource.shortLabel}) · press key to stop",
+            )
+        } else {
+            val err = appContainer.audioRecorder.state.value.lastError ?: "Could not start recording"
+            _statusFlow.value = _statusFlow.value.copy(lastEventMessage = err)
+        }
+    }
+
     private suspend fun handleHoldStart() {
         val settings = appContainer.settingsRepository.current()
         if (settings.hapticsEnabled) {
@@ -227,7 +300,9 @@ class SnapKeyListenerService : Service() {
         }
         val started = appContainer.audioRecorder.start(settings)
         if (started) {
+            isHandsFreeRecording = false
             _statusFlow.value = _statusFlow.value.copy(
+                isHandsFreeRecording = false,
                 lastEventMessage = "Recording (${settings.audioSource.shortLabel} · ${settings.sampleRate.label})…",
             )
         } else {
@@ -236,7 +311,8 @@ class SnapKeyListenerService : Service() {
         }
     }
 
-    private suspend fun handleHoldEnd() {
+    private suspend fun handleRecordingEnd() {
+        isHandsFreeRecording = false
         val saved = appContainer.audioRecorder.stopAndSave()
         if (latestSettings.hapticsEnabled) {
             vibrateStop()
@@ -245,14 +321,23 @@ class SnapKeyListenerService : Service() {
             val count = _statusFlow.value.recordingsSaved + 1
             val secs = "%.1fs".format(saved.durationMs / 1000.0)
             _statusFlow.value = _statusFlow.value.copy(
+                isHandsFreeRecording = false,
                 recordingsSaved = count,
                 lastEventMessage = "Saved voice note ($secs)",
             )
         } else {
             _statusFlow.value = _statusFlow.value.copy(
+                isHandsFreeRecording = false,
                 lastEventMessage = "Listening for Find X9 Pro Snap Key",
             )
         }
+    }
+
+    private fun vibrateTick() {
+        try {
+            val vm = getSystemService(VibratorManager::class.java) ?: return
+            vm.defaultVibrator.vibrate(VibrationEffect.createPredefined(VibrationEffect.EFFECT_CLICK))
+        } catch (_: Exception) {}
     }
 
     private fun vibrateStart() {
@@ -295,6 +380,9 @@ class SnapKeyListenerService : Service() {
 
     override fun onDestroy() {
         stopRequested = true
+        isHandsFreeRecording = false
+        torchController?.unregister()
+        torchController = null
         gestureController?.cancelAll()
         gestureController = null
         logProcess?.destroy()
@@ -304,6 +392,7 @@ class SnapKeyListenerService : Service() {
         _statusFlow.value = _statusFlow.value.copy(
             isRunning = false,
             hasMicForegroundCapability = false,
+            isHandsFreeRecording = false,
         )
         super.onDestroy()
     }
@@ -333,6 +422,14 @@ class SnapKeyListenerService : Service() {
 
         fun stop(context: Context) {
             context.stopService(Intent(context, SnapKeyListenerService::class.java))
+        }
+
+        fun stopActiveRecording(context: Context) {
+            if (!isRunning) return
+            val intent = Intent(context, SnapKeyListenerService::class.java).apply {
+                action = ACTION_STOP_RECORDING
+            }
+            context.startService(intent)
         }
 
         fun ensureChannels(context: Context) {
