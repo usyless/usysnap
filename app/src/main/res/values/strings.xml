@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">UsySnap</string>
+    <string name="tile_label">UsySnap</string>
+    <string name="accessibility_service_label">UsySnap Screenshot Trigger</string>
+    <string name="accessibility_service_description">Triggers the native OPPO system screenshot when you single-press the Snap Key. Does not read screen content, inputs, or window events.</string>
+</resources>

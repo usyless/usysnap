@@ -1,0 +1,416 @@
+package dev.usy.usysnap.audio
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.content.Context
+import android.content.pm.PackageManager
+import android.media.AudioFormat
+import android.media.AudioRecord
+import android.os.Process
+import dev.usy.usysnap.data.AppSettings
+import dev.usy.usysnap.data.AudioEncodingOption
+import dev.usy.usysnap.data.AudioSourceOption
+import dev.usy.usysnap.data.ChannelModeOption
+import dev.usy.usysnap.data.VoiceNote
+import dev.usy.usysnap.data.VoiceNoteRepository
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import java.io.BufferedOutputStream
+import java.io.File
+import java.io.FileOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import java.util.UUID
+import kotlin.math.abs
+import kotlin.math.min
+import kotlin.math.sqrt
+
+data class LiveRecordingState(
+    val isRecording: Boolean = false,
+    val startedAtEpochMs: Long = 0L,
+    val elapsedMs: Long = 0L,
+    val amplitude: Float = 0f,
+    val activeSource: AudioSourceOption? = null,
+    val activeSampleRateHz: Int = 0,
+    val activeEncoding: AudioEncodingOption? = null,
+    val activeChannelCount: Int = 0,
+    val lastError: String? = null,
+)
+
+private data class ResolvedAudioConfig(
+    val source: AudioSourceOption,
+    val sampleRateHz: Int,
+    val encoding: AudioEncodingOption,
+    val channelMode: ChannelModeOption,
+    val bufferSizeBytes: Int,
+)
+
+class HighQualityAudioRecorder(
+    private val context: Context,
+    private val repository: VoiceNoteRepository,
+) {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val mutex = Mutex()
+
+    private val _state = MutableStateFlow(LiveRecordingState())
+    val state: StateFlow<LiveRecordingState> = _state.asStateFlow()
+
+    private var activeRecord: AudioRecord? = null
+    private var writerJob: Job? = null
+    private var activeFile: File? = null
+    private var activeConfig: ResolvedAudioConfig? = null
+    private var activeStartedAtMs: Long = 0L
+    private var totalBytesWritten: Long = 0L
+    private val collectedPeaks = mutableListOf<Float>()
+
+    @SuppressLint("MissingPermission")
+    suspend fun start(settings: AppSettings): Boolean = mutex.withLock {
+        if (_state.value.isRecording) return true
+        if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            _state.value = LiveRecordingState(lastError = "Microphone permission is not granted.")
+            return false
+        }
+
+        val (record, resolved) = createBestAudioRecord(settings) ?: run {
+            _state.value = LiveRecordingState(lastError = "Could not initialize AudioRecord with selected source.")
+            return false
+        }
+
+        AudioDeviceInspector.findInputDevice(context, settings.preferredInputDeviceId)?.let { dev ->
+            try {
+                record.setPreferredDevice(dev)
+            } catch (_: Exception) {
+                // Keep default routing if HAL rejects preferred device
+            }
+        }
+
+        val now = System.currentTimeMillis()
+        val id = UUID.randomUUID().toString()
+        val stamp = FILE_STAMP_FORMAT.format(Instant.ofEpochMilli(now).atZone(ZoneId.systemDefault()))
+        val fileName = "snap_${stamp}_${id.take(6)}.wav"
+        val targetFile = repository.createTargetFile(fileName)
+
+        try {
+            record.startRecording()
+            if (record.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+                record.release()
+                _state.value = LiveRecordingState(
+                    lastError = "Microphone capture blocked by system. Restart listener from app.",
+                )
+                return false
+            }
+        } catch (e: Exception) {
+            try { record.release() } catch (_: Exception) {}
+            _state.value = LiveRecordingState(lastError = "Recording failed: ${e.message ?: e.javaClass.simpleName}")
+            return false
+        }
+
+        activeRecord = record
+        activeFile = targetFile
+        activeConfig = resolved
+        activeStartedAtMs = now
+        totalBytesWritten = 0L
+        synchronized(collectedPeaks) { collectedPeaks.clear() }
+
+        _state.value = LiveRecordingState(
+            isRecording = true,
+            startedAtEpochMs = now,
+            elapsedMs = 0L,
+            amplitude = 0f,
+            activeSource = resolved.source,
+            activeSampleRateHz = resolved.sampleRateHz,
+            activeEncoding = resolved.encoding,
+            activeChannelCount = resolved.channelMode.channelCount,
+            lastError = null,
+        )
+
+        writerJob = scope.launch {
+            captureLoop(record, targetFile, resolved, now)
+        }
+        return true
+    }
+
+    suspend fun stopAndSave(): VoiceNote? = mutex.withLock {
+        val record = activeRecord ?: return null
+        val file = activeFile ?: return null
+        val config = activeConfig ?: return null
+        val job = writerJob
+        val startedAt = activeStartedAtMs
+
+        activeRecord = null
+        activeFile = null
+        activeConfig = null
+        writerJob = null
+
+        try { record.stop() } catch (_: Exception) {}
+        job?.cancelAndJoin()
+        try { record.release() } catch (_: Exception) {}
+
+        val bytesWritten = totalBytesWritten
+        val bytesPerSecond = config.sampleRateHz.toLong() *
+            config.channelMode.channelCount.toLong() *
+            (config.encoding.bitsPerSample / 8).toLong()
+        val durationMs = if (bytesPerSecond > 0L) (bytesWritten * 1000L) / bytesPerSecond else 0L
+
+        val peaksSnapshot = synchronized(collectedPeaks) { downsamplePeaks(collectedPeaks, TARGET_WAVEFORM_BARS) }
+
+        _state.value = LiveRecordingState(isRecording = false)
+
+        // Discard tiny accidental clicks under 150ms
+        if (bytesWritten <= 0L || durationMs < MIN_VALID_RECORDING_MS) {
+            file.delete()
+            return null
+        }
+
+        try {
+            WavHeaderWriter.finalizeHeader(
+                file = file,
+                sampleRateHz = config.sampleRateHz,
+                channels = config.channelMode.channelCount,
+                encoding = config.encoding,
+                dataSizeBytes = bytesWritten,
+            )
+        } catch (_: Exception) {}
+
+        val titleStamp = TITLE_STAMP_FORMAT.format(Instant.ofEpochMilli(startedAt).atZone(ZoneId.systemDefault()))
+        val note = VoiceNote(
+            id = UUID.randomUUID().toString(),
+            title = "Voice Note · $titleStamp",
+            fileName = file.name,
+            createdAtEpochMs = startedAt,
+            durationMs = durationMs,
+            fileSizeBytes = file.length(),
+            audioSource = config.source,
+            sampleRateHz = config.sampleRateHz,
+            channelCount = config.channelMode.channelCount,
+            encoding = config.encoding,
+            waveformPeaks = peaksSnapshot,
+        )
+        repository.addNote(note)
+        return note
+    }
+
+    private fun captureLoop(
+        record: AudioRecord,
+        file: File,
+        config: ResolvedAudioConfig,
+        startedAtMs: Long,
+    ) {
+        try { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) } catch (_: Exception) {}
+
+        val chunkBytes = config.bufferSizeBytes.coerceIn(4096, 32768)
+        var bytesWritten = 0L
+
+        try {
+            BufferedOutputStream(FileOutputStream(file), 32 * 1024).use { out ->
+                WavHeaderWriter.writePlaceholderHeader(
+                    out = out,
+                    sampleRateHz = config.sampleRateHz,
+                    channels = config.channelMode.channelCount,
+                    encoding = config.encoding,
+                )
+
+                when (config.encoding) {
+                    AudioEncodingOption.PCM_FLOAT_32 -> {
+                        val floatCount = (chunkBytes / 4).coerceAtLeast(1024)
+                        val floatBuf = FloatArray(floatCount)
+                        val byteBuf = ByteBuffer.allocate(floatCount * 4).order(ByteOrder.LITTLE_ENDIAN)
+                        while (scope.isActive && activeRecord === record) {
+                            val read = record.read(floatBuf, 0, floatBuf.size, AudioRecord.READ_BLOCKING)
+                            if (read <= 0) break
+                            byteBuf.clear()
+                            var sumSq = 0.0
+                            for (i in 0 until read) {
+                                val sample = floatBuf[i]
+                                byteBuf.putFloat(sample)
+                                sumSq += (sample * sample).toDouble()
+                            }
+                            out.write(byteBuf.array(), 0, read * 4)
+                            bytesWritten += read * 4L
+                            totalBytesWritten = bytesWritten
+                            val rms = sqrt(sumSq / read).toFloat()
+                            publishMeter(rms, startedAtMs)
+                        }
+                    }
+
+                    AudioEncodingOption.PCM_24 -> {
+                        val byteBuf = ByteArray((chunkBytes / 3) * 3)
+                        while (scope.isActive && activeRecord === record) {
+                            val read = record.read(byteBuf, 0, byteBuf.size, AudioRecord.READ_BLOCKING)
+                            if (read <= 0) break
+                            val aligned = (read / 3) * 3
+                            if (aligned <= 0) continue
+                            out.write(byteBuf, 0, aligned)
+                            bytesWritten += aligned.toLong()
+                            totalBytesWritten = bytesWritten
+                            val rms = compute24BitRms(byteBuf, aligned)
+                            publishMeter(rms, startedAtMs)
+                        }
+                    }
+
+                    AudioEncodingOption.PCM_16 -> {
+                        val byteBuf = ByteArray((chunkBytes / 2) * 2)
+                        while (scope.isActive && activeRecord === record) {
+                            val read = record.read(byteBuf, 0, byteBuf.size, AudioRecord.READ_BLOCKING)
+                            if (read <= 0) break
+                            val aligned = (read / 2) * 2
+                            if (aligned <= 0) continue
+                            out.write(byteBuf, 0, aligned)
+                            bytesWritten += aligned.toLong()
+                            totalBytesWritten = bytesWritten
+                            val rms = compute16BitRms(byteBuf, aligned)
+                            publishMeter(rms, startedAtMs)
+                        }
+                    }
+                }
+                out.flush()
+            }
+        } catch (e: Exception) {
+            _state.value = _state.value.copy(lastError = "Write interrupted: ${e.message}")
+        }
+    }
+
+    private fun publishMeter(rms: Float, startedAtMs: Long) {
+        // Gentle visual gain curve for voice levels
+        val normalized = (rms * 3.5f).coerceIn(0f, 1f)
+        synchronized(collectedPeaks) {
+            if (collectedPeaks.size < MAX_RAW_PEAKS) {
+                collectedPeaks.add(normalized)
+            }
+        }
+        val current = _state.value
+        if (current.isRecording) {
+            _state.value = current.copy(
+                elapsedMs = (System.currentTimeMillis() - startedAtMs).coerceAtLeast(0L),
+                amplitude = normalized,
+            )
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun createBestAudioRecord(settings: AppSettings): Pair<AudioRecord, ResolvedAudioConfig>? {
+        val candidates = buildList {
+            // 1. Exact requested config
+            add(Triple(settings.audioSource, settings.sampleRate.hz, settings.encoding) to settings.channelMode)
+            // 2. If 96kHz rejected, fall back to 48kHz with same source/encoding/channels
+            if (settings.sampleRate.hz != 48_000) {
+                add(Triple(settings.audioSource, 48_000, settings.encoding) to settings.channelMode)
+            }
+            // 3. If 24-bit packed rejected by HAL, fall back to 32-bit float then 16-bit
+            if (settings.encoding == AudioEncodingOption.PCM_24) {
+                add(Triple(settings.audioSource, 48_000, AudioEncodingOption.PCM_FLOAT_32) to settings.channelMode)
+            }
+            add(Triple(settings.audioSource, 48_000, AudioEncodingOption.PCM_16) to settings.channelMode)
+            // 4. If stereo rejected, fall back to mono
+            if (settings.channelMode == ChannelModeOption.STEREO) {
+                add(Triple(settings.audioSource, 48_000, settings.encoding) to ChannelModeOption.MONO)
+                add(Triple(settings.audioSource, 48_000, AudioEncodingOption.PCM_16) to ChannelModeOption.MONO)
+            }
+            // 5. Final universal fallback
+            add(Triple(AudioSourceOption.MIC, 48_000, AudioEncodingOption.PCM_16) to ChannelModeOption.MONO)
+        }.distinct()
+
+        for ((triple, channelMode) in candidates) {
+            val (source, rate, encoding) = triple
+            val minBuf = AudioRecord.getMinBufferSize(rate, channelMode.channelMask, encoding.audioFormat)
+            if (minBuf <= 0) continue
+            val bufferSize = maxOf(minBuf * 4, 8192)
+            val record = runCatching {
+                AudioRecord.Builder()
+                    .setAudioSource(source.sourceId)
+                    .setAudioFormat(
+                        AudioFormat.Builder()
+                            .setEncoding(encoding.audioFormat)
+                            .setSampleRate(rate)
+                            .setChannelMask(channelMode.channelMask)
+                            .build(),
+                    )
+                    .setBufferSizeInBytes(bufferSize)
+                    .build()
+            }.getOrNull() ?: continue
+
+            if (record.state == AudioRecord.STATE_INITIALIZED) {
+                return record to ResolvedAudioConfig(
+                    source = source,
+                    sampleRateHz = rate,
+                    encoding = encoding,
+                    channelMode = channelMode,
+                    bufferSizeBytes = bufferSize,
+                )
+            }
+            try { record.release() } catch (_: Exception) {}
+        }
+        return null
+    }
+
+    private fun compute16BitRms(buf: ByteArray, length: Int): Float {
+        var sumSq = 0.0
+        val samples = length / 2
+        if (samples <= 0) return 0f
+        var i = 0
+        while (i + 1 < length) {
+            val lo = buf[i].toInt() and 0xFF
+            val hi = buf[i + 1].toInt()
+            val sample = ((hi shl 8) or lo).toFloat() / 32768f
+            sumSq += (sample * sample).toDouble()
+            i += 2
+        }
+        return sqrt(sumSq / samples).toFloat()
+    }
+
+    private fun compute24BitRms(buf: ByteArray, length: Int): Float {
+        var sumSq = 0.0
+        val samples = length / 3
+        if (samples <= 0) return 0f
+        var i = 0
+        while (i + 2 < length) {
+            val b0 = buf[i].toInt() and 0xFF
+            val b1 = buf[i + 1].toInt() and 0xFF
+            val b2 = buf[i + 2].toInt() // sign-extended top byte
+            val raw = (b2 shl 16) or (b1 shl 8) or b0
+            val sample = raw.toFloat() / 8_388_608f
+            sumSq += (sample * sample).toDouble()
+            i += 3
+        }
+        return sqrt(sumSq / samples).toFloat()
+    }
+
+    private fun downsamplePeaks(raw: List<Float>, targetCount: Int): List<Float> {
+        if (raw.isEmpty()) return emptyList()
+        if (raw.size <= targetCount) return raw.toList()
+        val result = ArrayList<Float>(targetCount)
+        val step = raw.size.toFloat() / targetCount.toFloat()
+        for (i in 0 until targetCount) {
+            val start = (i * step).toInt()
+            val end = min(((i + 1) * step).toInt().coerceAtLeast(start + 1), raw.size)
+            var peak = 0f
+            for (j in start until end) {
+                val v = abs(raw[j])
+                if (v > peak) peak = v
+            }
+            result.add(peak)
+        }
+        return result
+    }
+
+    companion object {
+        private const val MIN_VALID_RECORDING_MS = 150L
+        private const val TARGET_WAVEFORM_BARS = 48
+        private const val MAX_RAW_PEAKS = 16_000
+        private val FILE_STAMP_FORMAT: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss")
+        private val TITLE_STAMP_FORMAT: DateTimeFormatter = DateTimeFormatter.ofPattern("MMM d, HH:mm")
+    }
+}

@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Stylized phone outline with glowing side Snap Key pill + audio waveform dot -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M37,26 L71,26 A6,6 0 0,1 77,32 L77,76 A6,6 0 0,1 71,82 L37,82 A6,6 0 0,1 31,76 L31,32 A6,6 0 0,1 37,26 Z"
+        android:strokeWidth="4"
+        android:strokeColor="#D9F9EC" />
+    <!-- Highlighted Snap Key on left edge (Find X9 Pro layout) -->
+    <path
+        android:fillColor="#6FFFD0"
+        android:pathData="M24,41 L28,41 A2,2 0 0,1 30,43 L30,55 A2,2 0 0,1 28,57 L24,57 A2,2 0 0,1 22,55 L22,43 A2,2 0 0,1 24,41 Z" />
+    <!-- Inner capture waveform bars -->
+    <path
+        android:fillColor="#D9F9EC"
+        android:pathData="M43,49 L47,49 A2,2 0 0,1 49,51 L49,57 A2,2 0 0,1 47,59 L43,59 A2,2 0 0,1 41,57 L41,51 A2,2 0 0,1 43,49 Z" />
+    <path
+        android:fillColor="#6FFFD0"
+        android:pathData="M52,41 L56,41 A2,2 0 0,1 58,43 L58,65 A2,2 0 0,1 56,67 L52,67 A2,2 0 0,1 50,65 L50,43 A2,2 0 0,1 52,41 Z" />
+    <path
+        android:fillColor="#D9F9EC"
+        android:pathData="M61,46 L65,46 A2,2 0 0,1 67,48 L67,60 A2,2 0 0,1 65,62 L61,62 A2,2 0 0,1 59,60 L59,48 A2,2 0 0,1 61,46 Z" />
+</vector>

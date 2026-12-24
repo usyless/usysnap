@@ -1,0 +1,71 @@
+name: Android Release Build
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    outputs:
+      short_sha: ${{ steps.vars.outputs.short_sha }}
+      app_version: ${{ steps.version.outputs.app_version }}
+      version_code: ${{ steps.version.outputs.version_code }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: zulu
+          java-version: 25
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: platform-tools build-tools;37.0.0 platforms;android-37.2
+
+      - name: Accept Licenses
+        run: yes | sdkmanager --licenses
+
+      - name: Decode keystore (if configured)
+        if: ${{ env.HAS_KEYSTORE == 'true' }}
+        env:
+          HAS_KEYSTORE: ${{ secrets.RELEASE_KEYSTORE_FILE != '' }}
+        run: |
+          echo "${{ secrets.RELEASE_KEYSTORE_FILE }}" | base64 --decode > release.keystore
+          cat <<EOF > local.properties
+          RELEASE_STORE_FILE=release.keystore
+          RELEASE_STORE_PASSWORD=${{ secrets.RELEASE_STORE_PASSWORD }}
+          RELEASE_KEY_ALIAS=${{ secrets.RELEASE_KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD=${{ secrets.RELEASE_KEY_PASSWORD }}
+          EOF
+
+      - name: Run Unit Tests
+        run: ./gradlew testDebugUnitTest
+
+      - name: Build Release APK
+        run: |
+          set -o pipefail
+          if ! ./gradlew collectReleaseArtifacts 2>&1 | tee /tmp/gradle-build.log; then
+            grep -E "(^e: |FAILURE:|What went wrong|Caused by:|error:)" /tmp/gradle-build.log | head -n 40 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+            exit 1
+          fi
+
+      - name: Get app version
+        id: version
+        run: |
+          VERSION_OUTPUT=$(./gradlew -q printAppVersion)
+          echo "$VERSION_OUTPUT" | sed -n 's/^VERSION_NAME=/app_version=/p' >> "$GITHUB_OUTPUT"
+          echo "$VERSION_OUTPUT" | sed -n 's/^VERSION_CODE=/version_code=/p' >> "$GITHUB_OUTPUT"
+
+      - name: Stop Gradle Daemons
+        run: ./gradlew --stop
+
+      - id: vars
+        run: echo "short_sha=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: apk-release
+          path: release/*-release.apk
