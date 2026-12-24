@@ -66,34 +66,82 @@ enum class AudioEncodingOption(
     val audioFormat: Int,
     val bitsPerSample: Int,
     val wavFormatTag: Short,
+    val fileExtension: String,
+    val mimeType: String,
+    val aacBitrateBps: Int,
     val label: String,
     val shortLabel: String,
     val detail: String,
 ) {
+    AAC_256(
+        audioFormat = AudioFormat.ENCODING_PCM_16BIT,
+        bitsPerSample = 16,
+        wavFormatTag = 0,
+        fileExtension = "m4a",
+        mimeType = "audio/mp4",
+        aacBitrateBps = 256_000,
+        label = "AAC 256 kbps (M4A)",
+        shortLabel = "AAC 256k",
+        detail = "Transparent studio-grade compressed audio (~1.9 MB/min), universal playback",
+    ),
+    AAC_192(
+        audioFormat = AudioFormat.ENCODING_PCM_16BIT,
+        bitsPerSample = 16,
+        wavFormatTag = 0,
+        fileExtension = "m4a",
+        mimeType = "audio/mp4",
+        aacBitrateBps = 192_000,
+        label = "AAC 192 kbps (M4A)",
+        shortLabel = "AAC 192k",
+        detail = "High-quality compressed audio (~1.4 MB/min), great quality/size balance",
+    ),
+    AAC_128(
+        audioFormat = AudioFormat.ENCODING_PCM_16BIT,
+        bitsPerSample = 16,
+        wavFormatTag = 0,
+        fileExtension = "m4a",
+        mimeType = "audio/mp4",
+        aacBitrateBps = 128_000,
+        label = "AAC 128 kbps (M4A)",
+        shortLabel = "AAC 128k",
+        detail = "Compact crisp voice notes (~0.95 MB/min)",
+    ),
     PCM_FLOAT_32(
         audioFormat = AudioFormat.ENCODING_PCM_FLOAT,
         bitsPerSample = 32,
         wavFormatTag = 3, // IEEE Float
+        fileExtension = "wav",
+        mimeType = "audio/wav",
+        aacBitrateBps = 0,
         label = "32-bit Float WAV",
-        shortLabel = "32f",
-        detail = "Maximum dynamic range & zero digital clipping",
+        shortLabel = "32f WAV",
+        detail = "Lossless, maximum dynamic range & zero digital clipping",
     ),
     PCM_24(
         audioFormat = AudioFormat.ENCODING_PCM_24BIT_PACKED,
         bitsPerSample = 24,
         wavFormatTag = 1, // Linear PCM
+        fileExtension = "wav",
+        mimeType = "audio/wav",
+        aacBitrateBps = 0,
         label = "24-bit PCM WAV",
-        shortLabel = "24-bit",
-        detail = "High-resolution studio integer PCM",
+        shortLabel = "24-bit WAV",
+        detail = "Lossless high-resolution studio integer PCM",
     ),
     PCM_16(
         audioFormat = AudioFormat.ENCODING_PCM_16BIT,
         bitsPerSample = 16,
         wavFormatTag = 1, // Linear PCM
+        fileExtension = "wav",
+        mimeType = "audio/wav",
+        aacBitrateBps = 0,
         label = "16-bit PCM WAV",
-        shortLabel = "16-bit",
-        detail = "Universal compatibility across all players & tools",
-    ),
+        shortLabel = "16-bit WAV",
+        detail = "Lossless uncompressed WAV compatible with all players",
+    );
+
+    val isCompressedAac: Boolean
+        get() = aacBitrateBps > 0
 }
 
 @Serializable

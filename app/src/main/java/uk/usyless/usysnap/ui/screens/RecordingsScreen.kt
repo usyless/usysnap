@@ -83,9 +83,9 @@ fun RecordingsScreen(
                 )
                 Text(
                     text = if (recordings.isEmpty()) {
-                        "Lossless WAV recordings captured with Snap Key"
+                        "AAC (M4A) & lossless WAV recordings captured with Snap Key"
                     } else {
-                        "${recordings.size} saved · local uncompressed WAV"
+                        "${recordings.size} saved · local M4A & WAV recordings"
                     },
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -389,7 +389,7 @@ private fun VoiceNoteCard(
                     IconButton(onClick = onShare, modifier = Modifier.size(36.dp)) {
                         Icon(
                             painter = painterResource(R.drawable.ic_share),
-                            contentDescription = "Share WAV",
+                            contentDescription = "Share recording",
                             modifier = Modifier.size(18.dp),
                         )
                     }

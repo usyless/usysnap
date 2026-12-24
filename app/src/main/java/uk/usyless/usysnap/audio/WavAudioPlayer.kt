@@ -3,12 +3,15 @@ package uk.usyless.usysnap.audio
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
+import android.media.MediaPlayer
 import android.util.Log
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -33,8 +36,9 @@ data class PlaybackState(
 }
 
 /**
- * Native [AudioTrack]-based WAV player supporting 16-bit PCM, 24-bit packed PCM,
- * and 32-bit IEEE Float WAV files with accurate seeking.
+ * Unified local audio player:
+ * - Plays uncompressed WAV files (16-bit PCM, 24-bit packed PCM, and 32-bit IEEE Float) via [AudioTrack].
+ * - Plays compressed AAC `.m4a` files natively via [MediaPlayer].
  */
 class WavAudioPlayer {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -68,6 +72,16 @@ class WavAudioPlayer {
         mutex.withLock {
             playJob?.cancelAndJoin()
             playJob = null
+
+            if (!file.exists()) {
+                _state.value = PlaybackState()
+                return@withLock
+            }
+
+            if (!file.name.endsWith(".wav", ignoreCase = true)) {
+                playJob = scope.launch { playCompressedM4a(noteId, file, startFraction) }
+                return@withLock
+            }
 
             val info = WavHeaderWriter.parseHeader(file) ?: run {
                 Log.w(TAG, "Failed to parse WAV header for ${file.name}")
@@ -109,120 +123,193 @@ class WavAudioPlayer {
             )
 
             playJob = scope.launch {
-                var track: AudioTrack? = null
-                try {
-                    val trackBufferBytes = maxOf(minBuf * 2, 8192)
-                    track = AudioTrack.Builder()
-                        .setAudioAttributes(
-                            AudioAttributes.Builder()
-                                .setUsage(AudioAttributes.USAGE_MEDIA)
-                                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                                .build(),
-                        )
-                        .setAudioFormat(
-                            AudioFormat.Builder()
-                                .setEncoding(audioEncoding)
-                                .setSampleRate(info.sampleRateHz)
-                                .setChannelMask(channelOut)
-                                .build(),
-                        )
-                        .setBufferSizeInBytes(trackBufferBytes)
-                        .setTransferMode(AudioTrack.MODE_STREAM)
-                        .build()
+                playWavTrack(
+                    noteId = noteId,
+                    file = file,
+                    info = info,
+                    isFloat32 = isFloat32,
+                    audioEncoding = audioEncoding,
+                    channelOut = channelOut,
+                    minBuf = minBuf,
+                    alignedStartByte = alignedStartByte,
+                )
+            }
+        }
+    }
 
-                    if (track.state != AudioTrack.STATE_INITIALIZED) {
-                        Log.e(TAG, "AudioTrack failed to initialize for ${file.name}")
-                        return@launch
-                    }
+    private suspend fun playCompressedM4a(noteId: String, file: File, startFraction: Float) {
+        var player: MediaPlayer? = null
+        try {
+            val mp = MediaPlayer().apply {
+                setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build(),
+                )
+                setDataSource(file.absolutePath)
+                prepare()
+            }
+            player = mp
+            val durationMs = mp.duration.toLong().coerceAtLeast(1L)
+            val seekMs = (durationMs * startFraction).toInt().coerceIn(0, durationMs.toInt())
+            if (seekMs > 0) {
+                mp.seekTo(seekMs)
+            }
 
-                    track.play()
+            var finished = false
+            mp.setOnCompletionListener { finished = true }
 
-                    var completedNaturally = false
-                    RandomAccessFile(file, "r").use { raf ->
-                        raf.seek(info.dataOffset + alignedStartByte)
-                        val chunkBytes = ((maxOf(minBuf, 4096)) / info.bytesPerFrame) * info.bytesPerFrame
-                        val buffer = ByteArray(chunkBytes.coerceAtLeast(info.bytesPerFrame))
-                        val floatBuf = if (isFloat32) FloatArray(buffer.size / 4) else null
-                        var remaining = (info.dataSizeBytes - alignedStartByte).coerceAtLeast(0L)
-                        var playedBytes = alignedStartByte
+            _state.value = PlaybackState(
+                noteId = noteId,
+                isPlaying = true,
+                positionMs = seekMs.toLong(),
+                durationMs = durationMs,
+            )
+            mp.start()
 
-                        while (isActive && remaining > 0L) {
-                            val toRead = minOf(buffer.size.toLong(), remaining).toInt()
-                            val alignedToRead = (toRead / info.bytesPerFrame) * info.bytesPerFrame
-                            if (alignedToRead <= 0) break
+            while (currentCoroutineContext().isActive && !finished) {
+                val pos = try { mp.currentPosition.toLong() } catch (_: Exception) { break }
+                _state.value = PlaybackState(
+                    noteId = noteId,
+                    isPlaying = true,
+                    positionMs = pos.coerceIn(0L, durationMs),
+                    durationMs = durationMs,
+                )
+                delay(40L)
+            }
+        } catch (e: Exception) {
+            if (e !is CancellationException) {
+                Log.e(TAG, "M4A playback error for ${file.name}", e)
+            }
+        } finally {
+            try { player?.stop() } catch (_: Exception) {}
+            try { player?.release() } catch (_: Exception) {}
+            if (_state.value.noteId == noteId) {
+                _state.value = PlaybackState()
+            }
+        }
+    }
 
-                            val read = raf.read(buffer, 0, alignedToRead)
-                            if (read <= 0) break
-                            val validBytes = (read / info.bytesPerFrame) * info.bytesPerFrame
-                            if (validBytes <= 0) break
+    private suspend fun playWavTrack(
+        noteId: String,
+        file: File,
+        info: ParsedWavInfo,
+        isFloat32: Boolean,
+        audioEncoding: Int,
+        channelOut: Int,
+        minBuf: Int,
+        alignedStartByte: Long,
+    ) {
+        var track: AudioTrack? = null
+        try {
+            val trackBufferBytes = maxOf(minBuf * 2, 8192)
+            track = AudioTrack.Builder()
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build(),
+                )
+                .setAudioFormat(
+                    AudioFormat.Builder()
+                        .setEncoding(audioEncoding)
+                        .setSampleRate(info.sampleRateHz)
+                        .setChannelMask(channelOut)
+                        .build(),
+                )
+                .setBufferSizeInBytes(trackBufferBytes)
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .build()
 
-                            val bytesConsumed = if (isFloat32 && floatBuf != null) {
-                                // AudioTrack.write(ByteArray) returns ERROR_INVALID_OPERATION for ENCODING_PCM_FLOAT;
-                                // must write FloatArray (or ByteBuffer) instead.
-                                val floatCount = validBytes / 4
-                                ByteBuffer.wrap(buffer, 0, validBytes)
-                                    .order(ByteOrder.LITTLE_ENDIAN)
-                                    .asFloatBuffer()
-                                    .get(floatBuf, 0, floatCount)
-                                val writtenFloats = track.write(floatBuf, 0, floatCount, AudioTrack.WRITE_BLOCKING)
-                                if (writtenFloats <= 0) {
-                                    Log.e(TAG, "AudioTrack float write failed: $writtenFloats")
-                                    break
-                                }
-                                writtenFloats * 4
-                            } else {
-                                val writtenBytes = track.write(buffer, 0, validBytes, AudioTrack.WRITE_BLOCKING)
-                                if (writtenBytes <= 0) {
-                                    Log.e(TAG, "AudioTrack byte write failed: $writtenBytes")
-                                    break
-                                }
-                                writtenBytes
-                            }
+            if (track.state != AudioTrack.STATE_INITIALIZED) {
+                Log.e(TAG, "AudioTrack failed to initialize for ${file.name}")
+                return
+            }
 
-                            remaining -= bytesConsumed.toLong()
-                            playedBytes += bytesConsumed.toLong()
-                            val posMs = if (info.dataSizeBytes > 0L) {
-                                (playedBytes * info.durationMs) / info.dataSizeBytes
-                            } else {
-                                0L
-                            }
-                            _state.value = PlaybackState(
-                                noteId = noteId,
-                                isPlaying = true,
-                                positionMs = posMs,
-                                durationMs = info.durationMs,
-                            )
+            track.play()
+
+            var completedNaturally = false
+            RandomAccessFile(file, "r").use { raf ->
+                raf.seek(info.dataOffset + alignedStartByte)
+                val chunkBytes = ((maxOf(minBuf, 4096)) / info.bytesPerFrame) * info.bytesPerFrame
+                val buffer = ByteArray(chunkBytes.coerceAtLeast(info.bytesPerFrame))
+                val floatBuf = if (isFloat32) FloatArray(buffer.size / 4) else null
+                var remaining = (info.dataSizeBytes - alignedStartByte).coerceAtLeast(0L)
+                var playedBytes = alignedStartByte
+
+                while (currentCoroutineContext().isActive && remaining > 0L) {
+                    val toRead = minOf(buffer.size.toLong(), remaining).toInt()
+                    val alignedToRead = (toRead / info.bytesPerFrame) * info.bytesPerFrame
+                    if (alignedToRead <= 0) break
+
+                    val read = raf.read(buffer, 0, alignedToRead)
+                    if (read <= 0) break
+                    val validBytes = (read / info.bytesPerFrame) * info.bytesPerFrame
+                    if (validBytes <= 0) break
+
+                    val bytesConsumed = if (isFloat32 && floatBuf != null) {
+                        val floatCount = validBytes / 4
+                        ByteBuffer.wrap(buffer, 0, validBytes)
+                            .order(ByteOrder.LITTLE_ENDIAN)
+                            .asFloatBuffer()
+                            .get(floatBuf, 0, floatCount)
+                        val writtenFloats = track.write(floatBuf, 0, floatCount, AudioTrack.WRITE_BLOCKING)
+                        if (writtenFloats <= 0) {
+                            Log.e(TAG, "AudioTrack float write failed: $writtenFloats")
+                            break
                         }
-                        completedNaturally = isActive && remaining <= 0L
-                    }
-
-                    if (completedNaturally) {
-                        // Let the final buffered audio drain cleanly before releasing the track
-                        val bytesPerSec = info.sampleRateHz.toLong() * info.bytesPerFrame.toLong()
-                        val drainMs = if (bytesPerSec > 0L) {
-                            ((trackBufferBytes * 1000L) / bytesPerSec).coerceIn(60L, 400L)
-                        } else {
-                            120L
-                        }
-                        try { track.stop() } catch (_: Exception) {}
-                        delay(drainMs)
+                        writtenFloats * 4
                     } else {
-                        try {
-                            track.pause()
-                            track.flush()
-                            track.stop()
-                        } catch (_: Exception) {}
+                        val writtenBytes = track.write(buffer, 0, validBytes, AudioTrack.WRITE_BLOCKING)
+                        if (writtenBytes <= 0) {
+                            Log.e(TAG, "AudioTrack byte write failed: $writtenBytes")
+                            break
+                        }
+                        writtenBytes
                     }
-                } catch (e: Exception) {
-                    if (e !is kotlinx.coroutines.CancellationException) {
-                        Log.e(TAG, "Playback error for ${file.name}", e)
+
+                    remaining -= bytesConsumed.toLong()
+                    playedBytes += bytesConsumed.toLong()
+                    val posMs = if (info.dataSizeBytes > 0L) {
+                        (playedBytes * info.durationMs) / info.dataSizeBytes
+                    } else {
+                        0L
                     }
-                } finally {
-                    try { track?.release() } catch (_: Exception) {}
-                    if (_state.value.noteId == noteId) {
-                        _state.value = PlaybackState()
-                    }
+                    _state.value = PlaybackState(
+                        noteId = noteId,
+                        isPlaying = true,
+                        positionMs = posMs,
+                        durationMs = info.durationMs,
+                    )
                 }
+                completedNaturally = currentCoroutineContext().isActive && remaining <= 0L
+            }
+
+            if (completedNaturally) {
+                val bytesPerSec = info.sampleRateHz.toLong() * info.bytesPerFrame.toLong()
+                val drainMs = if (bytesPerSec > 0L) {
+                    ((trackBufferBytes * 1000L) / bytesPerSec).coerceIn(60L, 400L)
+                } else {
+                    120L
+                }
+                try { track.stop() } catch (_: Exception) {}
+                delay(drainMs)
+            } else {
+                try {
+                    track.pause()
+                    track.flush()
+                    track.stop()
+                } catch (_: Exception) {}
+            }
+        } catch (e: Exception) {
+            if (e !is CancellationException) {
+                Log.e(TAG, "Playback error for ${file.name}", e)
+            }
+        } finally {
+            try { track?.release() } catch (_: Exception) {}
+            if (_state.value.noteId == noteId) {
+                _state.value = PlaybackState()
             }
         }
     }

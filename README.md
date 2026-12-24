@@ -31,10 +31,10 @@ logcat -v brief -v uid -T 1 -b main,system --uid=1000 -e KEYCODE_ACTION_BUTTON_C
 ### 3. Studio-Grade `AudioRecord` Capture
 Configurable directly inside **Audio & Key**:
 - **Input Source**: `UNPROCESSED` (raw mic without AGC/NS/voice-band filtering, with hardware capability detection), `CAMCORDER` (often engages OPPO's wide-frequency high-SNR video mic path), `VOICE_PERFORMANCE`, `VOICE_RECOGNITION`, `MIC`, and `DEFAULT`.
-- **Format**: Uncompressed WAV in **32-bit IEEE Float**, **24-bit PCM**, or **16-bit PCM**.
-- **Sample Rate & Channels**: `48 kHz` (native Android hardware rate), `96 kHz`, `44.1 kHz`, `16 kHz`; Mono or Stereo.
+- **Format**: Compressed high-quality **AAC-LC M4A** (**256 kbps**, **192 kbps**, **128 kbps**, encoded in real time from `AudioRecord` via `MediaCodec` + `MediaMuxer`) or uncompressed lossless **WAV** (**32-bit IEEE Float**, **24-bit PCM**, **16-bit PCM**).
+- **Sample Rate & Channels**: `48 kHz` (native Android hardware rate), `96 kHz` (WAV), `44.1 kHz`, `16 kHz`; Mono or Stereo.
 - **Preferred Input Device**: Auto or any enumerated `AudioDeviceInfo` microphone.
-- **Built-in Player**: Native `AudioTrack` WAV player supporting 16-bit, 24-bit, and 32-bit Float WAV playback with interactive waveform scrubbing and `FileProvider` sharing.
+- **Built-in Player**: Native playback for both `.m4a` (`MediaPlayer`) and `.wav` (`AudioTrack`, supporting 16-bit, 24-bit, and 32-bit Float) with interactive waveform scrubbing and `FileProvider` sharing.
 
 ### 4. Extensible Architecture (Future Transcription & Screenshot Processing)
 - `VoiceNote` records include forward-compatible `transcript`, `summary`, `processingStatus`, and `tags` fields persisted alongside the uncompressed WAV files.

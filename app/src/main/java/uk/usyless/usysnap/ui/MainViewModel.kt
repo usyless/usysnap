@@ -162,7 +162,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun buildShareIntent(note: VoiceNote): Intent {
         val uri = container.voiceNoteRepository.shareUriFor(note)
         return Intent(Intent.ACTION_SEND).apply {
-            type = "audio/wav"
+            type = note.encoding.mimeType
             putExtra(Intent.EXTRA_STREAM, uri)
             putExtra(Intent.EXTRA_SUBJECT, note.title)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)

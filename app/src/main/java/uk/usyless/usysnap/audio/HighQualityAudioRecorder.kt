@@ -100,7 +100,7 @@ class HighQualityAudioRecorder(
         val now = System.currentTimeMillis()
         val id = UUID.randomUUID().toString()
         val stamp = FILE_STAMP_FORMAT.format(Instant.ofEpochMilli(now).atZone(ZoneId.systemDefault()))
-        val fileName = "snap_${stamp}_${id.take(6)}.wav"
+        val fileName = "snap_${stamp}_${id.take(6)}.${resolved.encoding.fileExtension}"
         val targetFile = repository.createTargetFile(fileName)
 
         try {
@@ -175,15 +175,17 @@ class HighQualityAudioRecorder(
             return null
         }
 
-        try {
-            WavHeaderWriter.finalizeHeader(
-                file = file,
-                sampleRateHz = config.sampleRateHz,
-                channels = config.channelMode.channelCount,
-                encoding = config.encoding,
-                dataSizeBytes = bytesWritten,
-            )
-        } catch (_: Exception) {}
+        if (!config.encoding.isCompressedAac) {
+            try {
+                WavHeaderWriter.finalizeHeader(
+                    file = file,
+                    sampleRateHz = config.sampleRateHz,
+                    channels = config.channelMode.channelCount,
+                    encoding = config.encoding,
+                    dataSizeBytes = bytesWritten,
+                )
+            } catch (_: Exception) {}
+        }
 
         val titleStamp = TITLE_STAMP_FORMAT.format(Instant.ofEpochMilli(startedAt).atZone(ZoneId.systemDefault()))
         val note = VoiceNote(
@@ -213,6 +215,37 @@ class HighQualityAudioRecorder(
 
         val chunkBytes = config.bufferSizeBytes.coerceIn(4096, 32768)
         var bytesWritten = 0L
+
+        if (config.encoding.isCompressedAac) {
+            var encoder: AacM4aStreamEncoder? = null
+            try {
+                encoder = AacM4aStreamEncoder(
+                    outputFile = file,
+                    sampleRateHz = config.sampleRateHz,
+                    channelCount = config.channelMode.channelCount,
+                    bitrateBps = config.encoding.aacBitrateBps,
+                    maxInputBytes = chunkBytes,
+                )
+                val frameBytes = config.channelMode.channelCount * 2
+                val byteBuf = ByteArray((chunkBytes / frameBytes) * frameBytes)
+                while (scope.isActive && activeRecord === record) {
+                    val read = record.read(byteBuf, 0, byteBuf.size, AudioRecord.READ_BLOCKING)
+                    if (read <= 0) break
+                    val aligned = (read / frameBytes) * frameBytes
+                    if (aligned <= 0) continue
+                    encoder.encodePcm16(byteBuf, aligned)
+                    bytesWritten += aligned.toLong()
+                    totalBytesWritten = bytesWritten
+                    val rms = compute16BitRms(byteBuf, aligned)
+                    publishMeter(rms, startedAtMs)
+                }
+            } catch (e: Exception) {
+                _state.value = _state.value.copy(lastError = "AAC encode interrupted: ${e.message}")
+            } finally {
+                encoder?.finish()
+            }
+            return
+        }
 
         try {
             BufferedOutputStream(FileOutputStream(file), 32 * 1024).use { out ->
@@ -261,7 +294,7 @@ class HighQualityAudioRecorder(
                         }
                     }
 
-                    AudioEncodingOption.PCM_16 -> {
+                    else -> {
                         val byteBuf = ByteArray((chunkBytes / 2) * 2)
                         while (scope.isActive && activeRecord === record) {
                             val read = record.read(byteBuf, 0, byteBuf.size, AudioRecord.READ_BLOCKING)
@@ -302,11 +335,18 @@ class HighQualityAudioRecorder(
 
     @SuppressLint("MissingPermission")
     private fun createBestAudioRecord(settings: AppSettings): Pair<AudioRecord, ResolvedAudioConfig>? {
+        // Hardware AAC-LC encoders typically cap at 48 kHz
+        val requestedRate = if (settings.encoding.isCompressedAac && settings.sampleRate.hz > 48_000) {
+            48_000
+        } else {
+            settings.sampleRate.hz
+        }
+
         val candidates = buildList {
             // 1. Exact requested config
-            add(Triple(settings.audioSource, settings.sampleRate.hz, settings.encoding) to settings.channelMode)
+            add(Triple(settings.audioSource, requestedRate, settings.encoding) to settings.channelMode)
             // 2. If 96kHz rejected, fall back to 48kHz with same source/encoding/channels
-            if (settings.sampleRate.hz != 48_000) {
+            if (requestedRate != 48_000) {
                 add(Triple(settings.audioSource, 48_000, settings.encoding) to settings.channelMode)
             }
             // 3. If 24-bit packed rejected by HAL, fall back to 32-bit float then 16-bit
