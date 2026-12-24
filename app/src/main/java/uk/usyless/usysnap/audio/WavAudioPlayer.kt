@@ -3,11 +3,13 @@ package uk.usyless.usysnap.audio
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
+import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -17,6 +19,8 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.io.File
 import java.io.RandomAccessFile
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 
 data class PlaybackState(
     val noteId: String? = null,
@@ -40,8 +44,6 @@ class WavAudioPlayer {
     val state: StateFlow<PlaybackState> = _state.asStateFlow()
 
     private var playJob: Job? = null
-    private var currentFile: File? = null
-    private var currentInfo: ParsedWavInfo? = null
 
     suspend fun togglePlay(noteId: String, file: File) {
         val current = _state.value
@@ -59,8 +61,6 @@ class WavAudioPlayer {
     suspend fun stop() = mutex.withLock {
         playJob?.cancelAndJoin()
         playJob = null
-        currentFile = null
-        currentInfo = null
         _state.value = PlaybackState()
     }
 
@@ -70,22 +70,27 @@ class WavAudioPlayer {
             playJob = null
 
             val info = WavHeaderWriter.parseHeader(file) ?: run {
+                Log.w(TAG, "Failed to parse WAV header for ${file.name}")
                 _state.value = PlaybackState()
                 return@withLock
             }
 
+            val isFloat32 = info.formatTag == 3 && info.bitsPerSample == 32
             val audioEncoding = when {
-                info.formatTag == 3 && info.bitsPerSample == 32 -> AudioFormat.ENCODING_PCM_FLOAT
+                isFloat32 -> AudioFormat.ENCODING_PCM_FLOAT
                 info.formatTag == 1 && info.bitsPerSample == 24 -> AudioFormat.ENCODING_PCM_24BIT_PACKED
                 info.formatTag == 1 && info.bitsPerSample == 16 -> AudioFormat.ENCODING_PCM_16BIT
-                else -> return@withLock
+                else -> {
+                    Log.w(TAG, "Unsupported WAV format tag=${info.formatTag} bits=${info.bitsPerSample}")
+                    return@withLock
+                }
             }
             val channelOut = if (info.channels >= 2) AudioFormat.CHANNEL_OUT_STEREO else AudioFormat.CHANNEL_OUT_MONO
             val minBuf = AudioTrack.getMinBufferSize(info.sampleRateHz, channelOut, audioEncoding)
-            if (minBuf <= 0) return@withLock
-
-            currentFile = file
-            currentInfo = info
+            if (minBuf <= 0) {
+                Log.w(TAG, "AudioTrack.getMinBufferSize failed ($minBuf) for ${info.sampleRateHz}Hz enc=$audioEncoding")
+                return@withLock
+            }
 
             val startByteRaw = (info.dataSizeBytes * startFraction).toLong()
             val frameSize = info.bytesPerFrame.coerceAtLeast(1).toLong()
@@ -106,6 +111,7 @@ class WavAudioPlayer {
             playJob = scope.launch {
                 var track: AudioTrack? = null
                 try {
+                    val trackBufferBytes = maxOf(minBuf * 2, 8192)
                     track = AudioTrack.Builder()
                         .setAudioAttributes(
                             AudioAttributes.Builder()
@@ -120,26 +126,61 @@ class WavAudioPlayer {
                                 .setChannelMask(channelOut)
                                 .build(),
                         )
-                        .setBufferSizeInBytes(maxOf(minBuf * 2, 8192))
+                        .setBufferSizeInBytes(trackBufferBytes)
                         .setTransferMode(AudioTrack.MODE_STREAM)
                         .build()
 
+                    if (track.state != AudioTrack.STATE_INITIALIZED) {
+                        Log.e(TAG, "AudioTrack failed to initialize for ${file.name}")
+                        return@launch
+                    }
+
                     track.play()
 
+                    var completedNaturally = false
                     RandomAccessFile(file, "r").use { raf ->
                         raf.seek(info.dataOffset + alignedStartByte)
-                        val buffer = ByteArray(((maxOf(minBuf, 4096)) / info.bytesPerFrame) * info.bytesPerFrame)
+                        val chunkBytes = ((maxOf(minBuf, 4096)) / info.bytesPerFrame) * info.bytesPerFrame
+                        val buffer = ByteArray(chunkBytes.coerceAtLeast(info.bytesPerFrame))
+                        val floatBuf = if (isFloat32) FloatArray(buffer.size / 4) else null
                         var remaining = (info.dataSizeBytes - alignedStartByte).coerceAtLeast(0L)
                         var playedBytes = alignedStartByte
 
                         while (isActive && remaining > 0L) {
                             val toRead = minOf(buffer.size.toLong(), remaining).toInt()
-                            val read = raf.read(buffer, 0, toRead)
+                            val alignedToRead = (toRead / info.bytesPerFrame) * info.bytesPerFrame
+                            if (alignedToRead <= 0) break
+
+                            val read = raf.read(buffer, 0, alignedToRead)
                             if (read <= 0) break
-                            val written = track.write(buffer, 0, read, AudioTrack.WRITE_BLOCKING)
-                            if (written <= 0) break
-                            remaining -= written.toLong()
-                            playedBytes += written.toLong()
+                            val validBytes = (read / info.bytesPerFrame) * info.bytesPerFrame
+                            if (validBytes <= 0) break
+
+                            val bytesConsumed = if (isFloat32 && floatBuf != null) {
+                                // AudioTrack.write(ByteArray) returns ERROR_INVALID_OPERATION for ENCODING_PCM_FLOAT;
+                                // must write FloatArray (or ByteBuffer) instead.
+                                val floatCount = validBytes / 4
+                                ByteBuffer.wrap(buffer, 0, validBytes)
+                                    .order(ByteOrder.LITTLE_ENDIAN)
+                                    .asFloatBuffer()
+                                    .get(floatBuf, 0, floatCount)
+                                val writtenFloats = track.write(floatBuf, 0, floatCount, AudioTrack.WRITE_BLOCKING)
+                                if (writtenFloats <= 0) {
+                                    Log.e(TAG, "AudioTrack float write failed: $writtenFloats")
+                                    break
+                                }
+                                writtenFloats * 4
+                            } else {
+                                val writtenBytes = track.write(buffer, 0, validBytes, AudioTrack.WRITE_BLOCKING)
+                                if (writtenBytes <= 0) {
+                                    Log.e(TAG, "AudioTrack byte write failed: $writtenBytes")
+                                    break
+                                }
+                                writtenBytes
+                            }
+
+                            remaining -= bytesConsumed.toLong()
+                            playedBytes += bytesConsumed.toLong()
                             val posMs = if (info.dataSizeBytes > 0L) {
                                 (playedBytes * info.durationMs) / info.dataSizeBytes
                             } else {
@@ -152,11 +193,31 @@ class WavAudioPlayer {
                                 durationMs = info.durationMs,
                             )
                         }
+                        completedNaturally = isActive && remaining <= 0L
                     }
-                } catch (_: Exception) {
-                    // Playback cancelled or interrupted
+
+                    if (completedNaturally) {
+                        // Let the final buffered audio drain cleanly before releasing the track
+                        val bytesPerSec = info.sampleRateHz.toLong() * info.bytesPerFrame.toLong()
+                        val drainMs = if (bytesPerSec > 0L) {
+                            ((trackBufferBytes * 1000L) / bytesPerSec).coerceIn(60L, 400L)
+                        } else {
+                            120L
+                        }
+                        try { track.stop() } catch (_: Exception) {}
+                        delay(drainMs)
+                    } else {
+                        try {
+                            track.pause()
+                            track.flush()
+                            track.stop()
+                        } catch (_: Exception) {}
+                    }
+                } catch (e: Exception) {
+                    if (e !is kotlinx.coroutines.CancellationException) {
+                        Log.e(TAG, "Playback error for ${file.name}", e)
+                    }
                 } finally {
-                    try { track?.stop() } catch (_: Exception) {}
                     try { track?.release() } catch (_: Exception) {}
                     if (_state.value.noteId == noteId) {
                         _state.value = PlaybackState()
@@ -164,5 +225,9 @@ class WavAudioPlayer {
                 }
             }
         }
+    }
+
+    companion object {
+        private const val TAG = "WavAudioPlayer"
     }
 }

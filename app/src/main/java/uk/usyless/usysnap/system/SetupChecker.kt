@@ -31,19 +31,18 @@ data class SetupStatus(
         get() = hasReadLogs && hasAccessibility && hasRecordAudio
 
     val allRecommendedDone: Boolean
-        get() = isCoreReady && hasNotifications && isBatteryUnrestricted && (!colorOsNativeKeyActive || nativeKeyOffConfirmed)
+        get() = isCoreReady && isBatteryUnrestricted && (!colorOsNativeKeyActive || nativeKeyOffConfirmed)
 
     val completedStepsCount: Int
         get() = listOf(
             hasReadLogs,
             hasAccessibility,
             hasRecordAudio,
-            hasNotifications,
             isBatteryUnrestricted,
         ).count { it }
 
     val totalStepsCount: Int
-        get() = 5
+        get() = 4
 }
 
 object SetupChecker {
@@ -145,4 +144,10 @@ object SetupChecker {
 
     fun phoneSettingsIntent(): Intent =
         Intent(Settings.ACTION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+
+    fun notificationSettingsIntent(context: Context): Intent =
+        Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+            putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
 }

@@ -563,29 +563,9 @@ private fun SetupGuideCard(
 
             HorizontalDivider()
 
-            // Step 4: Notifications
+            // Step 4: Battery unrestricted on ColorOS
             SetupStepBlock(
                 number = 4,
-                title = "Status Notifications",
-                done = setupStatus.hasNotifications,
-                summary = if (setupStatus.hasNotifications) {
-                    "Enabled for silent listener & active recording controls."
-                } else {
-                    "Lets Android show the silent listener status, live recording stop button, and post-reboot resume tap."
-                },
-            ) {
-                if (!setupStatus.hasNotifications) {
-                    FilledTonalButton(onClick = onRequestNotificationPermission) {
-                        Text("Allow Notifications")
-                    }
-                }
-            }
-
-            HorizontalDivider()
-
-            // Step 5: Battery unrestricted on ColorOS
-            SetupStepBlock(
-                number = 5,
                 title = "Keep Alive on ColorOS",
                 done = setupStatus.isBatteryUnrestricted,
                 summary = if (setupStatus.isBatteryUnrestricted) {
@@ -602,6 +582,26 @@ private fun SetupGuideCard(
                         TextButton(onClick = onSkipBatteryStep) {
                             Text("Already done")
                         }
+                    }
+                }
+            }
+
+            HorizontalDivider()
+
+            // Optional: Notifications (not required for the listener to stay alive on Android 17)
+            SetupStepBlock(
+                number = 5,
+                title = "Notifications (Optional)",
+                done = setupStatus.hasNotifications,
+                summary = if (setupStatus.hasNotifications) {
+                    "Enabled. To hide the ongoing listener notification while keeping post-reboot reminders, turn off the \"Snap Key Listener\" channel in Notification Settings."
+                } else {
+                    "Optional: UsySnap works silently without notifications. Enable only if you want a tap-to-resume reminder after rebooting."
+                },
+            ) {
+                if (!setupStatus.hasNotifications) {
+                    OutlinedButton(onClick = onRequestNotificationPermission) {
+                        Text("Allow (Optional)")
                     }
                 }
             }

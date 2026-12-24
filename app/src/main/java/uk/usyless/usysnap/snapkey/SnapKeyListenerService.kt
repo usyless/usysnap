@@ -101,7 +101,6 @@ class SnapKeyListenerService : Service() {
                 buildOngoingNotification(
                     title = "UsySnap is listening",
                     text = "Tap: native screenshot · Hold: voice note",
-                    isRecording = false,
                 ),
                 serviceType,
             )
@@ -112,7 +111,6 @@ class SnapKeyListenerService : Service() {
                 buildOngoingNotification(
                     title = "UsySnap is listening (screenshot only)",
                     text = "Open app to grant microphone recording capability",
-                    isRecording = false,
                 ),
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE,
             )
@@ -215,19 +213,9 @@ class SnapKeyListenerService : Service() {
                 screenshotsTaken = count,
                 lastEventMessage = "Native OPPO screenshot triggered",
             )
-            updateNotification(
-                title = "UsySnap is listening",
-                text = "Last action: screenshot ($count)",
-                isRecording = false,
-            )
         } else {
             _statusFlow.value = _statusFlow.value.copy(
                 lastEventMessage = "Screenshot failed — enable Accessibility Service",
-            )
-            updateNotification(
-                title = "Accessibility service needed",
-                text = "Enable UsySnap Screenshot & Edge Pill in Accessibility settings",
-                isRecording = false,
             )
         }
     }
@@ -242,19 +230,9 @@ class SnapKeyListenerService : Service() {
             _statusFlow.value = _statusFlow.value.copy(
                 lastEventMessage = "Recording (${settings.audioSource.shortLabel} · ${settings.sampleRate.label})…",
             )
-            updateNotification(
-                title = "Recording voice note…",
-                text = "Release Snap Key to save (${settings.audioSource.label})",
-                isRecording = true,
-            )
         } else {
             val err = appContainer.audioRecorder.state.value.lastError ?: "Could not start recording"
             _statusFlow.value = _statusFlow.value.copy(lastEventMessage = err)
-            updateNotification(
-                title = "Recording failed",
-                text = err,
-                isRecording = false,
-            )
         }
     }
 
@@ -270,19 +248,9 @@ class SnapKeyListenerService : Service() {
                 recordingsSaved = count,
                 lastEventMessage = "Saved voice note ($secs)",
             )
-            updateNotification(
-                title = "UsySnap is listening",
-                text = "Saved $secs voice note ($count total)",
-                isRecording = false,
-            )
         } else {
             _statusFlow.value = _statusFlow.value.copy(
                 lastEventMessage = "Listening for Find X9 Pro Snap Key",
-            )
-            updateNotification(
-                title = "UsySnap is listening",
-                text = "Tap: native screenshot · Hold: voice note",
-                isRecording = false,
             )
         }
     }
@@ -301,17 +269,9 @@ class SnapKeyListenerService : Service() {
         } catch (_: Exception) {}
     }
 
-    private fun updateNotification(title: String, text: String, isRecording: Boolean) {
-        getSystemService(NotificationManager::class.java)?.notify(
-            NOTIFICATION_ID_ONGOING,
-            buildOngoingNotification(title, text, isRecording),
-        )
-    }
-
     private fun buildOngoingNotification(
         title: String,
         text: String,
-        isRecording: Boolean,
     ): Notification {
         val openIntent = Intent(this, MainActivity::class.java).apply {
             addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
@@ -323,30 +283,14 @@ class SnapKeyListenerService : Service() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
 
-        val channelId = if (isRecording) CHANNEL_RECORDING else CHANNEL_LISTENER
-        val builder = Notification.Builder(this, channelId)
-            .setSmallIcon(if (isRecording) R.drawable.ic_mic else R.drawable.ic_stat_snap)
+        return Notification.Builder(this, CHANNEL_LISTENER)
+            .setSmallIcon(R.drawable.ic_stat_snap)
             .setContentTitle(title)
             .setContentText(text)
             .setContentIntent(contentPi)
             .setOngoing(true)
-
-        if (isRecording) {
-            val stopRecIntent = Intent(this, SnapKeyListenerService::class.java).apply {
-                action = ACTION_STOP_RECORDING
-            }
-            val stopRecPi = PendingIntent.getService(
-                this,
-                1,
-                stopRecIntent,
-                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
-            )
-            builder.addAction(
-                Notification.Action.Builder(null, "Stop & Save", stopRecPi).build(),
-            )
-        }
-
-        return builder.build()
+            .setOnlyAlertOnce(true)
+            .build()
     }
 
     override fun onDestroy() {
@@ -371,7 +315,6 @@ class SnapKeyListenerService : Service() {
         private const val ACTION_STOP_RECORDING = "uk.usyless.usysnap.action.STOP_RECORDING"
 
         private const val CHANNEL_LISTENER = "usysnap_listener_quiet"
-        private const val CHANNEL_RECORDING = "usysnap_recording_active"
         private const val CHANNEL_RESUME = "usysnap_resume"
 
         private const val NOTIFICATION_ID_ONGOING = 1001
@@ -394,23 +337,14 @@ class SnapKeyListenerService : Service() {
 
         fun ensureChannels(context: Context) {
             val nm = context.getSystemService(NotificationManager::class.java) ?: return
+            nm.deleteNotificationChannel("usysnap_recording_active")
             nm.createNotificationChannel(
                 NotificationChannel(
                     CHANNEL_LISTENER,
                     "Snap Key Listener",
                     NotificationManager.IMPORTANCE_MIN,
                 ).apply {
-                    description = "Silent status notification while UsySnap watches for Snap Key presses."
-                    setShowBadge(false)
-                },
-            )
-            nm.createNotificationChannel(
-                NotificationChannel(
-                    CHANNEL_RECORDING,
-                    "Active Voice Recording",
-                    NotificationManager.IMPORTANCE_LOW,
-                ).apply {
-                    description = "Shown while holding the Snap Key to record a voice note."
+                    description = "Ongoing foreground service notification. Safe to turn off in Android notification settings."
                     setShowBadge(false)
                 },
             )

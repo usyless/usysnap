@@ -545,6 +545,28 @@ fun SettingsScreen(
                     }
 
                     Text(
+                        text = "Hide ongoing notification:",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                    Text(
+                        text = "On Android 17 you can disable the \"Snap Key Listener\" channel (or all UsySnap notifications) without stopping background listening.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    OutlinedButton(
+                        onClick = {
+                            try {
+                                context.startActivity(uk.usyless.usysnap.system.SetupChecker.notificationSettingsIntent(context))
+                            } catch (_: Exception) {}
+                        },
+                    ) {
+                        Text("Open Notification Channels")
+                    }
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+
+                    Text(
                         text = "ADB permission command:",
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.primary,
