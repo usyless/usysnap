@@ -65,7 +65,7 @@ fun HomeScreen(
     setupStatus: SetupStatus,
     listenerStatus: ListenerStatus,
     recordingState: LiveRecordingState,
-    recordingsCount: Int,
+    timelineCount: Int,
     onStartListener: () -> Unit,
     onStopListener: () -> Unit,
     onRestartListener: () -> Unit,
@@ -74,11 +74,12 @@ fun HomeScreen(
     onStartTestRecording: () -> Unit,
     onStopTestRecording: () -> Unit,
     onRequestAudioPermission: () -> Unit,
+    onRequestPhotosPermission: () -> Unit,
     onRequestNotificationPermission: () -> Unit,
     onConfirmNativeKeyOff: (Boolean) -> Unit,
     onSkipBatteryStep: (Boolean) -> Unit,
-    onOpenRecordings: () -> Unit,
-    onOpenAudioSettings: () -> Unit,
+    onOpenTimeline: () -> Unit,
+    onOpenSettings: () -> Unit,
     onCopyFeedback: (String) -> Unit,
 ) {
     val context = LocalContext.current
@@ -146,6 +147,7 @@ fun HomeScreen(
                         try { context.startActivity(SetupChecker.appDetailsIntent(context)) } catch (_: Exception) {}
                     },
                     onRequestAudioPermission = onRequestAudioPermission,
+                    onRequestPhotosPermission = onRequestPhotosPermission,
                     onRequestNotificationPermission = onRequestNotificationPermission,
                     onRequestBatteryOptimization = {
                         try { context.startActivity(SetupChecker.batteryOptimizationIntent(context)) } catch (_: Exception) {}
@@ -214,11 +216,11 @@ fun HomeScreen(
                 hasAudioPermission = setupStatus.hasRecordAudio,
                 recordingState = recordingState,
                 isHandsFreeRecording = listenerStatus.isHandsFreeRecording,
-                recordingsCount = recordingsCount,
+                timelineCount = timelineCount,
                 onStartTestRecording = onStartTestRecording,
                 onStopTestRecording = onStopTestRecording,
-                onOpenRecordings = onOpenRecordings,
-                onOpenAudioSettings = onOpenAudioSettings,
+                onOpenTimeline = onOpenTimeline,
+                onOpenSettings = onOpenSettings,
             )
         }
 
@@ -481,6 +483,7 @@ private fun SetupGuideCard(
     onOpenAccessibility: () -> Unit,
     onOpenAppInfo: () -> Unit,
     onRequestAudioPermission: () -> Unit,
+    onRequestPhotosPermission: () -> Unit,
     onRequestNotificationPermission: () -> Unit,
     onRequestBatteryOptimization: () -> Unit,
     onSkipBatteryStep: () -> Unit,
@@ -593,9 +596,29 @@ private fun SetupGuideCard(
 
             HorizontalDivider()
 
-            // Step 4: Battery unrestricted on ColorOS
+            // Step 4: Photos / Screenshots access for Timeline capture & Recycling Bin
             SetupStepBlock(
                 number = 4,
+                title = "Screenshot Timeline Access",
+                done = setupStatus.hasReadMediaImages,
+                summary = if (setupStatus.hasReadMediaImages) {
+                    "Granted. Snap Key screenshots are added to your Timeline automatically."
+                } else {
+                    "Required so UsySnap can attach Snap Key screenshots from DCIM/Screenshots to your Timeline and move them to the Recycling Bin on request."
+                },
+            ) {
+                if (!setupStatus.hasReadMediaImages) {
+                    FilledTonalButton(onClick = onRequestPhotosPermission) {
+                        Text("Allow Photos")
+                    }
+                }
+            }
+
+            HorizontalDivider()
+
+            // Step 5: Battery unrestricted on ColorOS
+            SetupStepBlock(
+                number = 5,
                 title = "Keep Alive on ColorOS",
                 done = setupStatus.isBatteryUnrestricted,
                 summary = if (setupStatus.isBatteryUnrestricted) {
@@ -620,7 +643,7 @@ private fun SetupGuideCard(
 
             // Optional: Notifications (not required for the listener to stay alive on Android 17)
             SetupStepBlock(
-                number = 5,
+                number = 6,
                 title = "Notifications (Optional)",
                 done = setupStatus.hasNotifications,
                 summary = if (setupStatus.hasNotifications) {
@@ -805,11 +828,11 @@ private fun PressAndHoldActionCard(
     hasAudioPermission: Boolean,
     recordingState: LiveRecordingState,
     isHandsFreeRecording: Boolean,
-    recordingsCount: Int,
+    timelineCount: Int,
     onStartTestRecording: () -> Unit,
     onStopTestRecording: () -> Unit,
-    onOpenRecordings: () -> Unit,
-    onOpenAudioSettings: () -> Unit,
+    onOpenTimeline: () -> Unit,
+    onOpenSettings: () -> Unit,
 ) {
     Card(
         shape = RoundedCornerShape(24.dp),
@@ -824,7 +847,7 @@ private fun PressAndHoldActionCard(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                FilledTonalIconButton(onClick = onOpenAudioSettings) {
+                FilledTonalIconButton(onClick = onOpenSettings) {
                     Icon(
                         painter = painterResource(R.drawable.ic_mic),
                         contentDescription = null,
@@ -898,13 +921,13 @@ private fun PressAndHoldActionCard(
                     }
                 }
 
-                TextButton(onClick = onOpenAudioSettings) {
+                TextButton(onClick = onOpenSettings) {
                     Text("Input")
                 }
 
-                if (recordingsCount > 0) {
-                    TextButton(onClick = onOpenRecordings) {
-                        Text("$recordingsCount saved")
+                if (timelineCount > 0) {
+                    TextButton(onClick = onOpenTimeline) {
+                        Text("$timelineCount in Timeline")
                     }
                 }
             }

@@ -94,6 +94,9 @@ android {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
+        jniLibs {
+            useLegacyPackaging = true
+        }
     }
 
     lint {
@@ -116,6 +119,8 @@ dependencies {
     implementation(libs.androidx.datastore.preferences)
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.kotlinx.serialization.json)
+    implementation(libs.litertlm.android)
+    implementation(libs.litert.npu.runtime.mediatek)
 
     debugImplementation(libs.androidx.compose.ui.tooling)
 

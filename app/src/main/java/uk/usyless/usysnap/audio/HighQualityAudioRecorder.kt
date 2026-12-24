@@ -11,8 +11,8 @@ import uk.usyless.usysnap.data.AppSettings
 import uk.usyless.usysnap.data.AudioEncodingOption
 import uk.usyless.usysnap.data.AudioSourceOption
 import uk.usyless.usysnap.data.ChannelModeOption
+import uk.usyless.usysnap.data.TimelineRepository
 import uk.usyless.usysnap.data.VoiceNote
-import uk.usyless.usysnap.data.VoiceNoteRepository
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -60,7 +60,7 @@ private data class ResolvedAudioConfig(
 
 class HighQualityAudioRecorder(
     private val context: Context,
-    private val repository: VoiceNoteRepository,
+    private val repository: TimelineRepository,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val mutex = Mutex()
@@ -101,7 +101,7 @@ class HighQualityAudioRecorder(
         val id = UUID.randomUUID().toString()
         val stamp = FILE_STAMP_FORMAT.format(Instant.ofEpochMilli(now).atZone(ZoneId.systemDefault()))
         val fileName = "snap_${stamp}_${id.take(6)}.${resolved.encoding.fileExtension}"
-        val targetFile = repository.createTargetFile(fileName)
+        val targetFile = repository.createRecordingFile(fileName)
 
         try {
             record.startRecording()
@@ -201,7 +201,7 @@ class HighQualityAudioRecorder(
             encoding = config.encoding,
             waveformPeaks = peaksSnapshot,
         )
-        repository.addNote(note)
+        repository.addVoiceNote(note)
         return note
     }
 

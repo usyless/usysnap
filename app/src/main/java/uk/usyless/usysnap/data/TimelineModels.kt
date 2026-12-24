@@ -1,0 +1,148 @@
+package uk.usyless.usysnap.data
+
+import kotlinx.serialization.Serializable
+
+@Serializable
+enum class AcceleratorBackend(
+    val label: String,
+    val detail: String,
+) {
+    GPU("GPU", "Recommended default (OpenCL / Mali / Adreno)"),
+    CPU("CPU", "Universal fallback via YNNPACK / XNNPACK"),
+    NPU("NPU", "Experimental MediaTek / NPU (requires NPU-compiled model)"),
+}
+
+@Serializable
+enum class TimelineItemType {
+    VOICE_NOTE,
+    SCREENSHOT,
+}
+
+@Serializable
+data class AudioMetadata(
+    val audioSource: AudioSourceOption = AudioSourceOption.UNPROCESSED,
+    val sampleRateHz: Int = 48_000,
+    val channelCount: Int = 1,
+    val encoding: AudioEncodingOption = AudioEncodingOption.PCM_FLOAT_32,
+    val waveformPeaks: List<Float> = emptyList(),
+)
+
+@Serializable
+data class ExtractedSignals(
+    val actionItems: List<String> = emptyList(),
+    val datesOrTimes: List<String> = emptyList(),
+    val locations: List<String> = emptyList(),
+    val ideas: List<String> = emptyList(),
+) {
+    val isEmpty: Boolean
+        get() = actionItems.isEmpty() && datesOrTimes.isEmpty() && locations.isEmpty() && ideas.isEmpty()
+}
+
+data class TimelineItem(
+    val id: String,
+    val type: TimelineItemType,
+    val title: String,
+    val isDefaultTitle: Boolean = true,
+    val createdAtEpochMs: Long,
+    val updatedAtEpochMs: Long = createdAtEpochMs,
+    // Voice note properties
+    val audioFileName: String? = null,
+    val durationMs: Long = 0L,
+    val fileSizeBytes: Long = 0L,
+    val audioMeta: AudioMetadata? = null,
+    // Screenshot properties
+    val mediaUri: String? = null,
+    val thumbFileName: String? = null,
+    val imageWidth: Int = 0,
+    val imageHeight: Int = 0,
+    // AI / Indexing properties
+    val contentText: String? = null,
+    val summary: String? = null,
+    val tags: List<String> = emptyList(),
+    val signals: ExtractedSignals = ExtractedSignals(),
+    val processingStatus: ProcessingStatus = ProcessingStatus.NONE,
+    val processingError: String? = null,
+    val llmModelSignature: String? = null,
+    val embedModelSignature: String? = null,
+) {
+    val isVoiceNote: Boolean get() = type == TimelineItemType.VOICE_NOTE
+    val isScreenshot: Boolean get() = type == TimelineItemType.SCREENSHOT
+
+    val isIndexed: Boolean
+        get() = processingStatus == ProcessingStatus.COMPLETED && !contentText.isNullOrBlank()
+}
+
+data class TimelineChunk(
+    val id: Long = 0L,
+    val itemId: String,
+    val chunkIndex: Int,
+    val chunkText: String,
+    val embedding: FloatArray,
+    val modelSignature: String,
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is TimelineChunk) return false
+        return id == other.id &&
+            itemId == other.itemId &&
+            chunkIndex == other.chunkIndex &&
+            chunkText == other.chunkText &&
+            embedding.contentEquals(other.embedding) &&
+            modelSignature == other.modelSignature
+    }
+
+    override fun hashCode(): Int {
+        var result = id.hashCode()
+        result = 31 * result + itemId.hashCode()
+        result = 31 * result + chunkIndex
+        result = 31 * result + chunkText.hashCode()
+        result = 31 * result + embedding.contentHashCode()
+        result = 31 * result + modelSignature.hashCode()
+        return result
+    }
+}
+
+@Serializable
+enum class SuggestionCategory(val label: String) {
+    ACTION_ITEM("To-Do"),
+    UPCOMING("Upcoming"),
+    IDEA("Idea"),
+    LOCATION("Place"),
+    NOTE("Recall"),
+}
+
+data class TimelineSuggestion(
+    val id: String,
+    val category: SuggestionCategory,
+    val title: String,
+    val detail: String,
+    val timeHint: String? = null,
+    val locationHint: String? = null,
+    val sourceItemIds: List<String> = emptyList(),
+    val createdAtEpochMs: Long,
+    val dismissed: Boolean = false,
+)
+
+data class StoredChunkSummary(
+    val itemId: String,
+    val chunkIndex: Int,
+    val chunkText: String,
+    val embedding: FloatArray,
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is StoredChunkSummary) return false
+        return itemId == other.itemId &&
+            chunkIndex == other.chunkIndex &&
+            chunkText == other.chunkText &&
+            embedding.contentEquals(other.embedding)
+    }
+
+    override fun hashCode(): Int {
+        var result = itemId.hashCode()
+        result = 31 * result + chunkIndex
+        result = 31 * result + chunkText.hashCode()
+        result = 31 * result + embedding.contentHashCode()
+        return result
+    }
+}

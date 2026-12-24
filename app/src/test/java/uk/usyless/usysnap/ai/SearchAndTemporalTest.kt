@@ -1,0 +1,100 @@
+package uk.usyless.usysnap.ai
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import uk.usyless.usysnap.data.TimelineDatabase
+import java.time.LocalDateTime
+import java.time.ZoneId
+
+class SearchAndTemporalTest {
+
+    @Test
+    fun searchRouterRoutesKeywordsToDirectAndQuestionsToLlm() {
+        assertEquals(ResolvedSearchMode.DIRECT_RESULTS, SearchIntentRouter.route("wifi password"))
+        assertEquals(ResolvedSearchMode.DIRECT_RESULTS, SearchIntentRouter.route("dentist"))
+        assertEquals(ResolvedSearchMode.DIRECT_RESULTS, SearchIntentRouter.route("tokyo ramen"))
+
+        assertEquals(ResolvedSearchMode.LLM_ANSWER, SearchIntentRouter.route("what did I say about groceries?"))
+        assertEquals(ResolvedSearchMode.LLM_ANSWER, SearchIntentRouter.route("where was that restaurant from yesterday"))
+        assertEquals(ResolvedSearchMode.LLM_ANSWER, SearchIntentRouter.route("summarize my ideas from this week"))
+        assertEquals(ResolvedSearchMode.LLM_ANSWER, SearchIntentRouter.route("did i mention buying a charger"))
+
+        // Explicit overrides always win
+        assertEquals(
+            ResolvedSearchMode.DIRECT_RESULTS,
+            SearchIntentRouter.route("what did I say?", SearchModePreference.SEARCH_ONLY),
+        )
+        assertEquals(
+            ResolvedSearchMode.LLM_ANSWER,
+            SearchIntentRouter.route("wifi", SearchModePreference.ASK_LLM),
+        )
+    }
+
+    @Test
+    fun temporalAnalyzerDetectsYesterdayWindowAndBoostsMatchingItems() {
+        val zone = ZoneId.of("UTC")
+        val now = LocalDateTime.of(2026, 12, 24, 15, 0).atZone(zone).toInstant().toEpochMilli()
+        val yesterdayNoon = LocalDateTime.of(2026, 12, 23, 12, 0).atZone(zone).toInstant().toEpochMilli()
+        val tenDaysAgo = LocalDateTime.of(2026, 12, 14, 12, 0).atZone(zone).toInstant().toEpochMilli()
+
+        val hint = TemporalQueryAnalyzer.analyze("what screenshot did I take yesterday", now, zone)
+        assertEquals("Yesterday", hint.label)
+        assertTrue(hint.hasWindow)
+
+        val wYesterday = TemporalQueryAnalyzer.computeTemporalWeight(yesterdayNoon, now, hint, false)
+        val wOld = TemporalQueryAnalyzer.computeTemporalWeight(tenDaysAgo, now, hint, false)
+        assertTrue("Yesterday ($wYesterday) should strongly outrank 10 days ago ($wOld)", wYesterday > wOld * 1.8f)
+    }
+
+    @Test
+    fun defaultRecencyWeightPrefersNewerItemsWhenScoresTie() {
+        val zone = ZoneId.of("UTC")
+        val now = LocalDateTime.of(2026, 12, 24, 15, 0).atZone(zone).toInstant().toEpochMilli()
+        val today = now - 3_600_000L
+        val twoMonthsAgo = now - 60L * 86_400_000L
+
+        val hint = TemporalQueryAnalyzer.analyze("coffee shop", now, zone)
+        val wToday = TemporalQueryAnalyzer.computeTemporalWeight(today, now, hint, false)
+        val wOld = TemporalQueryAnalyzer.computeTemporalWeight(twoMonthsAgo, now, hint, false)
+        assertTrue("Newer item ($wToday) should get gentle boost over older ($wOld)", wToday > wOld)
+    }
+
+    @Test
+    fun jsonExtractorStripsMarkdownFencesAndProse() {
+        val raw = """
+            Sure! Here is the structured result:
+            ```json
+            {"answer": "Buy oat milk", "keyPoints": ["Mentioned at 9am"], "citedIds": ["id-1"]}
+            ```
+            Hope that helps!
+        """.trimIndent()
+        val extracted = LlmJsonExtractor.extractObject(raw)
+        assertNotNull(extracted)
+        assertTrue(extracted!!.startsWith("{"))
+        assertTrue(extracted.endsWith("}"))
+        assertTrue(extracted.contains("Buy oat milk"))
+    }
+
+    @Test
+    fun floatVectorBinaryRoundTripAndCosineSimilarity() {
+        val raw = floatArrayOf(3f, 4f, 0f)
+        val norm = EmbeddingRunner.l2Normalize(raw)
+        assertEquals(0.6f, norm[0], 0.0001f)
+        assertEquals(0.8f, norm[1], 0.0001f)
+
+        val bytes = TimelineDatabase.encodeFloatArray(norm)
+        val decoded = TimelineDatabase.decodeFloatArray(bytes)
+        assertEquals(norm.size, decoded.size)
+        assertEquals(1.0f, EmbeddingRunner.cosineSimilarity(norm, decoded), 0.0001f)
+    }
+
+    @Test
+    fun textChunkerSplitsLongTranscriptsWithOverlap() {
+        val longText = (1..80).joinToString(" ") { "Sentence number $it about planning the weekend trip." }
+        val chunks = TextChunker.chunk(longText, maxChars = 400, overlapChars = 80)
+        assertTrue("Expected multiple chunks, got ${chunks.size}", chunks.size >= 5)
+        assertTrue(chunks.all { it.length <= 420 })
+    }
+}

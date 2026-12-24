@@ -247,6 +247,15 @@ class SnapKeyListenerService : Service() {
                 screenshotsTaken = count,
                 lastEventMessage = "Native OPPO screenshot triggered",
             )
+            // Bounded one-shot lookup to attach the newly saved screenshot into the Timeline
+            serviceScope.launch {
+                val captured = appContainer.screenshotCaptureTracker.captureTriggeredScreenshot(now)
+                if (captured != null) {
+                    _statusFlow.value = _statusFlow.value.copy(
+                        lastEventMessage = "Screenshot added to Timeline",
+                    )
+                }
+            }
         } else {
             _statusFlow.value = _statusFlow.value.copy(
                 lastEventMessage = "Screenshot failed — enable Accessibility Service",

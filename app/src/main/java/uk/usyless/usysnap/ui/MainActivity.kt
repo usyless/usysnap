@@ -1,6 +1,7 @@
 package uk.usyless.usysnap.ui
 
 import android.Manifest
+import android.app.Activity
 import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -8,21 +9,38 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import uk.usyless.usysnap.ai.ModelSlot
 import uk.usyless.usysnap.ui.theme.UsySnapTheme
 
 class MainActivity : ComponentActivity() {
 
     private val viewModel: MainViewModel by viewModels()
 
+    private var pendingModelSlot: ModelSlot? = null
+
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions(),
     ) { results ->
         viewModel.refreshSystemState()
-        // If microphone permission was just granted while listener is running, restart it from
-        // foreground so it acquires FOREGROUND_SERVICE_TYPE_MICROPHONE WIU capability.
         if (results[Manifest.permission.RECORD_AUDIO] == true && viewModel.listenerStatus.value.isRunning) {
             viewModel.restartListener()
         }
+    }
+
+    private val modelPickerLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        val slot = pendingModelSlot
+        pendingModelSlot = null
+        if (uri != null && slot != null) {
+            viewModel.importModelFromUri(uri, slot)
+        }
+    }
+
+    private val trashScreenshotLauncher = registerForActivityResult(
+        ActivityResultContracts.StartIntentSenderForResult(),
+    ) { result ->
+        viewModel.onTrashRequestResult(result.resultCode == Activity.RESULT_OK)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -38,8 +56,21 @@ class MainActivity : ComponentActivity() {
                     onRequestAudioPermission = {
                         permissionLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
                     },
+                    onRequestPhotosPermission = {
+                        permissionLauncher.launch(arrayOf(Manifest.permission.READ_MEDIA_IMAGES))
+                    },
                     onRequestNotificationPermission = {
                         permissionLauncher.launch(arrayOf(Manifest.permission.POST_NOTIFICATIONS))
+                    },
+                    onPickModelFile = { slot ->
+                        pendingModelSlot = slot
+                        modelPickerLauncher.launch(arrayOf("*/*"))
+                    },
+                    onRequestTrashScreenshots = { items ->
+                        val request = viewModel.prepareTrashScreenshotsRequest(items)
+                        if (request != null) {
+                            trashScreenshotLauncher.launch(request)
+                        }
                     },
                 )
             }

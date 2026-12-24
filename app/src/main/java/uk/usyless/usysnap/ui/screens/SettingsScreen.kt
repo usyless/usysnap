@@ -2,6 +2,8 @@ package uk.usyless.usysnap.ui.screens
 
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.Intent
+import android.net.Uri
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -15,8 +17,10 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilledTonalButton
@@ -24,26 +28,37 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Slider
-import androidx.compose.material3.rememberSliderState
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberSliderState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import uk.usyless.usysnap.R
+import uk.usyless.usysnap.ai.InspectedModelInfo
+import uk.usyless.usysnap.ai.ModelDownloadOption
+import uk.usyless.usysnap.ai.ModelSlot
+import uk.usyless.usysnap.ai.ModelStorageManager
 import uk.usyless.usysnap.audio.AudioHardwareCapabilities
+import uk.usyless.usysnap.data.AcceleratorBackend
 import uk.usyless.usysnap.data.AppSettings
 import uk.usyless.usysnap.data.AudioEncodingOption
 import uk.usyless.usysnap.data.AudioSourceOption
@@ -51,6 +66,8 @@ import uk.usyless.usysnap.data.ChannelModeOption
 import uk.usyless.usysnap.data.SampleRateOption
 import uk.usyless.usysnap.snapkey.SnapKeyLogParser
 import uk.usyless.usysnap.system.SetupStatus
+import uk.usyless.usysnap.ui.ModelImportState
+import java.io.File
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 
@@ -60,6 +77,19 @@ fun SettingsScreen(
     settings: AppSettings,
     capabilities: AudioHardwareCapabilities,
     setupStatus: SetupStatus,
+    gemmaModelInfo: InspectedModelInfo?,
+    embeddingModelInfo: InspectedModelInfo?,
+    modelImportState: ModelImportState,
+    availableModelFiles: List<File>,
+    modelsDirectoryHint: String,
+    onPickModelFile: (ModelSlot) -> Unit,
+    onSelectScannedModel: (File, ModelSlot) -> Unit,
+    onClearModel: (ModelSlot) -> Unit,
+    onScanModels: () -> Unit,
+    onSelectGemmaBackend: (AcceleratorBackend) -> Unit,
+    onSelectEmbeddingBackend: (AcceleratorBackend) -> Unit,
+    onChangeTranscriptionLanguage: (String) -> Unit,
+    onPurgeAiIndex: () -> Unit,
     onSelectAudioSource: (AudioSourceOption) -> Unit,
     onSelectSampleRate: (SampleRateOption) -> Unit,
     onSelectEncoding: (AudioEncodingOption) -> Unit,
@@ -75,6 +105,8 @@ fun SettingsScreen(
     onCopyFeedback: (String) -> Unit,
 ) {
     val context = LocalContext.current
+    var scanSlotDialog by remember { mutableStateOf<ModelSlot?>(null) }
+    var confirmPurgeDialog by remember { mutableStateOf(false) }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -84,15 +116,195 @@ fun SettingsScreen(
         item {
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(
-                    text = "Audio & Key",
+                    text = "Settings",
                     style = MaterialTheme.typography.headlineLarge,
                     fontWeight = FontWeight.Bold,
                 )
                 Text(
-                    text = "Configure raw AudioRecord microphone capture & Snap Key timing",
+                    text = "On-device LiteRT-LM models, raw AudioRecord capture & Snap Key timing",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+            }
+        }
+
+        // On-Device AI Models (LiteRT-LM) Section
+        item {
+            Card(
+                shape = RoundedCornerShape(24.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier.padding(18.dp),
+                    verticalArrangement = Arrangement.spacedBy(14.dp),
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            text = "On-Device AI Models (LiteRT-LM)",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        Text(
+                            text = "100% offline with zero network permissions. All AI work runs in an isolated :ai process that exits when idle so Android reclaims 100% of GPU and native RAM while the Snap Key listener stays tiny. Changing either model purges the AI index to be recreated cleanly.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+
+                    if (modelImportState.isImporting) {
+                        Surface(
+                            shape = RoundedCornerShape(16.dp),
+                            color = MaterialTheme.colorScheme.primaryContainer,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Text(
+                                    text = modelImportState.statusText,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                if (modelImportState.totalBytes > 0L) {
+                                    LinearProgressIndicator(
+                                        progress = { modelImportState.progress },
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(8.dp)),
+                                    )
+                                } else {
+                                    LinearProgressIndicator(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(8.dp)),
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    ModelSlotConfigBlock(
+                        slot = ModelSlot.GEMMA_LLM,
+                        title = "Gemma 4 E4B (Transcription, Vision & Mind Space Q&A)",
+                        selectedName = settings.gemmaModelName,
+                        inspectedInfo = gemmaModelInfo,
+                        selectedBackend = settings.gemmaBackend,
+                        downloadOptions = ModelStorageManager.GEMMA_DOWNLOAD_LINKS,
+                        isImporting = modelImportState.isImporting,
+                        onPickFile = { onPickModelFile(ModelSlot.GEMMA_LLM) },
+                        onScanFolder = {
+                            onScanModels()
+                            scanSlotDialog = ModelSlot.GEMMA_LLM
+                        },
+                        onClear = { onClearModel(ModelSlot.GEMMA_LLM) },
+                        onSelectBackend = onSelectGemmaBackend,
+                        onOpenUrl = { url ->
+                            try {
+                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                            } catch (_: Exception) {
+                                onCopyFeedback("Could not open browser")
+                            }
+                        },
+                    )
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+
+                    ModelSlotConfigBlock(
+                        slot = ModelSlot.EMBEDDING,
+                        title = "EmbeddingGemma 2 (Semantic Timeline Search)",
+                        selectedName = settings.embeddingModelName,
+                        inspectedInfo = embeddingModelInfo,
+                        selectedBackend = settings.embeddingBackend,
+                        downloadOptions = ModelStorageManager.EMBEDDING_DOWNLOAD_LINKS,
+                        isImporting = modelImportState.isImporting,
+                        onPickFile = { onPickModelFile(ModelSlot.EMBEDDING) },
+                        onScanFolder = {
+                            onScanModels()
+                            scanSlotDialog = ModelSlot.EMBEDDING
+                        },
+                        onClear = { onClearModel(ModelSlot.EMBEDDING) },
+                        onSelectBackend = onSelectEmbeddingBackend,
+                        onOpenUrl = { url ->
+                            try {
+                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                            } catch (_: Exception) {
+                                onCopyFeedback("Could not open browser")
+                            }
+                        },
+                    )
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+
+                    // Transcription language quick chips
+                    Text(
+                        text = "Transcription Language (Gemma 4 ASR Prompt)",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                    val languages = listOf("English", "Spanish", "French", "German", "Japanese", "Chinese")
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        languages.forEach { lang ->
+                            FilterChip(
+                                selected = settings.transcriptionLanguage.equals(lang, ignoreCase = true),
+                                onClick = { onChangeTranscriptionLanguage(lang) },
+                                label = { Text(lang) },
+                            )
+                        }
+                    }
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+
+                    // Direct drop folder hint for ADB / USB copy (avoids duplicating 3.65 GB)
+                    Text(
+                        text = "Zero-Copy Models Folder (ADB / USB):",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerHighest,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(start = 10.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = modelsDirectoryHint,
+                                style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                                modifier = Modifier.weight(1f),
+                            )
+                            IconButton(
+                                onClick = {
+                                    val cm = context.getSystemService(ClipboardManager::class.java)
+                                    cm?.setPrimaryClip(ClipData.newPlainText("Models path", modelsDirectoryHint))
+                                    onCopyFeedback("Copied models folder path")
+                                },
+                                modifier = Modifier.size(36.dp),
+                            ) {
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_copy),
+                                    contentDescription = "Copy path",
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End,
+                    ) {
+                        OutlinedButton(onClick = { confirmPurgeDialog = true }) {
+                            Text("Purge AI Index & Suggestions", color = MaterialTheme.colorScheme.error)
+                        }
+                    }
+                }
             }
         }
 
@@ -646,5 +858,257 @@ fun SettingsScreen(
         }
 
         item { Spacer(modifier = Modifier.height(8.dp)) }
+    }
+
+    // Dialog to select an already-dropped .litertlm file in app's models/ folder
+    scanSlotDialog?.let { slot ->
+        AlertDialog(
+            onDismissRequest = { scanSlotDialog = null },
+            title = { Text("Select ${slot.label} from Folder") },
+            text = {
+                if (availableModelFiles.isEmpty()) {
+                    Text("No .litertlm files found in:\n$modelsDirectoryHint\n\nDownload a model from Hugging Face and either use Pick File or push it here via USB/ADB.")
+                } else {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        availableModelFiles.forEach { file ->
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        onSelectScannedModel(file, slot)
+                                        scanSlotDialog = null
+                                    },
+                            ) {
+                                Column(modifier = Modifier.padding(10.dp)) {
+                                    Text(
+                                        text = file.name,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                    Text(
+                                        text = formatModelSize(file.length()),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { scanSlotDialog = null }) { Text("Close") }
+            },
+        )
+    }
+
+    if (confirmPurgeDialog) {
+        AlertDialog(
+            onDismissRequest = { confirmPurgeDialog = false },
+            title = { Text("Purge all AI index data?") },
+            text = {
+                Text("This clears all transcripts, screenshot OCR text, embeddings, and Mind Space suggestions so they can be cleanly recreated. Your audio files and screenshots are NOT deleted.")
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        onPurgeAiIndex()
+                        confirmPurgeDialog = false
+                    },
+                ) {
+                    Text("Purge", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmPurgeDialog = false }) { Text("Cancel") }
+            },
+        )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ModelSlotConfigBlock(
+    slot: ModelSlot,
+    title: String,
+    selectedName: String?,
+    inspectedInfo: InspectedModelInfo?,
+    selectedBackend: AcceleratorBackend,
+    downloadOptions: List<ModelDownloadOption>,
+    isImporting: Boolean,
+    onPickFile: () -> Unit,
+    onScanFolder: () -> Unit,
+    onClear: () -> Unit,
+    onSelectBackend: (AcceleratorBackend) -> Unit,
+    onOpenUrl: (String) -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(
+            text = title,
+            style = MaterialTheme.typography.titleSmall,
+            fontWeight = FontWeight.SemiBold,
+        )
+
+        Surface(
+            shape = RoundedCornerShape(14.dp),
+            color = if (inspectedInfo != null && inspectedInfo.error == null) {
+                MaterialTheme.colorScheme.secondaryContainer
+            } else {
+                MaterialTheme.colorScheme.surfaceContainerHighest
+            },
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(
+                modifier = Modifier.padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Text(
+                    text = selectedName ?: "No model file selected",
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                if (inspectedInfo != null) {
+                    val details = buildString {
+                        append(formatModelSize(inspectedInfo.fileSizeBytes))
+                        if (inspectedInfo.error != null) {
+                            append(" · Error: ${inspectedInfo.error}")
+                        } else {
+                            append(" · ${inspectedInfo.modalitiesSummary}")
+                            inspectedInfo.embeddingDimension?.let { append(" · ${it}d") }
+                            if (slot == ModelSlot.EMBEDDING) {
+                                append(
+                                    if (inspectedInfo.supportsVision) {
+                                        " · Direct image + text embeddings"
+                                    } else {
+                                        " · Text embeddings (transcripts & OCR)"
+                                    },
+                                )
+                            }
+                        }
+                    }
+                    Text(
+                        text = details,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                } else {
+                    Text(
+                        text = "Download a .litertlm bundle below, then pick it from storage.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+        }
+
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            FilledTonalButton(onClick = onPickFile, enabled = !isImporting) {
+                Icon(
+                    painter = painterResource(R.drawable.ic_folder),
+                    contentDescription = null,
+                    modifier = Modifier.size(16.dp),
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text("Pick .litertlm")
+            }
+            OutlinedButton(onClick = onScanFolder, enabled = !isImporting) {
+                Text("Scan Folder")
+            }
+            if (selectedName != null) {
+                TextButton(onClick = onClear, enabled = !isImporting) {
+                    Text("Clear", color = MaterialTheme.colorScheme.error)
+                }
+            }
+        }
+
+        // Hardware accelerator toggle: GPU default, CPU & NPU toggles
+        Text(
+            text = "Accelerator Backend",
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.primary,
+        )
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            AcceleratorBackend.entries.forEach { backend ->
+                FilterChip(
+                    selected = selectedBackend == backend,
+                    onClick = { onSelectBackend(backend) },
+                    label = {
+                        Text(
+                            if (backend == AcceleratorBackend.GPU) "${backend.label} (Default)" else backend.label,
+                        )
+                    },
+                )
+            }
+        }
+        Text(
+            text = selectedBackend.detail,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+
+        // Download links on Hugging Face
+        Text(
+            text = "Download Links (opens browser):",
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.primary,
+        )
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            downloadOptions.forEach { opt ->
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onOpenUrl(opt.url) },
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_download),
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = opt.title,
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Text(
+                                text = opt.subtitle,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Icon(
+                            painter = painterResource(R.drawable.ic_open_in_new),
+                            contentDescription = "Open download page",
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun formatModelSize(bytes: Long): String {
+    return when {
+        bytes >= 1024L * 1024L * 1024L -> "%.2f GB".format(bytes / (1024.0 * 1024.0 * 1024.0))
+        bytes >= 1024L * 1024L -> "%.0f MB".format(bytes / (1024.0 * 1024.0))
+        bytes >= 1024L -> "%.0f KB".format(bytes / 1024.0)
+        else -> "$bytes B"
     }
 }

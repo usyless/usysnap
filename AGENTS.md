@@ -2,7 +2,7 @@
 
 ## Project Goal & Core Principles
 
-**UsySnap** (`uk.usyless.usysnap`) is a single-device, ultra-efficient Android 17 utility built specifically for the **OPPO Find X9 Pro** to remap its hardware **Snap Key**.
+**UsySnap** (`uk.usyless.usysnap`) is a single-device, ultra-efficient Android 17 utility built specifically for the **OPPO Find X9 Pro** to remap its hardware **Snap Key** and provide a 100% offline, on-device **Mind Timeline** using **LiteRT-LM** (`Gemma 4 E4B` + `EmbeddingGemma 2`).
 
 When modifying or extending this codebase, strictly follow these principles:
 
@@ -11,32 +11,40 @@ When modifying or extending this codebase, strictly follow these principles:
    - Use **Kotlin** with **AGP 9 built-in Kotlin** (do **not** apply `org.jetbrains.kotlin.android`; only apply `com.android.application`, `org.jetbrains.kotlin.plugin.compose`, and `org.jetbrains.kotlin.plugin.serialization`).
    - Always use the **latest stable official Jetpack / AndroidX / Compose BOM / Material 3 Expressive** libraries (`MaterialExpressiveTheme`, `MotionScheme.expressive()`, dynamic wallpaper colors, stateful `SliderState` / `rememberSliderState`).
    - Keep builds at **zero compiler warnings and zero deprecation warnings** (note Kotlin 2.5's stricter return-value and expression-body checks).
-   - Avoid bloated icon/UI dependencies (use lean vector XML drawables in `res/drawable/` and lightweight manual DI in `UsySnapApp.kt` rather than KSP/Hilt).
+   - Avoid bloated icon/UI/DI dependencies (use lean vector XML drawables in `res/drawable/`, WAL-mode SQLite directly without Room/KSP, and lightweight manual DI in `UsySnapApp.kt`).
 
 2. **OPPO Find X9 Pro–Specific & Ultra-Efficient**
    - Do **not** generalize into a multi-OEM key remapper or add a key-finder UI.
-   - **Zero idle battery drain**: Hold **no wake locks** when idle, perform **no polling**, and keep idle CPU at **`0.0%`**.
+   - **Zero idle battery drain**: Hold **no wake locks** when idle, perform **no background indexing or persistent polling**, and keep idle CPU at **`0.0%`**.
    - Keep `logcat` filtered in native `logd`/`logcat` so the JVM stays asleep until the Snap Key is physically pressed:
      ```text
      logcat -v brief -v uid -T 1 -b main,system --uid=1000 -e KEYCODE_ACTION_BUTTON_CLICK
      ```
-   - **Verified Find X9 Pro ColorOS 17 quirk**: `ACTION_DOWN` is emitted under tag `D/KEYLOG_Notify` while `ACTION_UP` is emitted under `D/KEYLOG_PhoneWindowManagerExtImpl` (both `uid=1000`). Do **not** restrict `logcat` with `-s KEYLOG_PhoneWindowManagerExtImpl:V` or `ACTION_DOWN` will be missed.
+   - **Verified Find X9 Pro ColorOS 17 quirks**:
+     - `ACTION_DOWN` is emitted under tag `D/KEYLOG_Notify` while `ACTION_UP` is emitted under `D/KEYLOG_PhoneWindowManagerExtImpl` (both `uid=1000`). Do **not** restrict `logcat` with `-s KEYLOG_PhoneWindowManagerExtImpl:V` or `ACTION_DOWN` will be missed.
+     - ColorOS 17 saves native screenshots to `/sdcard/DCIM/Screenshots/` (not `/sdcard/Pictures/Screenshots/`). `ScreenshotCaptureTracker` checks both via MediaStore using a short bounded retry loop ONLY right after a Snap Key tap.
+     - Android's platform SQLite on Find X9 Pro does **not** include the `fts5` module (`SQLiteException: no such module: fts5`). Always use **`fts4`** (`USING fts4(..., tokenize=unicode61)`).
 
 3. **Minimal Permissions & No Network**
    - Never add `INTERNET`, wireless debugging / in-app ADB libraries, `SYSTEM_ALERT_WINDOW`, or `QUERY_ALL_PACKAGES`.
    - `READ_LOGS` is granted once via USB ADB from a PC ("lite" model).
+   - `READ_MEDIA_IMAGES` is used strictly to attach newly taken Snap Key screenshots to the Timeline and to invoke `MediaStore.createTrashRequest` for the Recycling Bin.
    - `SnapScreenshotService` (`AccessibilityService`) must keep `canRetrieveWindowContent="false"` and zero subscribed accessibility event types (`accessibilityEventTypes` unset).
    - Verify permissions with `aapt2 dump permissions` after manifest or dependency changes.
 
-4. **Future Extensibility**
-   - Preserve the forward-compatible fields on `VoiceNote` (`transcript`, `summary`, `processingStatus`, `tags`) and `ScreenshotRecord` (`extractedText`, `processingStatus`), plus the `VoiceNoteProcessor` / `ScreenshotProcessor` hooks in `data/CapturePostProcessor.kt` for future transcription and screenshot OCR/AI features.
+4. **Strict On-Device AI Memory & Process Isolation**
+   - **Isolated `:ai` process (`ai/AiWorkerService.kt`, `android:process=":ai"`)**: ALL LiteRT-LM native calls (`Engine`, `EmbeddingEngine`, `ModelInfo`) run exclusively inside `:ai` — the main process (hosting the 24/7 `SnapKeyListenerService`) must NEVER load `liblitertlm_jni.so` or vendor OpenCL drivers.
+   - After indexing, search, or model inspection completes, `AiWorkerClient` unbinds and shuts down `:ai` (`Process.killProcess(Process.myPid())`) so Linux immediately reclaims 100% of C++, `mmap`, and Mali OpenCL GPU driver memory.
+   - **Never load both models at once & never run queries in parallel**: `LiteRtModelManager` enforces a single `inferenceMutex` and strictly closes `EmbeddingEngine` before loading `Engine` (and vice versa).
+   - **Never access DataStore from `:ai`**: Pass AI settings inside the IPC `Bundle` (`AiSettingsPayload`). `UsySnapApp.onCreate()` short-circuits when `getProcessName().endsWith(":ai")`.
+   - **OpenCL & R8 requirements**: Keep `<uses-native-library android:name="libOpenCL.so" android:required="false" />` and `<uses-native-library android:name="libvndksupport.so" android:required="false" />` inside `<application>` in `AndroidManifest.xml`, `jniLibs.useLegacyPackaging = true` in `app/build.gradle.kts`, and `-keep class com.google.ai.edge.litertlm.** { *; }` in `app/proguard-rules.pro`.
 
 ---
 
 ## Hardware & Android 17 Architecture Notes
 
 - **Snap Key Action Mapping** (`snapkey/SnapKeyGestureController.kt`, `snapkey/SnapKeyListenerService.kt`):
-  - **Single press** (screen on only, guarded by `PowerManager.isInteractive`): triggers native OPPO screenshot via `AccessibilityService.GLOBAL_ACTION_TAKE_SCREENSHOT`.
+  - **Single press** (screen on only, guarded by `PowerManager.isInteractive`): triggers native OPPO screenshot via `AccessibilityService.GLOBAL_ACTION_TAKE_SCREENSHOT` and attaches the captured file to the Timeline via `ScreenshotCaptureTracker`.
   - **Double press**: toggles rear flashlight via `TorchController` (`CameraManager.setTorchMode`, zero extra permissions, works screen-off).
   - **Triple press**: toggles hands-free voice recording (any single press immediately stops & saves with 0 ms delay).
   - **Press & hold**: starts recording at `holdThresholdMs` (default `280 ms`) and stops/saves on `ACTION_UP`.
@@ -45,13 +53,21 @@ When modifying or extending this codebase, strictly follow these principles:
   - `AudioRecord` is **only** instantiated and started during an active recording, so the green microphone privacy indicator only appears while recording.
 - **Notifications**:
   - Do **not** re-post or update the ongoing foreground service notification on each screenshot or voice note. `POST_NOTIFICATIONS` is optional on Android 17; disabling the `Snap Key Listener` channel hides the ongoing notification without affecting background operation.
-- **Audio Capture & Playback**:
+- **Audio Capture, Playback & Gemma 4 ASR Preprocessing**:
   - `HighQualityAudioRecorder` always captures via `AudioRecord` (preserving `UNPROCESSED`, `CAMCORDER`, `VOICE_PERFORMANCE`, `VOICE_RECOGNITION`, `MIC`, `DEFAULT`, preferred `AudioDeviceInfo`, and live amplitude metering).
-  - Compressed **AAC-LC M4A** (`256`/`192`/`128 kbps`) streams PCM-16 directly into `AacM4aStreamEncoder` (`MediaCodec` + `MediaMuxer`); lossless **WAV** supports 32-bit IEEE Float, 24-bit PCM, and 16-bit PCM.
+  - Compressed **AAC-LC M4A** (`256`/`192`/`128 kbps`) streams PCM-16 directly into `AacM4aStreamEncoder`; lossless **WAV** supports 32-bit IEEE Float, 24-bit PCM, and 16-bit PCM.
   - **AudioTrack Float32 Gotcha**: `AudioTrack.write(ByteArray, ...)` returns `ERROR_INVALID_OPERATION` (`-3`) for `ENCODING_PCM_FLOAT`. `WavAudioPlayer` decodes float32 WAV chunks into a `FloatArray` and writes via `AudioTrack.write(FloatArray, ...)`, and uses `MediaPlayer` for `.m4a`.
+  - **LiteRT-LM Audio Input Gotcha**: `liblitertlm_jni.so` decodes `Content.AudioBytes` via `miniaudio` (`ma_decoder`), which requires a valid **RIFF/WAVE header** (not headerless raw PCM). `AudioChunker` decodes any WAV/M4A into 16 kHz mono 16-bit WAV chunks of ≤ 30s (splitting at silence boundaries) and prompts Gemma 4 E4B with the official ASR formatting prompt and `ThinkingConfig(enableThinking = false)`.
+- **On-Device AI Storage & Search** (`data/TimelineDatabase.kt`, `ai/TimelineIndexer.kt`, `ai/TimelineSearchEngine.kt`):
+  - WAL-mode SQLite (`usysnap_timeline.db` with `PRAGMA busy_timeout = 5000`) stores `timeline_items`, `timeline_chunks` (binary little-endian Float32 L2-normalized vectors), `timeline_fts` (`fts4`), and `timeline_suggestions`.
+  - **EmbeddingGemma 2** (`litertlm-android:0.21.0` `EmbeddingEngine.computeEmbedding(List<InputData>, EmbeddingOptions(normalize = true))`):
+    - Text chunks use `title: <title> | text: <content>`; search queries use `task: search result | query: <query>`.
+    - When a vision-capable EmbeddingGemma 2 bundle (440M / 740M) is loaded (`ModelInfo.inputModalities().vision == true`), `TimelineIndexer` embeds **both** Gemma 4's OCR text chunks AND the raw screenshot pixels (`InputData.Image(jpegBytes)`, no task prefix) into the shared vector space.
+  - Indexing is strictly manual from the Timeline header, runs in 3 serialized single-model phases (Gemma 4 extract → EmbeddingGemma 2 embed → Gemma 4 suggestions), and purges the entire AI index whenever either model file changes.
+  - Search routes automatically (`SearchIntentRouter`) between fast hybrid retrieval (EmbeddingGemma 2 + FTS4 + `TemporalQueryAnalyzer` date-window & recency weights) and structured JSON Gemma 4 Mind Space answers (no external app intents).
 - **Snap Key Edge Recording Popup** (`snapkey/SnapRecordingOverlay.kt`):
   - Rendered via `WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY` inside `SnapScreenshotService` (no `SYSTEM_ALERT_WINDOW` needed, works over lock screen).
-  - Default calibration for the Find X9 Pro's physical left-edge Snap Key: **`22.3%` down from screen top** (derived from 217 px top + 53 px height on 1060 px body, adjusted for symmetrical 1.15 mm bezels), with user vertical fine-tune (`-48 dp`..`+48 dp`) and live preview in Settings.
+  - Default calibration for the Find X9 Pro's physical left-edge Snap Key: **`22.3%` down from screen top**, with user vertical fine-tune (`-48 dp`..`+48 dp`) and live preview in Settings.
 
 ---
 
@@ -92,6 +108,9 @@ adb shell pm grant uk.usyless.usysnap android.permission.READ_LOGS
 
 # Launch app
 adb shell am start -n uk.usyless.usysnap/.ui.MainActivity
+
+# Inspect processes (confirm :ai is NOT running when idle)
+adb shell ps -A | grep usysnap
 
 # Inspect Snap Key system_server logcat output
 adb logcat -d -v brief -v uid -b main,system --uid=1000 | grep -i -E "KEYLOG|ACTION_BUTTON"

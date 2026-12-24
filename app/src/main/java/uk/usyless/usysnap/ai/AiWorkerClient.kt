@@ -1,0 +1,397 @@
+package uk.usyless.usysnap.ai
+
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.content.ServiceConnection
+import android.os.Bundle
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.os.Message
+import android.os.Messenger
+import android.util.Log
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import uk.usyless.usysnap.data.AppSettings
+import uk.usyless.usysnap.data.TimelineRepository
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+
+/**
+ * Main-process client for [AiWorkerService] (`android:process=":ai"`).
+ *
+ * Binds lazily only when an AI task starts, reloads SQLite whenever `:ai` writes updates,
+ * and unbinds + requests process shutdown after a short grace period (or immediately when idle)
+ * so Android reclaims 100% of LiteRT-LM / OpenCL GPU memory while the Snap Key listener stays lean.
+ */
+class AiWorkerClient(
+    private val context: Context,
+    private val timelineRepository: TimelineRepository,
+) {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val bindMutex = Mutex()
+    private val json = Json {
+        ignoreUnknownKeys = true
+        encodeDefaults = true
+    }
+
+    private val _indexingState = MutableStateFlow(IndexingState())
+    val indexingState: StateFlow<IndexingState> = _indexingState.asStateFlow()
+
+    private val _runtimeStatus = MutableStateFlow(ModelRuntimeStatus())
+    val runtimeStatus: StateFlow<ModelRuntimeStatus> = _runtimeStatus.asStateFlow()
+
+    private var remoteMessenger: Messenger? = null
+    private var isBound = false
+    private var pendingConnect: CompletableDeferred<Messenger>? = null
+    private var idleShutdownJob: Job? = null
+
+    private val pendingSearches = ConcurrentHashMap<String, CompletableDeferred<SearchResultPayload>>()
+    private val searchProgressCallbacks = ConcurrentHashMap<String, (String) -> Unit>()
+    private val pendingInspections = ConcurrentHashMap<String, CompletableDeferred<InspectedModelInfo?>>()
+
+    private val incomingHandler = object : Handler(Looper.getMainLooper()) {
+        override fun handleMessage(msg: Message) {
+            val payload = msg.data?.getString(AiWorkerProtocol.KEY_PAYLOAD_JSON)
+            val reqId = msg.data?.getString(AiWorkerProtocol.KEY_REQUEST_ID)
+
+            when (msg.what) {
+                AiWorkerProtocol.MSG_INDEX_STATE -> {
+                    if (payload != null) {
+                        val decoded = runCatching {
+                            json.decodeFromString<IndexingStatePayload>(payload).toDomain()
+                        }.getOrNull()
+                        if (decoded != null) {
+                            _indexingState.value = decoded
+                            if (!decoded.isRunning && decoded.phase != IndexingPhase.IDLE) {
+                                scope.launch {
+                                    timelineRepository.load()
+                                    scheduleShutdownIfIdle(delayMs = 1_500L)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                AiWorkerProtocol.MSG_RUNTIME_STATUS -> {
+                    if (payload != null) {
+                        runCatching {
+                            json.decodeFromString<RuntimeStatusPayload>(payload).toDomain()
+                        }.getOrNull()?.let { _runtimeStatus.value = it }
+                    }
+                }
+
+                AiWorkerProtocol.MSG_TIMELINE_UPDATED -> {
+                    scope.launch { timelineRepository.load() }
+                }
+
+                AiWorkerProtocol.MSG_SEARCH_PROGRESS -> {
+                    if (reqId != null && payload != null) {
+                        searchProgressCallbacks[reqId]?.invoke(payload)
+                    }
+                }
+
+                AiWorkerProtocol.MSG_SEARCH_RESULT -> {
+                    if (reqId != null && payload != null) {
+                        val parsed = runCatching {
+                            json.decodeFromString<SearchResultPayload>(payload)
+                        }.getOrNull()
+                        val deferred = pendingSearches.remove(reqId)
+                        searchProgressCallbacks.remove(reqId)
+                        if (parsed != null) {
+                            deferred?.complete(parsed)
+                        } else {
+                            deferred?.completeExceptionally(IllegalStateException("Invalid search payload"))
+                        }
+                        scheduleShutdownIfIdle(delayMs = 1_500L)
+                    }
+                }
+
+                AiWorkerProtocol.MSG_INSPECT_RESULT -> {
+                    if (reqId != null) {
+                        val parsed = payload?.let {
+                            runCatching {
+                                json.decodeFromString<InspectedModelPayload>(it).toDomain()
+                            }.getOrNull()
+                        }
+                        pendingInspections.remove(reqId)?.complete(parsed)
+                        scheduleShutdownIfIdle(delayMs = 1_500L)
+                    }
+                }
+
+                AiWorkerProtocol.MSG_WORKER_ERROR -> {
+                    val err = IllegalStateException(payload ?: "AI worker error")
+                    if (reqId != null) {
+                        pendingSearches.remove(reqId)?.completeExceptionally(err)
+                        searchProgressCallbacks.remove(reqId)
+                        pendingInspections.remove(reqId)?.completeExceptionally(err)
+                    }
+                    if (_indexingState.value.isRunning) {
+                        _indexingState.value = _indexingState.value.copy(
+                            isRunning = false,
+                            phase = IndexingPhase.ERROR,
+                            lastError = err.message,
+                        )
+                    }
+                    scheduleShutdownIfIdle(delayMs = 1_500L)
+                }
+            }
+        }
+    }
+
+    private val clientMessenger = Messenger(incomingHandler)
+
+    private val connection = object : ServiceConnection {
+        override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
+            val messenger = Messenger(service)
+            remoteMessenger = messenger
+            isBound = true
+            pendingConnect?.complete(messenger)
+            pendingConnect = null
+        }
+
+        override fun onServiceDisconnected(name: ComponentName?) {
+            Log.w(TAG, ":ai worker process disconnected")
+            handleUnexpectedDisconnect("AI worker process exited unexpectedly (try GPU or CPU backend).")
+        }
+
+        override fun onBindingDied(name: ComponentName?) {
+            Log.w(TAG, ":ai worker binding died")
+            handleUnexpectedDisconnect("AI worker process stopped unexpectedly.")
+        }
+    }
+
+    fun startIndexing(settings: AppSettings, forceSuggestionsRefresh: Boolean = false) {
+        scope.launch {
+            idleShutdownJob?.cancel()
+            try {
+                val remote = ensureConnected()
+                val payload = StartIndexingPayload(
+                    settings = AiSettingsPayload.from(settings),
+                    forceSuggestionsRefresh = forceSuggestionsRefresh,
+                )
+                sendRemote(
+                    remote = remote,
+                    what = AiWorkerProtocol.MSG_START_INDEXING,
+                    payloadJson = json.encodeToString(payload),
+                )
+            } catch (t: Throwable) {
+                _indexingState.value = IndexingState(
+                    isRunning = false,
+                    phase = IndexingPhase.ERROR,
+                    lastError = t.message ?: "Failed to start AI worker",
+                )
+            }
+        }
+    }
+
+    fun stopIndexing() {
+        scope.launch {
+            val remote = remoteMessenger
+            if (remote != null) {
+                try {
+                    sendRemote(remote, AiWorkerProtocol.MSG_STOP_INDEXING, null)
+                } catch (_: Exception) {}
+            } else {
+                _indexingState.value = _indexingState.value.copy(
+                    isRunning = false,
+                    phase = IndexingPhase.CANCELLED,
+                )
+            }
+            scheduleShutdownIfIdle(delayMs = 1_200L)
+        }
+    }
+
+    suspend fun search(
+        query: String,
+        settings: AppSettings,
+        modePreference: SearchModePreference,
+        onProgress: (String) -> Unit,
+    ): TimelineSearchResult {
+        idleShutdownJob?.cancel()
+        val remote = ensureConnected()
+        val reqId = UUID.randomUUID().toString()
+        val deferred = CompletableDeferred<SearchResultPayload>()
+        pendingSearches[reqId] = deferred
+        searchProgressCallbacks[reqId] = onProgress
+
+        val payload = RunSearchPayload(
+            query = query,
+            modePreference = modePreference,
+            settings = AiSettingsPayload.from(settings),
+        )
+        sendRemote(
+            remote = remote,
+            what = AiWorkerProtocol.MSG_RUN_SEARCH,
+            payloadJson = json.encodeToString(payload),
+            requestId = reqId,
+        )
+
+        val wire = deferred.await()
+        // Reload local items and hydrate IDs into full domain objects
+        timelineRepository.load()
+        val itemsById = timelineRepository.items.value.associateBy { it.id }
+
+        val hits = wire.hits.mapNotNull { h ->
+            val item = itemsById[h.itemId] ?: return@mapNotNull null
+            ScoredTimelineHit(item = item, score = h.score, bestSnippet = h.bestSnippet)
+        }
+        val structured = wire.structuredAnswer?.let { ans ->
+            StructuredMindAnswer(
+                answer = ans.answer,
+                keyPoints = ans.keyPoints,
+                datesOrTimes = ans.datesOrTimes,
+                locations = ans.locations,
+                citedItems = ans.citedItemIds.mapNotNull { itemsById[it] },
+            )
+        }
+        return TimelineSearchResult(
+            query = wire.query,
+            mode = wire.mode,
+            temporalLabel = wire.temporalLabel,
+            usedSemanticSearch = wire.usedSemanticSearch,
+            hits = hits,
+            structuredAnswer = structured,
+            statusNote = wire.statusNote,
+        )
+    }
+
+    suspend fun inspectModelInWorker(
+        modelPath: String,
+        displayNameOverride: String? = null,
+    ): InspectedModelInfo? {
+        idleShutdownJob?.cancel()
+        val remote = ensureConnected()
+        val reqId = UUID.randomUUID().toString()
+        val deferred = CompletableDeferred<InspectedModelInfo?>()
+        pendingInspections[reqId] = deferred
+
+        val payload = InspectModelPayload(
+            modelPath = modelPath,
+            displayNameOverride = displayNameOverride,
+        )
+        sendRemote(
+            remote = remote,
+            what = AiWorkerProtocol.MSG_INSPECT_MODEL,
+            payloadJson = json.encodeToString(payload),
+            requestId = reqId,
+        )
+        return deferred.await()
+    }
+
+    /**
+     * Immediately unbinds and shuts down the `:ai` process so the OS reclaims all native/GPU RAM.
+     */
+    fun shutdownWorkerNow() {
+        scope.launch {
+            idleShutdownJob?.cancel()
+            shutdownLocked()
+        }
+    }
+
+    private fun scheduleShutdownIfIdle(delayMs: Long) {
+        idleShutdownJob?.cancel()
+        idleShutdownJob = scope.launch {
+            delay(delayMs)
+            if (!_indexingState.value.isRunning &&
+                pendingSearches.isEmpty() &&
+                pendingInspections.isEmpty()
+            ) {
+                shutdownLocked()
+            }
+        }
+    }
+
+    private suspend fun shutdownLocked() {
+        bindMutex.withLock {
+            val remote = remoteMessenger
+            if (remote != null) {
+                try {
+                    sendRemote(remote, AiWorkerProtocol.MSG_SHUTDOWN, null)
+                } catch (_: Exception) {}
+            }
+            if (isBound) {
+                try {
+                    context.unbindService(connection)
+                } catch (_: Exception) {}
+            }
+            isBound = false
+            remoteMessenger = null
+            _runtimeStatus.value = ModelRuntimeStatus()
+        }
+    }
+
+    private suspend fun ensureConnected(): Messenger = bindMutex.withLock {
+        remoteMessenger?.let { return@withLock it }
+        val deferred = CompletableDeferred<Messenger>()
+        pendingConnect = deferred
+
+        val intent = Intent(context, AiWorkerService::class.java)
+        val bound = context.bindService(intent, connection, Context.BIND_AUTO_CREATE)
+        if (!bound) {
+            pendingConnect = null
+            error("Unable to bind to isolated :ai worker service.")
+        }
+        withTimeout(10_000L) {
+            deferred.await()
+        }
+    }
+
+    private fun sendRemote(
+        remote: Messenger,
+        what: Int,
+        payloadJson: String?,
+        requestId: String? = null,
+    ) {
+        val msg = Message.obtain(null, what).apply {
+            replyTo = clientMessenger
+            data = Bundle().apply {
+                if (payloadJson != null) putString(AiWorkerProtocol.KEY_PAYLOAD_JSON, payloadJson)
+                if (requestId != null) putString(AiWorkerProtocol.KEY_REQUEST_ID, requestId)
+            }
+        }
+        remote.send(msg)
+    }
+
+    private fun handleUnexpectedDisconnect(reason: String) {
+        remoteMessenger = null
+        isBound = false
+        pendingConnect?.completeExceptionally(IllegalStateException(reason))
+        pendingConnect = null
+        _runtimeStatus.value = ModelRuntimeStatus()
+
+        if (_indexingState.value.isRunning) {
+            _indexingState.value = _indexingState.value.copy(
+                isRunning = false,
+                phase = IndexingPhase.ERROR,
+                lastError = reason,
+            )
+        }
+        val err = IllegalStateException(reason)
+        pendingSearches.keys.toList().forEach { id ->
+            pendingSearches.remove(id)?.completeExceptionally(err)
+            searchProgressCallbacks.remove(id)
+        }
+        pendingInspections.keys.toList().forEach { id ->
+            pendingInspections.remove(id)?.completeExceptionally(err)
+        }
+    }
+
+    companion object {
+        private const val TAG = "AiWorkerClient"
+    }
+}

@@ -10,6 +10,9 @@
     <!-- High-quality press-and-hold voice recording -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
 
+    <!-- Read newly taken Snap Key screenshots from DCIM/Screenshots & support MediaStore recycling bin -->
+    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
+
     <!-- Foreground service for Find X9 Pro Snap Key log listener and press-and-hold microphone capture -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
@@ -36,6 +39,20 @@
         android:roundIcon="@mipmap/ic_launcher"
         android:supportsRtl="true"
         android:theme="@style/Theme.UsySnap">
+
+        <!-- Required on Android 12+ so LiteRT-LM GPU backend can load vendor OpenCL drivers -->
+        <uses-native-library
+            android:name="libOpenCL.so"
+            android:required="false" />
+        <uses-native-library
+            android:name="libvndksupport.so"
+            android:required="false" />
+
+        <!-- Isolated on-demand process for LiteRT-LM inference; exits when idle so Linux reclaims 100% of GPU/native RAM -->
+        <service
+            android:name=".ai.AiWorkerService"
+            android:exported="false"
+            android:process=":ai" />
 
         <activity
             android:name=".ui.MainActivity"

@@ -218,4 +218,14 @@ data class AppSettings(
     val listenerDesired: Boolean = false,
     val nativeKeyOffConfirmed: Boolean = false,
     val batteryStepSkipped: Boolean = false,
+    // On-device LiteRT-LM model configuration
+    val gemmaModelPath: String? = null,
+    val gemmaModelName: String? = null,
+    val gemmaModelSignature: String? = null,
+    val gemmaBackend: AcceleratorBackend = AcceleratorBackend.GPU,
+    val embeddingModelPath: String? = null,
+    val embeddingModelName: String? = null,
+    val embeddingModelSignature: String? = null,
+    val embeddingBackend: AcceleratorBackend = AcceleratorBackend.GPU,
+    val transcriptionLanguage: String = "English",
 )

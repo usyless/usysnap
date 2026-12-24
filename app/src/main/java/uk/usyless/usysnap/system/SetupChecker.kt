@@ -20,6 +20,7 @@ data class SetupStatus(
     val hasReadLogs: Boolean,
     val hasAccessibility: Boolean,
     val hasRecordAudio: Boolean,
+    val hasReadMediaImages: Boolean,
     val hasNotifications: Boolean,
     val isBatteryUnrestricted: Boolean,
     val colorOsNativeKeyActive: Boolean,
@@ -31,18 +32,20 @@ data class SetupStatus(
         get() = hasReadLogs && hasAccessibility && hasRecordAudio
 
     val allRecommendedDone: Boolean
-        get() = isCoreReady && isBatteryUnrestricted && (!colorOsNativeKeyActive || nativeKeyOffConfirmed)
+        get() = isCoreReady && hasReadMediaImages && isBatteryUnrestricted &&
+            (!colorOsNativeKeyActive || nativeKeyOffConfirmed)
 
     val completedStepsCount: Int
         get() = listOf(
             hasReadLogs,
             hasAccessibility,
             hasRecordAudio,
+            hasReadMediaImages,
             isBatteryUnrestricted,
         ).count { it }
 
     val totalStepsCount: Int
-        get() = 4
+        get() = 5
 }
 
 object SetupChecker {
@@ -54,6 +57,8 @@ object SetupChecker {
         val hasReadLogs = context.checkSelfPermission(Manifest.permission.READ_LOGS) ==
             PackageManager.PERMISSION_GRANTED
         val hasRecordAudio = context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+        val hasReadMediaImages = context.checkSelfPermission(Manifest.permission.READ_MEDIA_IMAGES) ==
             PackageManager.PERMISSION_GRANTED
         val hasNotifications = context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) ==
             PackageManager.PERMISSION_GRANTED
@@ -67,6 +72,7 @@ object SetupChecker {
             hasReadLogs = hasReadLogs,
             hasAccessibility = hasAccessibility,
             hasRecordAudio = hasRecordAudio,
+            hasReadMediaImages = hasReadMediaImages,
             hasNotifications = hasNotifications,
             isBatteryUnrestricted = isBatteryUnrestricted,
             colorOsNativeKeyActive = nativeActive,

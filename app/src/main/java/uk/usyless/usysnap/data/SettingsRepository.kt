@@ -31,6 +31,15 @@ class SettingsRepository(private val context: Context) {
         val LISTENER_DESIRED = booleanPreferencesKey("listener_desired")
         val NATIVE_KEY_OFF_CONFIRMED = booleanPreferencesKey("native_key_off_confirmed")
         val BATTERY_STEP_SKIPPED = booleanPreferencesKey("battery_step_skipped")
+        val GEMMA_MODEL_PATH = stringPreferencesKey("gemma_model_path")
+        val GEMMA_MODEL_NAME = stringPreferencesKey("gemma_model_name")
+        val GEMMA_MODEL_SIGNATURE = stringPreferencesKey("gemma_model_signature")
+        val GEMMA_BACKEND = stringPreferencesKey("gemma_backend")
+        val EMBEDDING_MODEL_PATH = stringPreferencesKey("embedding_model_path")
+        val EMBEDDING_MODEL_NAME = stringPreferencesKey("embedding_model_name")
+        val EMBEDDING_MODEL_SIGNATURE = stringPreferencesKey("embedding_model_signature")
+        val EMBEDDING_BACKEND = stringPreferencesKey("embedding_backend")
+        val TRANSCRIPTION_LANGUAGE = stringPreferencesKey("transcription_language")
     }
 
     val settingsFlow: Flow<AppSettings> = context.settingsDataStore.data.map { prefs ->
@@ -56,6 +65,19 @@ class SettingsRepository(private val context: Context) {
             listenerDesired = prefs[Keys.LISTENER_DESIRED] ?: false,
             nativeKeyOffConfirmed = prefs[Keys.NATIVE_KEY_OFF_CONFIRMED] ?: false,
             batteryStepSkipped = prefs[Keys.BATTERY_STEP_SKIPPED] ?: false,
+            gemmaModelPath = prefs[Keys.GEMMA_MODEL_PATH],
+            gemmaModelName = prefs[Keys.GEMMA_MODEL_NAME],
+            gemmaModelSignature = prefs[Keys.GEMMA_MODEL_SIGNATURE],
+            gemmaBackend = prefs[Keys.GEMMA_BACKEND]
+                ?.let { runCatching { AcceleratorBackend.valueOf(it) }.getOrNull() }
+                ?: AcceleratorBackend.GPU,
+            embeddingModelPath = prefs[Keys.EMBEDDING_MODEL_PATH],
+            embeddingModelName = prefs[Keys.EMBEDDING_MODEL_NAME],
+            embeddingModelSignature = prefs[Keys.EMBEDDING_MODEL_SIGNATURE],
+            embeddingBackend = prefs[Keys.EMBEDDING_BACKEND]
+                ?.let { runCatching { AcceleratorBackend.valueOf(it) }.getOrNull() }
+                ?: AcceleratorBackend.GPU,
+            transcriptionLanguage = prefs[Keys.TRANSCRIPTION_LANGUAGE]?.takeIf { it.isNotBlank() } ?: "English",
         )
     }
 
@@ -117,5 +139,46 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setBatteryStepSkipped(skipped: Boolean) {
         context.settingsDataStore.edit { it[Keys.BATTERY_STEP_SKIPPED] = skipped }
+    }
+
+    suspend fun setGemmaModel(path: String?, name: String?, signature: String?) {
+        context.settingsDataStore.edit { prefs ->
+            if (path == null) {
+                prefs.remove(Keys.GEMMA_MODEL_PATH)
+                prefs.remove(Keys.GEMMA_MODEL_NAME)
+                prefs.remove(Keys.GEMMA_MODEL_SIGNATURE)
+            } else {
+                prefs[Keys.GEMMA_MODEL_PATH] = path
+                prefs[Keys.GEMMA_MODEL_NAME] = name ?: path.substringAfterLast('/')
+                prefs[Keys.GEMMA_MODEL_SIGNATURE] = signature.orEmpty()
+            }
+        }
+    }
+
+    suspend fun setGemmaBackend(backend: AcceleratorBackend) {
+        context.settingsDataStore.edit { it[Keys.GEMMA_BACKEND] = backend.name }
+    }
+
+    suspend fun setEmbeddingModel(path: String?, name: String?, signature: String?) {
+        context.settingsDataStore.edit { prefs ->
+            if (path == null) {
+                prefs.remove(Keys.EMBEDDING_MODEL_PATH)
+                prefs.remove(Keys.EMBEDDING_MODEL_NAME)
+                prefs.remove(Keys.EMBEDDING_MODEL_SIGNATURE)
+            } else {
+                prefs[Keys.EMBEDDING_MODEL_PATH] = path
+                prefs[Keys.EMBEDDING_MODEL_NAME] = name ?: path.substringAfterLast('/')
+                prefs[Keys.EMBEDDING_MODEL_SIGNATURE] = signature.orEmpty()
+            }
+        }
+    }
+
+    suspend fun setEmbeddingBackend(backend: AcceleratorBackend) {
+        context.settingsDataStore.edit { it[Keys.EMBEDDING_BACKEND] = backend.name }
+    }
+
+    suspend fun setTranscriptionLanguage(language: String) {
+        val trimmed = language.trim().ifEmpty { "English" }
+        context.settingsDataStore.edit { it[Keys.TRANSCRIPTION_LANGUAGE] = trimmed }
     }
 }

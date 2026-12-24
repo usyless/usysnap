@@ -1,8 +1,9 @@
 # UsySnap
 
-A dedicated, Android 17–only, Material 3 Expressive utility for the **OPPO Find X9 Pro** that remaps the hardware **Snap Key** with minimal permissions and near-zero idle overhead:
+A dedicated, Android 17–only, Material 3 Expressive utility for the **OPPO Find X9 Pro** that remaps the hardware **Snap Key** and turns your voice notes and screenshots into a **100% offline, on-device Mind Timeline** powered by **LiteRT-LM**, **Gemma 4 E4B**, and **EmbeddingGemma 2** — with zero `INTERNET` permission and zero idle battery drain.
 
-- **Single press** (screen on only) → Triggers the **native OPPO ColorOS screenshot**, complete with OPPO's native animation, preview thumbnail, and scroll-screenshot toolbar.
+### Snap Key Actions
+- **Single press** (screen on only) → Triggers the **native OPPO ColorOS screenshot** (complete with OPPO's native animation, preview thumbnail, and scroll-screenshot toolbar) and attaches it to your **Mind Timeline**.
 - **Double press** → Toggles the **rear flashlight** (works with the screen off, zero extra permissions).
 - **Triple press** → Toggles **hands-free voice recording** (press once to stop & save immediately).
 - **Press & hold** → Records a high-quality voice note (**AAC M4A** or lossless **WAV**) using Android's `AudioRecord` API while the button is held, displays a live animated recording pill physically next to the left-edge Snap Key, and saves automatically when you release.
@@ -11,61 +12,78 @@ Inspired by the logcat mechanism in [snapkey-mapper](https://github.com/Damien-l
 
 ---
 
-## Key Design Choices
+## Key Features & Architecture
 
-### 1. OPPO Find X9 Pro–Specific Log Reader
-Instead of reading every log line across all apps and buffers, UsySnap launches a strictly filtered native `logcat` stream:
+### 1. Offline Mind Timeline & Gallery (LiteRT-LM + Gemma 4 E4B + EmbeddingGemma 2)
+- **User-supplied `.litertlm` models**: UsySnap has no network permissions; **Settings → On-Device AI Models** links directly to the official Hugging Face `litert-community` pages and lets you import `.litertlm` files via the system picker or drop them zero-copy into `Android/data/uk.usyless.usysnap/files/models/`.
+- **Gemma 4 E4B multimodal indexing**:
+  - Voice notes (WAV 32f/24/16-bit or AAC M4A) are decoded to 16 kHz mono WAV, split into ≤ 30-second silence-aware chunks, and transcribed with the official Gemma 4 ASR prompt, followed by structured title/summary/tag/signal extraction.
+  - Screenshots are analyzed with Gemma 4 vision for OCR text, visual context, summary, tags, dates/times, locations, and action items.
+- **EmbeddingGemma 2 (Text or Text + Vision)**:
+  - Automatically inspects the loaded `.litertlm` bundle via `ModelInfo`:
+    - **Text-only (`270M`)**: embeds timestamped transcript and screenshot OCR/description chunks using `title: ... | text: ...`.
+    - **Text + Vision (`440M` / `740M`)**: embeds **both** the text chunks **and** the screenshot pixels directly into the shared vector space so visual concepts match text queries too.
+  - Changing either model automatically purges the AI index, embeddings, and suggestions to be recreated cleanly.
+- **Manual-only indexing & post-index suggestions**:
+  - Nothing runs in the background — indexing is toggled manually from the top of the **Timeline** tab.
+  - At the end of an indexing run, Gemma 4 generates concise **Mind Space Suggestions** at the top of the Timeline (to-dos, upcoming dates/times, ideas, and places mentioned in recent captures).
+- **Time-aware smart search bar**:
+  - Automatically decides between **instant ranked results** (EmbeddingGemma 2 semantic similarity + SQLite FTS4 + temporal window & recency weighting) and **structured Gemma 4 Mind Space answers** (answer, key points, dates/times, locations, and clickable source captures — never calling into external apps), with manual `Auto` / `Results` / `Ask Gemma` overrides.
+- **Timeline & Gallery UX**:
+  - Date-grouped timeline list + 2-column gallery grid toggle backed by WAL-mode SQLite + FTS4 + binary Float32 vector chunks and a bounded in-memory thumbnail cache.
+  - **Long-press multi-selection** for batch sharing or deletion.
+  - Screenshot removal supports both **Remove from Timeline (Keep File)** and **Move File to Recycling Bin** (`MediaStore.createTrashRequest`).
+
+### 2. Isolated `:ai` Process & Strict Memory Reclamation
+- **Never loads both models at once & never runs queries in parallel**: All inference is serialized through a single mutex; Gemma 4 E4B and EmbeddingGemma 2 are strictly mutually exclusive in RAM.
+- **Separate `:ai` process (`AiWorkerService`)**: All LiteRT-LM native execution (`liblitertlm_jni.so`, `libLiteRt.so`, OpenCL GPU drivers) runs inside `android:process=":ai"`, completely isolated from the always-running Snap Key listener process.
+- When indexing or search completes, `:ai` unloads the model and shuts itself down so Linux immediately reclaims **100% of native C++, `mmap`, and Mali OpenCL GPU memory**, while the 24/7 listener stays minimal and immune to driver faults.
+- Hardware accelerator defaults to **GPU** (`libOpenCL.so` + `libvndksupport.so` declared via `<uses-native-library android:required="false"/>`), with **CPU** and **NPU** toggles in Settings.
+
+### 3. OPPO Find X9 Pro–Specific Log Reader
+UsySnap launches a strictly filtered native `logcat` stream:
 
 ```bash
 logcat -v brief -v uid -T 1 -b main,system --uid=1000 -e KEYCODE_ACTION_BUTTON_CLICK
 ```
 
 - `--uid=1000` filters at the `logd` level to `system_server` only (prevents third-party apps from spoofing key presses and eliminates app log spam).
-- `-e KEYCODE_ACTION_BUTTON_CLICK` filters inside native `logcat` so the app process stays asleep at ~0% CPU until you physically press the Snap Key.
-- Real-time `ACTION_DOWN` + `ACTION_UP` tracking starts recording **while** you hold the button and stops the instant you release, while short taps fire screenshots with zero double-tap delay.
+- `-e KEYCODE_ACTION_BUTTON_CLICK` filters inside native `logcat` so the app stays asleep at `0.0%` CPU with zero wake locks until you physically press the Snap Key.
 
-### 2. Minimal Permissions (No Internet, No Overlay, No Screen Reading)
+### 4. Minimal Permissions (No Internet, No Overlay, No Screen Reading)
 - **`READ_LOGS`**: Granted once via ADB from your PC.
-- **`RECORD_AUDIO`** & **`FOREGROUND_SERVICE_MICROPHONE`**: Used for press-and-hold `AudioRecord` capture. The service starts from the foreground with `specialUse | microphone` so Android 17 grants valid While-In-Use microphone capability, while `AudioRecord` is only opened during an active hold — meaning the **green microphone privacy dot only appears while you are actively holding the button**.
-- **`AccessibilityService` (`SnapScreenshotService`)**: Configured with `canRetrieveWindowContent="false"` and zero subscribed event types. Used strictly for calling `performGlobalAction(GLOBAL_ACTION_TAKE_SCREENSHOT)` and displaying the hardware-aligned recording animation pill via `TYPE_ACCESSIBILITY_OVERLAY` (so no `SYSTEM_ALERT_WINDOW` permission is needed).
-- **No `INTERNET` permission**, no `SYSTEM_ALERT_WINDOW`, no `QUERY_ALL_PACKAGES`.
+- **`RECORD_AUDIO`** & **`FOREGROUND_SERVICE_MICROPHONE`**: `AudioRecord` is only opened while actively recording, so the green microphone indicator only appears during recording.
+- **`READ_MEDIA_IMAGES`**: Used exclusively to attach newly triggered Snap Key screenshots from `DCIM/Screenshots` into the Timeline (via a short bounded lookup only right after a Snap Key tap) and to move screenshots to the system Recycling Bin on request.
+- **`AccessibilityService` (`SnapScreenshotService`)**: Configured with `canRetrieveWindowContent="false"` and zero subscribed event types. Used strictly for `GLOBAL_ACTION_TAKE_SCREENSHOT` and the hardware-aligned recording edge pill via `TYPE_ACCESSIBILITY_OVERLAY`.
+- **No `INTERNET`**, no `SYSTEM_ALERT_WINDOW`, no `QUERY_ALL_PACKAGES`.
 
-### 3. Studio-Grade `AudioRecord` Capture
-Configurable directly inside **Audio & Key**:
-- **Input Source**: `UNPROCESSED` (raw mic without AGC/NS/voice-band filtering, with hardware capability detection), `CAMCORDER` (often engages OPPO's wide-frequency high-SNR video mic path), `VOICE_PERFORMANCE`, `VOICE_RECOGNITION`, `MIC`, and `DEFAULT`.
-- **Format**: Compressed high-quality **AAC-LC M4A** (**256 kbps**, **192 kbps**, **128 kbps**, encoded in real time from `AudioRecord` via `MediaCodec` + `MediaMuxer`) or uncompressed lossless **WAV** (**32-bit IEEE Float**, **24-bit PCM**, **16-bit PCM**).
-- **Sample Rate & Channels**: `48 kHz` (native Android hardware rate), `96 kHz` (WAV), `44.1 kHz`, `16 kHz`; Mono or Stereo.
-- **Preferred Input Device**: Auto or any enumerated `AudioDeviceInfo` microphone.
-- **Built-in Player**: Native playback for both `.m4a` (`MediaPlayer`) and `.wav` (`AudioTrack`, supporting 16-bit, 24-bit, and 32-bit Float) with interactive waveform scrubbing and `FileProvider` sharing.
-
-### 4. Extensible Architecture (Future Transcription & Screenshot Processing)
-- `VoiceNote` records include forward-compatible `transcript`, `summary`, `processingStatus`, and `tags` fields persisted alongside the uncompressed WAV files.
-- `VoiceNoteProcessor` and `ScreenshotProcessor` hooks in `uk.usyless.usysnap.data.CapturePostProcessor` allow plugging in on-device or API transcription / OCR pipelines later without rewriting capture or storage.
+### 5. Studio-Grade `AudioRecord` Capture
+Configurable inside **Settings**:
+- **Input Source**: `UNPROCESSED`, `CAMCORDER`, `VOICE_PERFORMANCE`, `VOICE_RECOGNITION`, `MIC`, and `DEFAULT`.
+- **Format**: Compressed **AAC-LC M4A** (`256` / `192` / `128 kbps`) or uncompressed lossless **WAV** (`32-bit IEEE Float`, `24-bit PCM`, `16-bit PCM`).
+- **Sample Rate & Channels**: `48 kHz`, `96 kHz` (WAV), `44.1 kHz`, `16 kHz`; Mono or Stereo; selectable `AudioDeviceInfo` input capsule.
+- **Built-in Player**: Native `.m4a` (`MediaPlayer`) and `.wav` (`AudioTrack`, including 32-bit Float) playback with interactive waveform scrubbing.
 
 ---
 
 ## First-Time Setup on OPPO Find X9 Pro (ColorOS 17 / Android 17)
 
-The app detects missing permissions automatically and walks you through each step on the home screen:
+The app detects missing permissions automatically on the **Snap Key** tab:
 
 1. **Install the APK** (from GitHub Actions artifact or local build).
-   - Because it is sideloaded outside the Play Store, open **App Info → ⋮ (top right) → Allow restricted settings** so Android lets you enable the Accessibility Service.
+   - For sideloaded APKs, open **App Info → ⋮ (top right) → Allow restricted settings** so Android lets you enable the Accessibility Service.
 2. **Grant `READ_LOGS` once from your PC**:
-   - Enable **Developer options** (*Settings → About device → Version → tap Build number 7 times*).
-   - Turn on **USB debugging**.
-   - On ColorOS, turn on **Disable permission monitoring** (named **Disable system optimisation** on some builds — switch system language to English temporarily if it is hidden; if you toggled it off and back on, reboot once before granting).
+   - Enable **Developer options** (*Settings → About device → Version → tap Build number 7 times*) and turn on **USB debugging**.
+   - On ColorOS, enable **Disable permission monitoring** (or **Disable system optimisation** — switch language to English temporarily if hidden; reboot once if toggled off and back on).
    - Connect via USB and run:
      ```bash
      adb shell pm grant uk.usyless.usysnap android.permission.READ_LOGS
      ```
-3. **Enable Native Screenshot Service**:
-   - Open **Accessibility → Downloaded apps → UsySnap Screenshot Trigger** and turn it on.
-4. **Allow Microphone & Notifications** when prompted in UsySnap.
-5. **Disable ColorOS's Native Snap Key Action**:
-   - In Phone Settings, search **Snap Key** and set it to **None / No action** so ColorOS doesn't run a second action alongside UsySnap.
-6. **Keep Alive on ColorOS**:
-   - Exempt UsySnap from battery optimization, set **Battery usage → Allow background activity / No restrictions**, and lock UsySnap in Recent Apps.
-7. **Tap Start Listening** in UsySnap (and accept Android's one-time log access prompt). After a reboot, tap the resume notification or the **UsySnap** Quick Settings tile to re-attach the listener from the foreground.
+3. **Enable Native Screenshot Service** in **Accessibility → Downloaded apps → UsySnap Screenshot & Edge Pill**.
+4. **Allow Microphone & Photos** when prompted in UsySnap (Notifications are optional).
+5. **Disable ColorOS's Native Snap Key Action** (*Settings → search "Snap Key" → None / No action*).
+6. **Keep Alive on ColorOS**: Exempt UsySnap from battery optimization, allow background activity, and lock UsySnap in Recent Apps.
+7. **Add AI Models (Optional, for Mind Timeline)**: In **Settings → On-Device AI Models**, download `gemma-4-E4B-it.litertlm` and an `embeddinggemma-2` `.litertlm` bundle from Hugging Face, then pick them or push them into `Android/data/uk.usyless.usysnap/files/models/`.
 
 ---
 

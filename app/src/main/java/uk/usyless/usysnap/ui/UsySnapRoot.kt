@@ -23,32 +23,51 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.painterResource
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import uk.usyless.usysnap.R
+import uk.usyless.usysnap.ai.ModelSlot
+import uk.usyless.usysnap.data.TimelineItem
 import uk.usyless.usysnap.ui.screens.HomeScreen
-import uk.usyless.usysnap.ui.screens.RecordingsScreen
 import uk.usyless.usysnap.ui.screens.SettingsScreen
+import uk.usyless.usysnap.ui.screens.TimelineScreen
 
 private enum class AppTab(val label: String, val iconRes: Int) {
     HOME("Snap Key", R.drawable.ic_home),
-    RECORDINGS("Recordings", R.drawable.ic_waveform),
-    SETTINGS("Audio & Key", R.drawable.ic_tune),
+    TIMELINE("Timeline", R.drawable.ic_sparkle),
+    SETTINGS("Settings", R.drawable.ic_tune),
 }
 
 @Composable
 fun UsySnapRoot(
     viewModel: MainViewModel,
     onRequestAudioPermission: () -> Unit,
+    onRequestPhotosPermission: () -> Unit,
     onRequestNotificationPermission: () -> Unit,
+    onPickModelFile: (ModelSlot) -> Unit,
+    onRequestTrashScreenshots: (List<TimelineItem>) -> Unit,
 ) {
-    var activeTab by rememberSaveable { mutableStateOf(AppTab.HOME) }
+    var activeTab by rememberSaveable { mutableStateOf(AppTab.TIMELINE) }
     val snackbarHostState = remember { SnackbarHostState() }
 
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val setupStatus by viewModel.setupStatus.collectAsStateWithLifecycle()
     val listenerStatus by viewModel.listenerStatus.collectAsStateWithLifecycle()
     val recordingState by viewModel.recordingState.collectAsStateWithLifecycle()
-    val recordings by viewModel.recordings.collectAsStateWithLifecycle()
+    val timelineItems by viewModel.timelineItems.collectAsStateWithLifecycle()
+    val suggestions by viewModel.suggestions.collectAsStateWithLifecycle()
     val playbackState by viewModel.playbackState.collectAsStateWithLifecycle()
+    val indexingState by viewModel.indexingState.collectAsStateWithLifecycle()
+    val runtimeStatus by viewModel.modelRuntimeStatus.collectAsStateWithLifecycle()
+    val searchState by viewModel.searchState.collectAsStateWithLifecycle()
+    val modelImportState by viewModel.modelImportState.collectAsStateWithLifecycle()
+    val gemmaModelInfo by viewModel.gemmaModelInfo.collectAsStateWithLifecycle()
+    val embeddingModelInfo by viewModel.embeddingModelInfo.collectAsStateWithLifecycle()
+    val availableModelFiles by viewModel.availableModelFiles.collectAsStateWithLifecycle()
     val hardwareCapabilities by viewModel.hardwareCapabilities.collectAsStateWithLifecycle()
+
+    LaunchedEffect(Unit) {
+        if (!setupStatus.isCoreReady) {
+            activeTab = AppTab.HOME
+        }
+    }
 
     LaunchedEffect(Unit) {
         viewModel.messages.collect { message ->
@@ -70,8 +89,8 @@ fun UsySnapRoot(
                                 badge = {
                                     when {
                                         tab == AppTab.HOME && !setupStatus.isCoreReady -> Badge()
-                                        tab == AppTab.RECORDINGS && recordings.isNotEmpty() -> {
-                                            Badge { Text(recordings.size.coerceAtMost(99).toString()) }
+                                        tab == AppTab.TIMELINE && timelineItems.isNotEmpty() -> {
+                                            Badge { Text(timelineItems.size.coerceAtMost(99).toString()) }
                                         }
                                     }
                                 },
@@ -99,7 +118,7 @@ fun UsySnapRoot(
                     setupStatus = setupStatus,
                     listenerStatus = listenerStatus,
                     recordingState = recordingState,
-                    recordingsCount = recordings.size,
+                    timelineCount = timelineItems.size,
                     onStartListener = viewModel::startListener,
                     onStopListener = viewModel::stopListener,
                     onRestartListener = viewModel::restartListener,
@@ -108,29 +127,61 @@ fun UsySnapRoot(
                     onStartTestRecording = viewModel::startTestRecording,
                     onStopTestRecording = viewModel::stopTestRecording,
                     onRequestAudioPermission = onRequestAudioPermission,
+                    onRequestPhotosPermission = onRequestPhotosPermission,
                     onRequestNotificationPermission = onRequestNotificationPermission,
                     onConfirmNativeKeyOff = viewModel::setNativeKeyOffConfirmed,
                     onSkipBatteryStep = viewModel::setBatteryStepSkipped,
-                    onOpenRecordings = { activeTab = AppTab.RECORDINGS },
-                    onOpenAudioSettings = { activeTab = AppTab.SETTINGS },
+                    onOpenTimeline = { activeTab = AppTab.TIMELINE },
+                    onOpenSettings = { activeTab = AppTab.SETTINGS },
                     onCopyFeedback = viewModel::showMessage,
                 )
 
-                AppTab.RECORDINGS -> RecordingsScreen(
-                    recordings = recordings,
+                AppTab.TIMELINE -> TimelineScreen(
+                    items = timelineItems,
+                    suggestions = suggestions,
+                    settings = settings,
                     playbackState = playbackState,
                     recordingState = recordingState,
+                    indexingState = indexingState,
+                    runtimeStatus = runtimeStatus,
+                    searchState = searchState,
+                    thumbFileFor = viewModel::thumbFileFor,
+                    onUpdateSearchQuery = viewModel::updateSearchQuery,
+                    onSelectSearchMode = viewModel::setSearchModePreference,
+                    onSubmitSearch = { q, mode -> viewModel.submitSearch(q, mode) },
+                    onClearSearch = viewModel::clearSearch,
+                    onToggleIndexing = viewModel::toggleIndexing,
+                    onRebuildIndex = viewModel::rebuildFullIndex,
+                    onDismissSuggestion = viewModel::dismissSuggestion,
                     onTogglePlay = viewModel::togglePlay,
                     onSeek = viewModel::seekPlay,
-                    onRename = viewModel::renameNote,
-                    onDelete = viewModel::deleteNote,
+                    onRename = viewModel::renameItem,
+                    onRemoveFromTimeline = viewModel::removeItemFromTimeline,
+                    onRemoveMultipleFromTimeline = viewModel::removeItemsFromTimeline,
+                    onMoveScreenshotsToTrash = onRequestTrashScreenshots,
                     onBuildShareIntent = viewModel::buildShareIntent,
+                    onBuildMultiShareIntent = viewModel::buildMultiShareIntent,
+                    onOpenModelSettings = { activeTab = AppTab.SETTINGS },
+                    onCopyFeedback = viewModel::showMessage,
                 )
 
                 AppTab.SETTINGS -> SettingsScreen(
                     settings = settings,
                     capabilities = hardwareCapabilities,
                     setupStatus = setupStatus,
+                    gemmaModelInfo = gemmaModelInfo,
+                    embeddingModelInfo = embeddingModelInfo,
+                    modelImportState = modelImportState,
+                    availableModelFiles = availableModelFiles,
+                    modelsDirectoryHint = viewModel.modelsDirectoryHint(),
+                    onPickModelFile = onPickModelFile,
+                    onSelectScannedModel = viewModel::selectScannedModel,
+                    onClearModel = viewModel::clearModel,
+                    onScanModels = viewModel::scanModelsDirectory,
+                    onSelectGemmaBackend = viewModel::setGemmaBackend,
+                    onSelectEmbeddingBackend = viewModel::setEmbeddingBackend,
+                    onChangeTranscriptionLanguage = viewModel::setTranscriptionLanguage,
+                    onPurgeAiIndex = viewModel::purgeAiIndexManually,
                     onSelectAudioSource = viewModel::setAudioSource,
                     onSelectSampleRate = viewModel::setSampleRate,
                     onSelectEncoding = viewModel::setEncoding,
