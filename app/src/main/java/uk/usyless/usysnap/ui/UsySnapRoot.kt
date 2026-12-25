@@ -57,6 +57,8 @@ fun UsySnapRoot(
     val indexingState by viewModel.indexingState.collectAsStateWithLifecycle()
     val runtimeStatus by viewModel.modelRuntimeStatus.collectAsStateWithLifecycle()
     val searchState by viewModel.searchState.collectAsStateWithLifecycle()
+    val activeChat by viewModel.activeChat.collectAsStateWithLifecycle()
+    val savedChats by viewModel.savedChats.collectAsStateWithLifecycle()
     val modelImportState by viewModel.modelImportState.collectAsStateWithLifecycle()
     val gemmaModelInfo by viewModel.gemmaModelInfo.collectAsStateWithLifecycle()
     val embeddingModelInfo by viewModel.embeddingModelInfo.collectAsStateWithLifecycle()
@@ -145,11 +147,25 @@ fun UsySnapRoot(
                     indexingState = indexingState,
                     runtimeStatus = runtimeStatus,
                     searchState = searchState,
+                    activeChat = activeChat,
+                    savedChats = savedChats,
                     thumbFileFor = viewModel::thumbFileFor,
                     onUpdateSearchQuery = viewModel::updateSearchQuery,
                     onSelectSearchMode = viewModel::setSearchModePreference,
                     onSubmitSearch = { q, mode -> viewModel.submitSearch(q, mode) },
+                    onSubmitFollowUp = { q ->
+                        viewModel.submitSearch(
+                            explicitQuery = q,
+                            explicitMode = uk.usyless.usysnap.ai.SearchModePreference.ASK_LLM,
+                            continueActiveChat = true,
+                        )
+                    },
+                    onCancelSearch = viewModel::cancelSearch,
                     onClearSearch = viewModel::clearSearch,
+                    onToggleSaveChat = viewModel::toggleSaveActiveChat,
+                    onOpenSavedChat = viewModel::openSavedChat,
+                    onDeleteSavedChat = viewModel::deleteSavedChat,
+                    onUnloadWarmModels = viewModel::unloadWarmModels,
                     onToggleIndexing = viewModel::toggleIndexing,
                     onDismissSuggestion = viewModel::dismissSuggestion,
                     onTogglePlay = viewModel::togglePlay,

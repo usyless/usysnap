@@ -16,6 +16,7 @@ import android.os.Message
 import android.os.Messenger
 import android.os.Process
 import android.util.Log
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -63,6 +64,12 @@ class AiWorkerService : Service() {
     @Volatile
     private var shutdownRequested: Boolean = false
 
+    private var activeSearchJob: Job? = null
+    @Volatile
+    private var activeSearchRequestId: String? = null
+    @Volatile
+    private var searchCancelRequested: Boolean = false
+
     private var indexObserverJob: Job? = null
     private var runtimeObserverJob: Job? = null
     private var itemsObserverJob: Job? = null
@@ -87,6 +94,10 @@ class AiWorkerService : Service() {
 
                 AiWorkerProtocol.MSG_RUN_SEARCH -> {
                     if (payloadJson != null) handleRunSearch(payloadJson, requestId, reply)
+                }
+
+                AiWorkerProtocol.MSG_CANCEL_SEARCH -> {
+                    handleCancelSearch(requestId, reply)
                 }
 
                 AiWorkerProtocol.MSG_INSPECT_MODEL -> {
@@ -212,23 +223,32 @@ class AiWorkerService : Service() {
     }
 
     private fun handleRunSearch(payloadJson: String, requestId: String?, replyTo: Messenger?) {
-        serviceScope.launch {
+        searchCancelRequested = false
+        activeSearchRequestId = requestId
+        activeSearchJob = serviceScope.launch {
             try {
                 val req = json.decodeFromString<RunSearchPayload>(payloadJson)
-                repository.load()
+                repository.load(pruneDeletedMedia = false)
                 val result = searchEngine.search(
                     rawQuery = req.query,
                     settings = req.settings.toAppSettings(),
                     modePreference = req.modePreference,
+                    chatSessionId = req.chatSessionId,
+                    priorTurns = req.priorTurns,
                     onProgress = { progressMsg ->
-                        sendToMessenger(
-                            target = replyTo ?: activeReplyTo,
-                            what = AiWorkerProtocol.MSG_SEARCH_PROGRESS,
-                            payloadJson = progressMsg,
-                            requestId = requestId,
-                        )
+                        if (!searchCancelRequested) {
+                            sendToMessenger(
+                                target = replyTo ?: activeReplyTo,
+                                what = AiWorkerProtocol.MSG_SEARCH_PROGRESS,
+                                payloadJson = progressMsg,
+                                requestId = requestId,
+                            )
+                        }
                     },
                 )
+                if (searchCancelRequested) {
+                    throw CancellationException("Query cancelled")
+                }
                 val wire = SearchResultPayload(
                     query = result.query,
                     mode = result.mode,
@@ -258,15 +278,59 @@ class AiWorkerService : Service() {
                     payloadJson = json.encodeToString(wire),
                     requestId = requestId,
                 )
+            } catch (_: CancellationException) {
+                Log.i(TAG, "Search cancelled in :ai (reqId=$requestId)")
+                // Cancellation reply is sent either here or by handleCancelSearch
+                if (!searchCancelRequested) {
+                    sendToMessenger(
+                        target = replyTo ?: activeReplyTo,
+                        what = AiWorkerProtocol.MSG_SEARCH_CANCELLED,
+                        payloadJson = null,
+                        requestId = requestId,
+                    )
+                }
             } catch (t: Throwable) {
-                Log.e(TAG, "Search failed in :ai", t)
-                sendToMessenger(
-                    target = replyTo ?: activeReplyTo,
-                    what = AiWorkerProtocol.MSG_WORKER_ERROR,
-                    payloadJson = t.message ?: t.javaClass.simpleName,
-                    requestId = requestId,
-                )
+                if (searchCancelRequested) {
+                    Log.i(TAG, "Search interrupted during cancel in :ai (reqId=$requestId)")
+                } else {
+                    Log.e(TAG, "Search failed in :ai", t)
+                    sendToMessenger(
+                        target = replyTo ?: activeReplyTo,
+                        what = AiWorkerProtocol.MSG_WORKER_ERROR,
+                        payloadJson = t.message ?: t.javaClass.simpleName,
+                        requestId = requestId,
+                    )
+                }
+            } finally {
+                if (activeSearchRequestId == requestId) {
+                    activeSearchJob = null
+                    activeSearchRequestId = null
+                }
             }
+        }
+    }
+
+    private fun handleCancelSearch(requestId: String?, replyTo: Messenger?) {
+        val targetReqId = requestId ?: activeSearchRequestId
+        Log.i(TAG, "Cancelling active search in :ai (reqId=$targetReqId)")
+        searchCancelRequested = true
+        modelManager.cancelActiveInference()
+        val job = activeSearchJob
+        job?.cancel()
+        serviceScope.launch {
+            try {
+                job?.join()
+            } catch (_: Throwable) {}
+            try {
+                modelManager.unloadAll()
+            } catch (_: Throwable) {}
+            searchCancelRequested = false
+            sendToMessenger(
+                target = replyTo ?: activeReplyTo,
+                what = AiWorkerProtocol.MSG_SEARCH_CANCELLED,
+                payloadJson = null,
+                requestId = targetReqId,
+            )
         }
     }
 

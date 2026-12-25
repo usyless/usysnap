@@ -7,9 +7,12 @@ import android.net.Uri
 import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -232,7 +235,7 @@ class TimelineIndexer(
                 val maxTokens = if (needsVision || needsAudio) {
                     LiteRtModelManager.MULTIMODAL_MAX_TOKENS
                 } else {
-                    LiteRtModelManager.DEFAULT_TEXT_MAX_TOKENS
+                    LiteRtModelManager.INSIGHTS_MAX_TOKENS
                 }
 
                 if (itemsNeedingExtraction.isNotEmpty()) {
@@ -253,87 +256,106 @@ class TimelineIndexer(
                     )
                 }
 
-                modelManager.withGemmaLlm(
-                    modelPath = gemmaPath,
-                    preferredBackend = settings.gemmaBackend,
-                    reason = if (itemsNeedingExtraction.isNotEmpty()) {
-                        "Indexing ${itemsNeedingExtraction.size} capture(s)"
-                    } else {
-                        "Generating Mind Space suggestions"
-                    },
-                    requireVision = needsVision,
-                    requireAudio = needsAudio,
-                    maxNumTokens = maxTokens,
-                    unloadAfter = true,
-                ) { gemma ->
-                    itemsNeedingExtraction.forEachIndexed { idx, item ->
-                        currentCoroutineContext().ensureActive()
-                        _state.value = _state.value.copy(
-                            completedCount = idx,
-                            totalCount = itemsNeedingExtraction.size,
-                            currentDetail = if (item.isVoiceNote) {
-                                "Transcribing \"${item.title}\" (${idx + 1}/${itemsNeedingExtraction.size})…"
-                            } else {
-                                "Reading screenshot \"${item.title}\" (${idx + 1}/${itemsNeedingExtraction.size})…"
-                            },
-                        )
-
-                        repository.updateProcessingStatus(item.id, ProcessingStatus.PROCESSING)
-                        try {
-                            val itemStartMs = System.currentTimeMillis()
-                            when (item.type) {
-                                TimelineItemType.VOICE_NOTE -> processVoiceNote(
-                                    item = item,
-                                    gemma = gemma,
-                                    settings = settings,
-                                    hasEmbeddingModel = embedPath != null,
-                                )
-
-                                TimelineItemType.SCREENSHOT -> processScreenshot(
-                                    item = item,
-                                    gemma = gemma,
-                                    settings = settings,
-                                    hasEmbeddingModel = embedPath != null,
-                                )
-                            }
-                            Log.i(TAG, "Extracted ${item.type.name} ${item.id} in ${System.currentTimeMillis() - itemStartMs} ms")
-                            extractedAny = true
-                        } catch (ce: CancellationException) {
-                            repository.updateProcessingStatus(item.id, ProcessingStatus.NONE)
-                            throw ce
-                        } catch (e: Throwable) {
-                            if (cancelRequested) {
-                                repository.updateProcessingStatus(item.id, ProcessingStatus.NONE)
-                                throw CancellationException("Indexing cancelled", e)
-                            }
-                            Log.e(TAG, "Failed extracting item ${item.id}", e)
-                            repository.updateProcessingStatus(
-                                item.id,
-                                ProcessingStatus.FAILED,
-                                error = e.message ?: e.javaClass.simpleName,
-                            )
-                        }
+                coroutineScope {
+                    // Overlap CPU media decoding of the first capture with Gemma 4 GPU initialization!
+                    var nextPrefetched: Deferred<PreparedMedia?>? = itemsNeedingExtraction.firstOrNull()?.let { first ->
+                        async(Dispatchers.Default) { prepareMediaForLlm(first) }
                     }
+                    try {
+                        modelManager.withGemmaLlm(
+                            modelPath = gemmaPath,
+                            preferredBackend = settings.gemmaBackend,
+                            reason = if (itemsNeedingExtraction.isNotEmpty()) {
+                                "Indexing ${itemsNeedingExtraction.size} capture(s)"
+                            } else {
+                                "Generating Mind Space suggestions"
+                            },
+                            requireVision = needsVision,
+                            requireAudio = needsAudio,
+                            maxNumTokens = maxTokens,
+                            unloadAfter = true,
+                        ) { gemma ->
+                            itemsNeedingExtraction.forEachIndexed { idx, item ->
+                                currentCoroutineContext().ensureActive()
+                                val currentPrepared = try {
+                                    nextPrefetched?.await()
+                                } finally {
+                                    nextPrefetched = itemsNeedingExtraction.getOrNull(idx + 1)?.let { upcoming ->
+                                        async(Dispatchers.Default) { prepareMediaForLlm(upcoming) }
+                                    }
+                                }
+                                _state.value = _state.value.copy(
+                                    completedCount = idx,
+                                    totalCount = itemsNeedingExtraction.size,
+                                    currentDetail = if (item.isVoiceNote) {
+                                        "Transcribing \"${item.title}\" (${idx + 1}/${itemsNeedingExtraction.size})…"
+                                    } else {
+                                        "Reading screenshot \"${item.title}\" (${idx + 1}/${itemsNeedingExtraction.size})…"
+                                    },
+                                )
 
-                    currentCoroutineContext().ensureActive()
+                                repository.updateProcessingStatus(item.id, ProcessingStatus.PROCESSING)
+                                try {
+                                    val itemStartMs = System.currentTimeMillis()
+                                    when (item.type) {
+                                        TimelineItemType.VOICE_NOTE -> processVoiceNote(
+                                            item = item,
+                                            gemma = gemma,
+                                            settings = settings,
+                                            hasEmbeddingModel = embedPath != null,
+                                            prefetchedWavChunks = (currentPrepared as? PreparedMedia.Audio)?.wavChunks,
+                                        )
 
-                    // Generate fresh Mind Space suggestions while Gemma 4 is already warm in GPU RAM
-                    val latestIndexed = repository.items.value.filter { !it.contentText.isNullOrBlank() }
-                    val shouldRefreshSuggestions = latestIndexed.isNotEmpty() &&
-                        (extractedAny || forceSuggestionsRefresh || repository.suggestions.value.isEmpty())
+                                        TimelineItemType.SCREENSHOT -> processScreenshot(
+                                            item = item,
+                                            gemma = gemma,
+                                            settings = settings,
+                                            hasEmbeddingModel = embedPath != null,
+                                            prefetchedImageBytes = (currentPrepared as? PreparedMedia.Image)?.jpegBytes,
+                                        )
+                                    }
+                                    Log.i(TAG, "Extracted ${item.type.name} ${item.id} in ${System.currentTimeMillis() - itemStartMs} ms")
+                                    extractedAny = true
+                                } catch (ce: CancellationException) {
+                                    repository.updateProcessingStatus(item.id, ProcessingStatus.NONE)
+                                    throw ce
+                                } catch (e: Throwable) {
+                                    if (cancelRequested) {
+                                        repository.updateProcessingStatus(item.id, ProcessingStatus.NONE)
+                                        throw CancellationException("Indexing cancelled", e)
+                                    }
+                                    Log.e(TAG, "Failed extracting item ${item.id}", e)
+                                    repository.updateProcessingStatus(
+                                        item.id,
+                                        ProcessingStatus.FAILED,
+                                        error = e.message ?: e.javaClass.simpleName,
+                                    )
+                                }
+                            }
 
-                    if (shouldRefreshSuggestions) {
-                        _state.value = IndexingState(
-                            isRunning = true,
-                            phase = IndexingPhase.GENERATING_SUGGESTIONS,
-                            completedCount = 0,
-                            totalCount = 1,
-                            currentDetail = "Generating Mind Space suggestions with Gemma 4…",
-                        )
-                        generateSuggestionsWithRunner(
-                            gemma = gemma,
-                            indexedItems = latestIndexed,
-                        )
+                            currentCoroutineContext().ensureActive()
+
+                            // Generate fresh Mind Space suggestions while Gemma 4 is already warm in GPU RAM
+                            val latestIndexed = repository.items.value.filter { !it.contentText.isNullOrBlank() }
+                            val shouldRefreshSuggestions = latestIndexed.isNotEmpty() &&
+                                (extractedAny || forceSuggestionsRefresh || repository.suggestions.value.isEmpty())
+
+                            if (shouldRefreshSuggestions) {
+                                _state.value = IndexingState(
+                                    isRunning = true,
+                                    phase = IndexingPhase.GENERATING_SUGGESTIONS,
+                                    completedCount = 0,
+                                    totalCount = 1,
+                                    currentDetail = "Generating Mind Space suggestions with Gemma 4…",
+                                )
+                                generateSuggestionsWithRunner(
+                                    gemma = gemma,
+                                    indexedItems = latestIndexed,
+                                )
+                            }
+                        }
+                    } finally {
+                        nextPrefetched?.cancel()
                     }
                 }
             }
@@ -353,6 +375,7 @@ class TimelineIndexer(
             }
 
             if (embedPath != null && itemsNeedingEmbedding.isNotEmpty()) {
+                val embedNeedsVision = itemsNeedingEmbedding.any { it.isScreenshot }
                 _state.value = IndexingState(
                     isRunning = true,
                     phase = IndexingPhase.EMBEDDING_VECTORS,
@@ -365,8 +388,10 @@ class TimelineIndexer(
                     modelPath = embedPath,
                     preferredBackend = settings.embeddingBackend,
                     reason = "Embedding ${itemsNeedingEmbedding.size} item(s)",
+                    requireVision = embedNeedsVision,
                     unloadAfter = true,
                 ) { embedder ->
+                    val embedStartMs = System.currentTimeMillis()
                     itemsNeedingEmbedding.forEachIndexed { idx, item ->
                         currentCoroutineContext().ensureActive()
                         _state.value = _state.value.copy(
@@ -395,15 +420,15 @@ class TimelineIndexer(
                                     append(item.contentText)
                                 }
                                 val textChunks = TextChunker.chunk(composite)
-                                for (chunkText in textChunks) {
-                                    currentCoroutineContext().ensureActive()
-                                    val vec = embedder.embedDocument(item.title, chunkText)
+                                currentCoroutineContext().ensureActive()
+                                val vectors = embedder.embedDocumentsBatch(item.title, textChunks)
+                                textChunks.forEachIndexed { chunkIdx, chunkText ->
                                     chunkEntities.add(
                                         TimelineChunk(
                                             itemId = item.id,
                                             chunkIndex = nextChunkIdx++,
                                             chunkText = chunkText,
-                                            embedding = vec,
+                                            embedding = vectors[chunkIdx],
                                             modelSignature = embedSig,
                                         ),
                                     )
@@ -464,6 +489,7 @@ class TimelineIndexer(
                             )
                         }
                     }
+                    Log.i(TAG, "Embedded ${itemsNeedingEmbedding.size} item(s) in ${System.currentTimeMillis() - embedStartMs} ms")
                 }
             }
 
@@ -510,17 +536,42 @@ class TimelineIndexer(
         }
     }
 
+    private sealed class PreparedMedia {
+        data class Audio(val wavChunks: List<ByteArray>) : PreparedMedia()
+        data class Image(val jpegBytes: ByteArray) : PreparedMedia()
+    }
+
+    private fun prepareMediaForLlm(item: TimelineItem): PreparedMedia? = runCatching {
+        when (item.type) {
+            TimelineItemType.VOICE_NOTE -> {
+                val file = repository.audioFileFor(item)?.takeIf { it.exists() } ?: return null
+                PreparedMedia.Audio(AudioChunker.decodeAndChunkToWav(file, AudioChunker.MAX_CHUNK_SECONDS))
+            }
+            TimelineItemType.SCREENSHOT -> {
+                val bytes = loadScreenshotJpegBytes(
+                    item = item,
+                    maxPixels = LLM_VISION_MAX_PIXELS,
+                    maxEdgePx = LLM_VISION_MAX_EDGE_PX,
+                    jpegQuality = LLM_VISION_JPEG_QUALITY,
+                ) ?: return null
+                PreparedMedia.Image(bytes)
+            }
+        }
+    }.getOrNull()
+
     private suspend fun processVoiceNote(
         item: TimelineItem,
         gemma: GemmaSessionRunner,
         settings: AppSettings,
         hasEmbeddingModel: Boolean,
+        prefetchedWavChunks: List<ByteArray>? = null,
     ) {
-        val file = repository.audioFileFor(item)
-            ?: error("Audio file missing for ${item.title}")
-        require(file.exists()) { "Audio file not found: ${file.name}" }
-
-        val wavChunks = AudioChunker.decodeAndChunkToWav(file, AudioChunker.MAX_CHUNK_SECONDS)
+        val wavChunks = prefetchedWavChunks ?: run {
+            val file = repository.audioFileFor(item)
+                ?: error("Audio file missing for ${item.title}")
+            require(file.exists()) { "Audio file not found: ${file.name}" }
+            AudioChunker.decodeAndChunkToWav(file, AudioChunker.MAX_CHUNK_SECONDS)
+        }
         require(wavChunks.isNotEmpty()) { "Audio recording contained no decodable samples." }
 
         val transcriptParts = ArrayList<String>(wavChunks.size)
@@ -549,23 +600,15 @@ class TimelineIndexer(
             Transcript:
             $fullTranscript
 
-            Respond ONLY with valid JSON matching this schema:
-            {
-              "title": "short 3-6 word title",
-              "summary": "1 concise sentence summarizing the note",
-              "tags": ["up to 4 lowercase single-word or short tags"],
-              "actionItems": ["any tasks or things the speaker says they need to do"],
-              "datesOrTimes": ["any mentioned dates, deadlines, or times"],
-              "locations": ["any mentioned places, stores, or addresses"],
-              "ideas": ["any ideas, thoughts, or creative concepts mentioned"]
-            }
+            Respond ONLY with minified single-line JSON (no markdown, no extra whitespace):
+            {"title":"3-6 word title","summary":"1 concise sentence","tags":["up to 4 lowercase tags"],"actionItems":[],"datesOrTimes":[],"locations":[],"ideas":[]}
         """.trimIndent()
 
         val extracted = runCatching {
             val raw = gemma.generateText(
                 prompt = metaPrompt,
-                systemInstruction = "Extract concise personal memory metadata as compact valid JSON only.",
-                maxOutputTokens = 280,
+                systemInstruction = "Extract concise personal memory metadata as minified single-line valid JSON only.",
+                maxOutputTokens = 256,
                 temperature = 0.1,
             )
             val jsonText = LlmJsonExtractor.extractObject(raw) ?: raw
@@ -595,8 +638,9 @@ class TimelineIndexer(
         gemma: GemmaSessionRunner,
         settings: AppSettings,
         hasEmbeddingModel: Boolean,
+        prefetchedImageBytes: ByteArray? = null,
     ) {
-        val imageBytes = loadScreenshotJpegBytes(
+        val imageBytes = prefetchedImageBytes ?: loadScreenshotJpegBytes(
             item = item,
             maxPixels = LLM_VISION_MAX_PIXELS,
             maxEdgePx = LLM_VISION_MAX_EDGE_PX,
@@ -609,26 +653,16 @@ class TimelineIndexer(
 
         val visionPrompt = """
             Analyze this phone screenshot captured on $timestampLabel.
-            Read all important visible text and identify what the screenshot is about.
-            Respond ONLY with valid JSON matching this schema:
-            {
-              "title": "short 3-6 word title describing this screenshot",
-              "extractedText": "important readable text from the screenshot",
-              "description": "brief visual context (app, receipt, map, message, webpage, etc.)",
-              "summary": "1 concise sentence summarizing why this screenshot matters",
-              "tags": ["up to 4 lowercase short tags"],
-              "actionItems": ["any actionable tasks or reminders implied"],
-              "datesOrTimes": ["any dates, appointment times, or schedules shown"],
-              "locations": ["any addresses, venues, cities, or places shown"],
-              "ideas": ["any ideas, recommendations, or items to remember"]
-            }
+            Read the key visible text and identify what the screenshot is about.
+            Respond ONLY with minified single-line JSON (no markdown, no extra whitespace):
+            {"title":"3-6 word title","extractedText":"key readable text (concise, up to ~120 words)","description":"brief visual context (app, receipt, map, message, webpage)","summary":"1 concise sentence","tags":["up to 4 lowercase tags"],"actionItems":[],"datesOrTimes":[],"locations":[],"ideas":[]}
         """.trimIndent()
 
         val raw = gemma.analyzeImage(
             imageBytes = imageBytes,
             prompt = visionPrompt,
-            systemInstruction = "Extract OCR text and structured memory metadata from screenshots as compact valid JSON only.",
-            maxOutputTokens = 512,
+            systemInstruction = "Extract concise OCR text and memory metadata from screenshots as minified single-line valid JSON only.",
+            maxOutputTokens = 384,
         )
 
         val extracted = runCatching {

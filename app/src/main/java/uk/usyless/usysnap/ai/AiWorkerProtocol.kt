@@ -18,6 +18,7 @@ object AiWorkerProtocol {
     const val MSG_RUN_SEARCH = 3
     const val MSG_INSPECT_MODEL = 4
     const val MSG_SHUTDOWN = 5
+    const val MSG_CANCEL_SEARCH = 6
 
     // :ai worker -> Client
     const val MSG_INDEX_STATE = 101
@@ -27,6 +28,7 @@ object AiWorkerProtocol {
     const val MSG_SEARCH_RESULT = 105
     const val MSG_INSPECT_RESULT = 106
     const val MSG_WORKER_ERROR = 107
+    const val MSG_SEARCH_CANCELLED = 108
 
     const val KEY_PAYLOAD_JSON = "payload_json"
     const val KEY_REQUEST_ID = "request_id"
@@ -78,10 +80,19 @@ data class StartIndexingPayload(
 )
 
 @Serializable
+data class ChatTurnContextWire(
+    val userQuery: String,
+    val answer: String,
+    val citedItemIds: List<String> = emptyList(),
+)
+
+@Serializable
 data class RunSearchPayload(
     val query: String,
     val modePreference: SearchModePreference,
     val settings: AiSettingsPayload,
+    val chatSessionId: String? = null,
+    val priorTurns: List<ChatTurnContextWire> = emptyList(),
 )
 
 @Serializable

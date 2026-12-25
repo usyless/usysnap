@@ -94,8 +94,9 @@ object LlmJsonExtractor {
 }
 
 enum class SearchModePreference(val label: String) {
+    TEXT_ONLY("Text"),
     AUTO("Auto"),
-    SEARCH_ONLY("Results"),
+    SEARCH_ONLY("Semantic"),
     ASK_LLM("Ask Gemma"),
 }
 
@@ -129,6 +130,7 @@ object SearchIntentRouter {
         preference: SearchModePreference = SearchModePreference.AUTO,
     ): ResolvedSearchMode {
         return when (preference) {
+            SearchModePreference.TEXT_ONLY,
             SearchModePreference.SEARCH_ONLY -> ResolvedSearchMode.DIRECT_RESULTS
             SearchModePreference.ASK_LLM -> ResolvedSearchMode.LLM_ANSWER
             SearchModePreference.AUTO -> autoRoute(query)

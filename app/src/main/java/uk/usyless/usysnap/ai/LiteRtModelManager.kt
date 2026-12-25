@@ -13,6 +13,8 @@ import com.google.ai.edge.litertlm.EmbeddingEngineConfig
 import com.google.ai.edge.litertlm.EmbeddingOptions
 import com.google.ai.edge.litertlm.Engine
 import com.google.ai.edge.litertlm.EngineConfig
+import com.google.ai.edge.litertlm.ExperimentalApi
+import com.google.ai.edge.litertlm.ExperimentalFlags
 import com.google.ai.edge.litertlm.InputData
 import com.google.ai.edge.litertlm.Modality
 import com.google.ai.edge.litertlm.ModelInfo
@@ -62,17 +64,57 @@ class LiteRtModelManager(private val context: Context) {
     private var llmEngine: Engine? = null
     private var loadedLlmKey: String? = null
     private var loadedLlmSpeculativeConfig: SpeculativeDecodingConfig? = null
+    private var loadedLlmMaxTokens: Int = DEFAULT_TEXT_MAX_TOKENS
 
     @Volatile
     private var activeConversation: Conversation? = null
+
+    private var warmChatSessionId: String? = null
+    private var warmChatConversation: Conversation? = null
+    private var warmChatItemIndexToId: MutableMap<Int, String> = LinkedHashMap()
 
     private var embeddingEngine: EmbeddingEngine? = null
     private var loadedEmbeddingKey: String? = null
     private var loadedEmbeddingSupportsVision: Boolean = false
     private var loadedEmbeddingVisionTokens: Int? = null
 
+    init {
+        enableBenchmarkFlag()
+    }
+
+    @OptIn(ExperimentalApi::class)
+    private fun enableBenchmarkFlag() {
+        try {
+            ExperimentalFlags.enableBenchmark = true
+        } catch (_: Throwable) {}
+    }
+
     private val cacheRootDir: File
         get() = File(context.cacheDir, "litert_lm_cache").apply { mkdirs() }
+
+    /**
+     * Returns true when Gemma 4 E4B is already warm in memory with a live KV-cached conversation
+     * for [sessionId], enabling near-instant follow-ups without unloading/reloading models.
+     */
+    fun hasWarmChatSession(sessionId: String): Boolean {
+        val engine = llmEngine ?: return false
+        val conv = warmChatConversation ?: return false
+        return engine.isInitialized() && warmChatSessionId == sessionId && conv.isAlive
+    }
+
+    fun warmChatItemMapping(sessionId: String): Map<Int, String> {
+        return if (warmChatSessionId == sessionId) {
+            HashMap(warmChatItemIndexToId)
+        } else {
+            emptyMap()
+        }
+    }
+
+    fun registerWarmChatItems(sessionId: String, indexToItemId: Map<Int, String>) {
+        if (warmChatSessionId == sessionId) {
+            warmChatItemIndexToId.putAll(indexToItemId)
+        }
+    }
 
     /**
      * Runs a serialized block with Gemma 4 E4B loaded (and EmbeddingGemma 2 guaranteed unloaded).
@@ -106,8 +148,29 @@ class LiteRtModelManager(private val context: Context) {
                 )
                 val runner = GemmaSessionRunner(
                     engine = engine,
+                    maxNumTokens = loadedLlmMaxTokens,
                     speculativeDecodingConfig = loadedLlmSpeculativeConfig,
                     onActiveConversation = { conv -> activeConversation = conv },
+                    getWarmConversation = { sid ->
+                        if (warmChatSessionId == sid && warmChatConversation?.isAlive == true) {
+                            warmChatConversation
+                        } else {
+                            null
+                        }
+                    },
+                    setWarmConversation = { sid, conv ->
+                        if (warmChatConversation !== conv) {
+                            try { warmChatConversation?.close() } catch (_: Throwable) {}
+                        }
+                        warmChatSessionId = if (conv != null) sid else null
+                        warmChatConversation = conv
+                        if (conv == null || sid == null) {
+                            warmChatItemIndexToId.clear()
+                        }
+                    },
+                    clearWarmConversation = {
+                        closeWarmChatLocked()
+                    },
                 )
                 block(runner)
             } finally {
@@ -126,12 +189,15 @@ class LiteRtModelManager(private val context: Context) {
 
     /**
      * Runs a serialized block with EmbeddingGemma 2 loaded (and Gemma 4 E4B guaranteed unloaded).
+     * Pass [requireVision] = false for text-only search queries so the SigLIP vision encoder
+     * is skipped for faster startup and lower GPU RAM.
      * Automatically unloads EmbeddingGemma 2 afterward when [unloadAfter] is true.
      */
     suspend fun <T> withEmbeddingModel(
         modelPath: String,
         preferredBackend: AcceleratorBackend,
         reason: String,
+        requireVision: Boolean = false,
         unloadAfter: Boolean = false,
         block: suspend (EmbeddingRunner) -> T,
     ): T = withContext(Dispatchers.IO) {
@@ -142,7 +208,11 @@ class LiteRtModelManager(private val context: Context) {
                 busyReason = reason,
             )
             try {
-                val engine = ensureEmbeddingLoadedLocked(modelPath, preferredBackend)
+                val engine = ensureEmbeddingLoadedLocked(
+                    modelPath = modelPath,
+                    preferredBackend = preferredBackend,
+                    requireVision = requireVision,
+                )
                 val runner = EmbeddingRunner(
                     engine = engine,
                     supportsVision = loadedEmbeddingSupportsVision,
@@ -287,17 +357,19 @@ class LiteRtModelManager(private val context: Context) {
         llmEngine = engine
         loadedLlmKey = key
         loadedLlmSpeculativeConfig = speculativeConfig
+        loadedLlmMaxTokens = maxNumTokens
         return engine
     }
 
     private fun ensureEmbeddingLoadedLocked(
         modelPath: String,
         preferredBackend: AcceleratorBackend,
+        requireVision: Boolean,
     ): EmbeddingEngine {
         // Strict invariant: NEVER have Gemma 4 loaded at the same time as EmbeddingGemma 2
         closeLlmLocked()
 
-        val key = "$modelPath|${preferredBackend.name}"
+        val key = "$modelPath|${preferredBackend.name}|v=$requireVision"
         val existing = embeddingEngine
         if (existing != null && loadedEmbeddingKey == key && existing.isInitialized()) {
             return existing
@@ -307,26 +379,29 @@ class LiteRtModelManager(private val context: Context) {
         val file = File(modelPath)
         require(file.exists() && file.isFile) { "EmbeddingGemma 2 model file not found at $modelPath" }
 
-        var supportsVision = false
+        var modelHasVision = false
         var visionSupportedBackends: List<BackendType> = emptyList()
         var visionBudgets = IntArray(0)
         var maxVisionBudget = 0
-        try {
-            ModelInfo.from(modelPath).use { info ->
-                supportsVision = info.inputModalities().vision
-                if (supportsVision) {
-                    visionSupportedBackends = runCatching { info.supportedBackends(Modality.VISION) }
-                        .getOrDefault(emptyList())
-                    visionBudgets = runCatching { info.visionSignatureSelection() ?: IntArray(0) }
-                        .getOrDefault(IntArray(0))
-                    maxVisionBudget = runCatching { info.maxVisionTokenBudget() }
-                        .getOrDefault(0)
+        if (requireVision) {
+            try {
+                ModelInfo.from(modelPath).use { info ->
+                    modelHasVision = info.inputModalities().vision
+                    if (modelHasVision) {
+                        visionSupportedBackends = runCatching { info.supportedBackends(Modality.VISION) }
+                            .getOrDefault(emptyList())
+                        visionBudgets = runCatching { info.visionSignatureSelection() ?: IntArray(0) }
+                            .getOrDefault(IntArray(0))
+                        maxVisionBudget = runCatching { info.maxVisionTokenBudget() }
+                            .getOrDefault(0)
+                    }
                 }
-            }
-        } catch (_: Throwable) {}
+            } catch (_: Throwable) {}
+        }
 
+        val enableVision = requireVision && modelHasVision
         val backend = toLiteRtBackend(preferredBackend)
-        val visionBackend = if (supportsVision) {
+        val visionBackend = if (enableVision) {
             pickSubModalityBackend(
                 preferred = preferredBackend,
                 supported = visionSupportedBackends,
@@ -336,11 +411,12 @@ class LiteRtModelManager(private val context: Context) {
             null
         }
         val resolvedVisionTokens = resolveVisionTokensPerImage(
-            supportsVision = supportsVision,
+            supportsVision = enableVision,
             availableBudgets = visionBudgets,
             maxBudget = maxVisionBudget,
         )
         val cacheDir = File(cacheRootDir, "embed").apply { mkdirs() }.absolutePath
+        val initStartMs = System.currentTimeMillis()
         Log.i(
             TAG,
             "Initializing EmbeddingGemma 2: backend=${backend.name} vision=${visionBackend?.name} " +
@@ -361,9 +437,10 @@ class LiteRtModelManager(private val context: Context) {
             try { engine.close() } catch (_: Throwable) {}
             throw t
         }
+        Log.i(TAG, "EmbeddingGemma 2 initialized in ${System.currentTimeMillis() - initStartMs} ms")
         embeddingEngine = engine
         loadedEmbeddingKey = key
-        loadedEmbeddingSupportsVision = supportsVision
+        loadedEmbeddingSupportsVision = enableVision
         loadedEmbeddingVisionTokens = resolvedVisionTokens
         return engine
     }
@@ -395,7 +472,17 @@ class LiteRtModelManager(private val context: Context) {
         AcceleratorBackend.NPU -> Backend.NPU(context.applicationInfo.nativeLibraryDir)
     }
 
+    private fun closeWarmChatLocked() {
+        warmChatConversation?.let {
+            try { it.close() } catch (_: Throwable) {}
+        }
+        warmChatConversation = null
+        warmChatSessionId = null
+        warmChatItemIndexToId.clear()
+    }
+
     private fun closeLlmLocked() {
+        closeWarmChatLocked()
         llmEngine?.let {
             Log.i(TAG, "Unloading Gemma 4 LLM engine")
             try { it.close() } catch (_: Throwable) {}
@@ -428,8 +515,16 @@ class LiteRtModelManager(private val context: Context) {
 
     companion object {
         private const val TAG = "LiteRtModelManager"
-        const val DEFAULT_TEXT_MAX_TOKENS = 2048
-        const val MULTIMODAL_MAX_TOKENS = 3072
+        /**
+         * Keep a single uniform `maxNumTokens` across indexing, Insights, and Mind Space chat so
+         * LiteRT-LM's OpenCL GPU delegate always hits the same on-disk compiled shader cache
+         * (~6.6s init) instead of triggering a ~40s recompilation when KV-cache shapes change.
+         */
+        const val UNIFIED_MAX_TOKENS = 3072
+        const val INSIGHTS_MAX_TOKENS = UNIFIED_MAX_TOKENS
+        const val DEFAULT_TEXT_MAX_TOKENS = UNIFIED_MAX_TOKENS
+        const val CHAT_MAX_TOKENS = UNIFIED_MAX_TOKENS
+        const val MULTIMODAL_MAX_TOKENS = UNIFIED_MAX_TOKENS
 
         /**
          * Chooses the best supported vision token budget from the model's compiled signatures
@@ -457,8 +552,12 @@ class LiteRtModelManager(private val context: Context) {
 
 class GemmaSessionRunner(
     private val engine: Engine,
+    private val maxNumTokens: Int = LiteRtModelManager.DEFAULT_TEXT_MAX_TOKENS,
     private val speculativeDecodingConfig: SpeculativeDecodingConfig? = null,
     private val onActiveConversation: (Conversation?) -> Unit = {},
+    private val getWarmConversation: (String) -> Conversation? = { null },
+    private val setWarmConversation: (String?, Conversation?) -> Unit = { _, _ -> },
+    private val clearWarmConversation: () -> Unit = {},
 ) {
 
     /**
@@ -481,6 +580,7 @@ class GemmaSessionRunner(
                         Content.Text(prompt),
                     ),
                 )
+                logBenchmark("asr", conversation)
                 return response.extractPlainText()
                     .replace('\n', ' ')
                     .replace(Regex("\\s+"), " ")
@@ -513,6 +613,7 @@ class GemmaSessionRunner(
                         Content.Text(prompt),
                     ),
                 )
+                logBenchmark("vision", conversation)
                 return response.extractPlainText().trim()
             } finally {
                 onActiveConversation(null)
@@ -537,11 +638,78 @@ class GemmaSessionRunner(
             onActiveConversation(conversation)
             try {
                 val response = conversation.sendMessage(prompt)
+                logBenchmark("text", conversation)
                 return response.extractPlainText().trim()
             } finally {
                 onActiveConversation(null)
             }
         }
+    }
+
+    /**
+     * Generates a response inside a persistent KV-cached [Conversation] keyed by [sessionId].
+     * Reuses the warm KV cache for follow-up turns until context headroom runs low, avoiding
+     * re-prefilling earlier turns and timeline snippets.
+     */
+    fun generateInChatSession(
+        sessionId: String,
+        prompt: String,
+        systemInstruction: String,
+        maxOutputTokens: Int = 448,
+        temperature: Double = 0.2,
+        forceReset: Boolean = false,
+    ): Pair<String, Boolean> {
+        val existing = if (!forceReset) getWarmConversation(sessionId) else null
+        val canReuse = existing != null && runCatching {
+            existing.isAlive && existing.getTokenCount() < (maxNumTokens - maxOutputTokens - 192)
+        }.getOrDefault(false)
+
+        val conversation = if (canReuse) {
+            existing
+        } else {
+            val config = ConversationConfig(
+                systemInstruction = Contents.of(systemInstruction),
+                samplerConfig = SamplerConfig(topK = 40, topP = 0.9, temperature = temperature),
+                maxOutputToken = maxOutputTokens,
+                thinkingConfig = ThinkingConfig(enableThinking = false),
+                speculativeDecodingConfig = speculativeDecodingConfig,
+            )
+            val created = engine.createConversation(config)
+            setWarmConversation(sessionId, created)
+            created
+        }
+
+        onActiveConversation(conversation)
+        return try {
+            val response = conversation.sendMessage(prompt)
+            logBenchmark(if (canReuse) "chat_followup_kv" else "chat_fresh", conversation)
+            response.extractPlainText().trim() to canReuse
+        } catch (t: Throwable) {
+            // Reset warm conversation if cancelled or errored so KV state is never half-written
+            clearWarmConversation()
+            throw t
+        } finally {
+            onActiveConversation(null)
+        }
+    }
+
+    @OptIn(ExperimentalApi::class)
+    private fun logBenchmark(label: String, conversation: Conversation) {
+        try {
+            val b = conversation.getBenchmarkInfo()
+            Log.i(
+                "LiteRtModelManager",
+                "Bench[$label]: ttft=%.2fs prefill=%d tok (%.1f tok/s) decode=%d tok (%.1f tok/s) ctx=%d/%d".format(
+                    b.timeToFirstTokenInSecond,
+                    b.lastPrefillTokenCount,
+                    b.lastPrefillTokensPerSecond,
+                    b.lastDecodeTokenCount,
+                    b.lastDecodeTokensPerSecond,
+                    conversation.getTokenCount(),
+                    b.maxNumTokens,
+                ),
+            )
+        } catch (_: Throwable) {}
     }
 
     private fun com.google.ai.edge.litertlm.Message.extractPlainText(): String {
@@ -570,6 +738,30 @@ class EmbeddingRunner(
         val safeTitle = title?.trim()?.takeIf { it.isNotEmpty() } ?: "none"
         val formatted = "title: $safeTitle | text: ${content.trim()}"
         return embedRaw(listOf(InputData.Text(formatted)))
+    }
+
+    fun embedDocumentsBatch(title: String?, contents: List<String>): List<FloatArray> {
+        if (contents.isEmpty()) return emptyList()
+        if (contents.size == 1) return listOf(embedDocument(title, contents.first()))
+        val safeTitle = title?.trim()?.takeIf { it.isNotEmpty() } ?: "none"
+        val inputs = contents.map { chunk ->
+            listOf(InputData.Text("title: $safeTitle | text: ${chunk.trim()}"))
+        }
+        val batched = runCatching {
+            val responses = engine.computeEmbeddingBatch(
+                inputs,
+                EmbeddingOptions(
+                    normalize = true,
+                    outputSize = MRL_EMBEDDING_DIM,
+                ),
+            )
+            if (responses.size == contents.size) {
+                responses.map { truncateAndL2Normalize(it.embedding, MRL_EMBEDDING_DIM) }
+            } else {
+                null
+            }
+        }.getOrNull()
+        return batched ?: contents.map { embedDocument(title, it) }
     }
 
     fun embedQuery(query: String): FloatArray {

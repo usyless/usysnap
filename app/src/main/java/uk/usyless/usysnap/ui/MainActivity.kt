@@ -92,6 +92,7 @@ class MainActivity : ComponentActivity() {
         super.onStop()
         if (!isChangingConfigurations) {
             ThumbnailLoader.clearAll()
+            viewModel.onAppBackgrounded()
         }
     }
 

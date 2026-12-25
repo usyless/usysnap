@@ -24,6 +24,10 @@ class SearchAndTemporalTest {
         // Explicit overrides always win
         assertEquals(
             ResolvedSearchMode.DIRECT_RESULTS,
+            SearchIntentRouter.route("what did I say?", SearchModePreference.TEXT_ONLY),
+        )
+        assertEquals(
+            ResolvedSearchMode.DIRECT_RESULTS,
             SearchIntentRouter.route("what did I say?", SearchModePreference.SEARCH_ONLY),
         )
         assertEquals(

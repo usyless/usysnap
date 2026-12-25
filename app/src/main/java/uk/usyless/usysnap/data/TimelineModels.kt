@@ -146,3 +146,35 @@ data class StoredChunkSummary(
         return result
     }
 }
+
+@Serializable
+data class ChatTurn(
+    val id: String,
+    val userQuery: String,
+    val timestampMs: Long,
+    val answer: String,
+    val keyPoints: List<String> = emptyList(),
+    val datesOrTimes: List<String> = emptyList(),
+    val locations: List<String> = emptyList(),
+    val citedItemIds: List<String> = emptyList(),
+    val temporalLabel: String? = null,
+    val usedSemanticSearch: Boolean = false,
+    val statusNote: String? = null,
+)
+
+@Serializable
+data class SavedChat(
+    val id: String,
+    val title: String,
+    val createdAtEpochMs: Long,
+    val updatedAtEpochMs: Long,
+    val turns: List<ChatTurn> = emptyList(),
+)
+
+data class ActiveChatSession(
+    val id: String,
+    val title: String,
+    val turns: List<ChatTurn> = emptyList(),
+    val isSaved: Boolean = false,
+    val createdAtEpochMs: Long = System.currentTimeMillis(),
+)

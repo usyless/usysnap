@@ -29,6 +29,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -59,6 +60,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -82,6 +84,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import uk.usyless.usysnap.R
 import uk.usyless.usysnap.ai.IndexingPhase
 import uk.usyless.usysnap.ai.IndexingState
@@ -93,14 +97,18 @@ import uk.usyless.usysnap.ai.SearchModePreference
 import uk.usyless.usysnap.ai.StructuredMindAnswer
 import uk.usyless.usysnap.audio.LiveRecordingState
 import uk.usyless.usysnap.audio.PlaybackState
+import uk.usyless.usysnap.data.ActiveChatSession
 import uk.usyless.usysnap.data.AppSettings
+import uk.usyless.usysnap.data.ChatTurn
 import uk.usyless.usysnap.data.ProcessingStatus
+import uk.usyless.usysnap.data.SavedChat
 import uk.usyless.usysnap.data.SuggestionCategory
 import uk.usyless.usysnap.data.TimelineItem
 import uk.usyless.usysnap.data.TimelineItemType
 import uk.usyless.usysnap.data.TimelineSuggestion
 import uk.usyless.usysnap.ui.SearchUiState
 import uk.usyless.usysnap.ui.ThumbnailLoader
+import uk.usyless.usysnap.ui.components.TimelineFastScrollbar
 import java.io.File
 import java.time.Instant
 import java.time.LocalDate
@@ -114,9 +122,42 @@ private enum class TimelineFilter(val label: String) {
     UNINDEXED("Unindexed"),
 }
 
+private sealed class TimelineDisplayRow {
+    abstract val key: String
+    abstract val scrollDateLabel: String
+    abstract val contentType: String
+
+    data class DayHeader(
+        val label: String,
+        override val scrollDateLabel: String,
+    ) : TimelineDisplayRow() {
+        override val key: String = "day_$label"
+        override val contentType: String = "day_header"
+    }
+
+    data class SingleEntry(
+        val item: TimelineItem,
+        override val scrollDateLabel: String,
+    ) : TimelineDisplayRow() {
+        override val key: String = item.id
+        override val contentType: String = if (item.isVoiceNote) "voice_card" else "shot_card"
+    }
+
+    data class GridPair(
+        val items: List<TimelineItem>,
+        override val scrollDateLabel: String,
+    ) : TimelineDisplayRow() {
+        override val key: String = "grid_${items.first().id}"
+        override val contentType: String = "grid_pair"
+    }
+}
+
 private val TIME_ONLY_FORMAT: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm")
 private val FULL_DATE_FORMAT: DateTimeFormatter = DateTimeFormatter.ofPattern("EEE, MMM d · HH:mm")
 private val SECTION_DATE_FORMAT: DateTimeFormatter = DateTimeFormatter.ofPattern("EEEE, MMM d")
+private val SECTION_DATE_YEAR_FORMAT: DateTimeFormatter = DateTimeFormatter.ofPattern("EEEE, MMM d, yyyy")
+private val SCROLL_DATE_FORMAT: DateTimeFormatter = DateTimeFormatter.ofPattern("MMM d")
+private val SCROLL_DATE_YEAR_FORMAT: DateTimeFormatter = DateTimeFormatter.ofPattern("MMM d, yyyy")
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -129,11 +170,19 @@ fun TimelineScreen(
     indexingState: IndexingState,
     runtimeStatus: ModelRuntimeStatus,
     searchState: SearchUiState,
+    activeChat: ActiveChatSession?,
+    savedChats: List<SavedChat>,
     thumbFileFor: (TimelineItem) -> File?,
     onUpdateSearchQuery: (String) -> Unit,
     onSelectSearchMode: (SearchModePreference) -> Unit,
     onSubmitSearch: (String?, SearchModePreference?) -> Unit,
+    onSubmitFollowUp: (String) -> Unit,
+    onCancelSearch: () -> Unit,
     onClearSearch: () -> Unit,
+    onToggleSaveChat: () -> Unit,
+    onOpenSavedChat: (SavedChat) -> Unit,
+    onDeleteSavedChat: (String) -> Unit,
+    onUnloadWarmModels: () -> Unit,
     onToggleIndexing: (Boolean) -> Unit,
     onDismissSuggestion: (String) -> Unit,
     onTogglePlay: (TimelineItem) -> Unit,
@@ -150,6 +199,7 @@ fun TimelineScreen(
     val context = LocalContext.current
     val focusManager = LocalFocusManager.current
     val haptics = LocalHapticFeedback.current
+    val listState = rememberLazyListState()
 
     var activeFilter by rememberSaveable { mutableStateOf(TimelineFilter.ALL) }
     var galleryGridMode by rememberSaveable { mutableStateOf(false) }
@@ -158,6 +208,7 @@ fun TimelineScreen(
     var selectedDetailItem by remember { mutableStateOf<TimelineItem?>(null) }
     var selectedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     var showBatchDeleteDialog by remember { mutableStateOf(false) }
+    var showSavedChatsDialog by remember { mutableStateOf(false) }
 
     // Keep selection set pruned if items are removed
     LaunchedEffect(items) {
@@ -171,6 +222,7 @@ fun TimelineScreen(
     }
 
     val isSelectionMode = selectedIds.isNotEmpty()
+    val itemsById = remember(items) { items.associateBy { it.id } }
 
     fun toggleSelection(id: String) {
         selectedIds = if (id in selectedIds) selectedIds - id else selectedIds + id
@@ -198,490 +250,682 @@ fun TimelineScreen(
     }
 
     val searchResult = searchState.result
+    val hasActiveChat = activeChat != null && activeChat.turns.isNotEmpty()
+    val isTextFilterActive = searchState.modePreference == SearchModePreference.TEXT_ONLY &&
+        searchState.query.isNotBlank()
+    val isShowingAiSearchResults = !hasActiveChat &&
+        !isTextFilterActive &&
+        searchResult != null &&
+        searchState.query.isNotBlank()
 
-    val filteredTimeline = remember(items, activeFilter) {
-        when (activeFilter) {
-            TimelineFilter.ALL -> items
-            TimelineFilter.VOICE -> items.filter { it.isVoiceNote }
-            TimelineFilter.SCREENSHOTS -> items.filter { it.isScreenshot }
-            TimelineFilter.UNINDEXED -> items.filter { !it.isIndexed }
-        }
-    }
-
-    val groupedByDay = remember(filteredTimeline) {
-        val zone = ZoneId.systemDefault()
-        val today = LocalDate.now(zone)
-        filteredTimeline
-            .groupBy { Instant.ofEpochMilli(it.createdAtEpochMs).atZone(zone).toLocalDate() }
-            .entries
-            .sortedByDescending { it.key }
-            .map { (date, dayItems) ->
-                val label = when (date) {
-                    today -> "Today"
-                    today.minusDays(1) -> "Yesterday"
-                    else -> SECTION_DATE_FORMAT.format(date)
-                }
-                label to dayItems
-            }
-    }
-
-    LazyColumn(
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(horizontal = 18.dp, vertical = 14.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
+    // Compute filtered timeline + flat display rows OFF the main thread so 1,000+ entries stay smooth
+    val filteredTimeline by produceState(
+        initialValue = emptyList<TimelineItem>(),
+        items,
+        activeFilter,
+        isTextFilterActive,
+        searchState.textFilterMatchIds,
     ) {
-        // Header OR Multi-Selection Contextual Bar
-        item(key = "header") {
-            if (isSelectionMode) {
-                val visibleIds = remember(filteredTimeline, searchResult, searchState.query) {
-                    if (searchResult != null && searchState.query.isNotBlank()) {
-                        searchResult.hits.map { it.item.id }.toSet()
-                    } else {
-                        filteredTimeline.map { it.id }.toSet()
-                    }
-                }
-                val selectedItems = remember(items, selectedIds) {
-                    items.filter { it.id in selectedIds }
-                }
-                val allVisibleSelected = visibleIds.isNotEmpty() && visibleIds.all { it in selectedIds }
-
-                Card(
-                    shape = RoundedCornerShape(24.dp),
-                    colors = CardDefaults.cardColors(
-                        containerColor = MaterialTheme.colorScheme.primaryContainer,
-                        contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                    ),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 8.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        ) {
-                            IconButton(onClick = { selectedIds = emptySet() }) {
-                                Icon(
-                                    painter = painterResource(R.drawable.ic_close),
-                                    contentDescription = "Exit selection",
-                                )
-                            }
-                            Text(
-                                text = "${selectedItems.size} selected",
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.Bold,
-                            )
-                        }
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            TextButton(
-                                onClick = {
-                                    selectedIds = if (allVisibleSelected) {
-                                        emptySet()
-                                    } else {
-                                        selectedIds + visibleIds
-                                    }
-                                },
-                            ) {
-                                Text(if (allVisibleSelected) "None" else "All")
-                            }
-                            IconButton(
-                                onClick = {
-                                    onBuildMultiShareIntent(selectedItems)?.let { share ->
-                                        try {
-                                            context.startActivity(Intent.createChooser(share, "Share captures"))
-                                        } catch (_: Exception) {}
-                                    }
-                                },
-                            ) {
-                                Icon(
-                                    painter = painterResource(R.drawable.ic_share),
-                                    contentDescription = "Share selected",
-                                )
-                            }
-                            IconButton(onClick = { showBatchDeleteDialog = true }) {
-                                Icon(
-                                    painter = painterResource(R.drawable.ic_delete),
-                                    contentDescription = "Remove selected",
-                                    tint = MaterialTheme.colorScheme.error,
-                                )
-                            }
-                        }
-                    }
-                }
+        value = withContext(Dispatchers.Default) {
+            val base = if (isTextFilterActive) {
+                val allowed = searchState.textFilterMatchIds
+                if (allowed != null) items.filter { it.id in allowed } else items
             } else {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "Mind Timeline",
-                            style = MaterialTheme.typography.headlineLarge,
-                            fontWeight = FontWeight.Bold,
-                        )
-                        Text(
-                            text = "${items.count { it.isVoiceNote }} voice · ${items.count { it.isScreenshot }} screenshots",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
+                items
+            }
+            when (activeFilter) {
+                TimelineFilter.ALL -> base
+                TimelineFilter.VOICE -> base.filter { it.isVoiceNote }
+                TimelineFilter.SCREENSHOTS -> base.filter { it.isScreenshot }
+                TimelineFilter.UNINDEXED -> base.filter { !it.isIndexed }
+            }
+        }
+    }
+
+    val displayRows by produceState(
+        initialValue = emptyList<TimelineDisplayRow>(),
+        filteredTimeline,
+        galleryGridMode,
+    ) {
+        value = withContext(Dispatchers.Default) {
+            if (filteredTimeline.isEmpty()) return@withContext emptyList()
+            val zone = ZoneId.systemDefault()
+            val today = LocalDate.now(zone)
+            val currentYear = today.year
+
+            val grouped = LinkedHashMap<LocalDate, MutableList<TimelineItem>>()
+            for (item in filteredTimeline) {
+                val date = Instant.ofEpochMilli(item.createdAtEpochMs).atZone(zone).toLocalDate()
+                grouped.getOrPut(date) { ArrayList() }.add(item)
+            }
+
+            val rows = ArrayList<TimelineDisplayRow>(filteredTimeline.size + grouped.size)
+            grouped.entries
+                .sortedByDescending { it.key }
+                .forEach { (date, dayItems) ->
+                    val headerLabel = when {
+                        date == today -> "Today"
+                        date == today.minusDays(1) -> "Yesterday"
+                        date.year == currentYear -> SECTION_DATE_FORMAT.format(date)
+                        else -> SECTION_DATE_YEAR_FORMAT.format(date)
                     }
-                    if (runtimeStatus.loadedModel != LoadedModelKind.NONE) {
-                        Surface(
-                            shape = RoundedCornerShape(50),
-                            color = MaterialTheme.colorScheme.tertiaryContainer,
-                            contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
-                        ) {
-                            Text(
-                                text = when (runtimeStatus.loadedModel) {
-                                    LoadedModelKind.GEMMA_LLM -> "Gemma 4 · ${runtimeStatus.activeBackend?.label ?: ""}"
-                                    LoadedModelKind.EMBEDDING_GEMMA -> "Embed · ${runtimeStatus.activeBackend?.label ?: ""}"
-                                    LoadedModelKind.NONE -> ""
-                                },
-                                style = MaterialTheme.typography.labelSmall,
-                                fontWeight = FontWeight.SemiBold,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                            )
+                    val scrollLabel = when {
+                        date == today -> "Today"
+                        date == today.minusDays(1) -> "Yesterday"
+                        date.year == currentYear -> SCROLL_DATE_FORMAT.format(date)
+                        else -> SCROLL_DATE_YEAR_FORMAT.format(date)
+                    }
+                    rows.add(TimelineDisplayRow.DayHeader(headerLabel, scrollLabel))
+                    if (galleryGridMode) {
+                        dayItems.chunked(2).forEach { pair ->
+                            rows.add(TimelineDisplayRow.GridPair(pair, scrollLabel))
+                        }
+                    } else {
+                        dayItems.forEach { entry ->
+                            rows.add(TimelineDisplayRow.SingleEntry(entry, scrollLabel))
                         }
                     }
                 }
-            }
+            rows
         }
+    }
 
-        // Manual Indexing Control Bar at the top of the Timeline
-        item(key = "indexing_bar") {
-            ManualIndexingBar(
-                totalItems = items.size,
-                pendingCount = pendingCount,
-                hasGemma = modelsConfigured.first,
-                hasEmbed = modelsConfigured.second,
-                indexingState = indexingState,
-                isSearching = searchState.isSearching,
-                onToggleIndexing = onToggleIndexing,
-                onOpenModelSettings = onOpenModelSettings,
-            )
-        }
+    val rowDateLabels = remember(displayRows) {
+        displayRows.map { it.scrollDateLabel }
+    }
 
-        // Smart Mind Space Search Bar
-        item(key = "search_bar") {
-            MindSpaceSearchBar(
-                searchState = searchState,
-                indexingRunning = indexingState.isRunning,
-                onQueryChange = onUpdateSearchQuery,
-                onSelectMode = onSelectSearchMode,
-                onSubmit = {
-                    focusManager.clearFocus()
-                    onSubmitSearch(null, null)
-                },
-                onClear = {
-                    focusManager.clearFocus()
-                    onClearSearch()
-                },
-            )
-        }
+    // Calculate the exact LazyColumn index where timeline rows begin (for accurate date scrollbar mapping)
+    val showSuggestionsStrip = !hasActiveChat && !isShowingAiSearchResults && !isTextFilterActive && suggestions.isNotEmpty()
+    val timelineStartIndex = remember(
+        recordingState.isRecording,
+        showSuggestionsStrip,
+        isTextFilterActive,
+    ) {
+        var idx = 3 // header, indexing_bar, search_bar
+        if (recordingState.isRecording) idx += 1
+        if (showSuggestionsStrip) idx += 1
+        if (isTextFilterActive) idx += 1
+        idx += 1 // filter_row
+        idx
+    }
 
-        // Live recording banner
-        if (recordingState.isRecording) {
-            item(key = "recording_banner") {
-                Card(
-                    shape = RoundedCornerShape(24.dp),
-                    colors = CardDefaults.cardColors(
-                        containerColor = MaterialTheme.colorScheme.errorContainer,
-                        contentColor = MaterialTheme.colorScheme.onErrorContainer,
-                    ),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Row(
-                        modifier = Modifier.padding(16.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        Icon(
-                            painter = painterResource(R.drawable.ic_mic),
-                            contentDescription = null,
-                            modifier = Modifier.size(22.dp),
-                        )
-                        Column {
-                            Text(
-                                text = "Recording voice note…",
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.Bold,
-                            )
-                            Text(
-                                text = "${formatDuration(recordingState.elapsedMs)} · ${recordingState.activeSource?.label ?: ""}",
-                                style = MaterialTheme.typography.bodySmall,
-                            )
+    Box(modifier = Modifier.fillMaxSize()) {
+        LazyColumn(
+            state = listState,
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(horizontal = 18.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            // Header OR Multi-Selection Contextual Bar
+            item(key = "header", contentType = "header") {
+                if (isSelectionMode) {
+                    val visibleIds = remember(filteredTimeline, searchResult, isShowingAiSearchResults) {
+                        if (isShowingAiSearchResults) {
+                            searchResult.hits.map { it.item.id }.toSet()
+                        } else {
+                            filteredTimeline.map { it.id }.toSet()
                         }
                     }
-                }
-            }
-        }
-
-        // Active Search Output (Mind Space Structured Answer + Ranked Hits)
-        if (searchResult != null && searchState.query.isNotBlank()) {
-            searchResult.structuredAnswer?.let { answer ->
-                item(key = "structured_answer") {
-                    StructuredAnswerCard(
-                        answer = answer,
-                        temporalLabel = searchResult.temporalLabel,
-                        onOpenItem = { selectedDetailItem = it },
-                    )
-                }
-            }
-
-            if (!searchResult.statusNote.isNullOrBlank()) {
-                item(key = "search_note") {
-                    Surface(
-                        shape = RoundedCornerShape(16.dp),
-                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Text(
-                            text = searchResult.statusNote,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(12.dp),
-                        )
+                    val selectedItems = remember(items, selectedIds) {
+                        items.filter { it.id in selectedIds }
                     }
-                }
-            }
+                    val allVisibleSelected = visibleIds.isNotEmpty() && visibleIds.all { it in selectedIds }
 
-            item(key = "search_hits_header") {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = buildString {
-                            append("Matching Entries (${searchResult.hits.size})")
-                            if (searchResult.usedSemanticSearch) append(" · Semantic + Time")
-                            searchResult.temporalLabel?.let { append(" · $it") }
-                        },
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold,
-                        color = MaterialTheme.colorScheme.primary,
-                    )
-                    TextButton(onClick = onClearSearch) {
-                        Text("Back to Timeline")
-                    }
-                }
-            }
-
-            if (searchResult.hits.isEmpty()) {
-                item(key = "no_hits") {
                     Card(
                         shape = RoundedCornerShape(24.dp),
-                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+                        colors = CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.primaryContainer,
+                            contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                        ),
                         modifier = Modifier.fillMaxWidth(),
                     ) {
-                        Column(
+                        Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(24.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                                .padding(horizontal = 8.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
                         ) {
-                            Text(
-                                text = "No matching captures found",
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                            Text(
-                                text = "Try rephrasing, or tap Ask Gemma to check your recent entries.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                    }
-                }
-            } else {
-                items(searchResult.hits, key = { "hit_${it.item.id}" }) { hit ->
-                    val isSelected = hit.item.id in selectedIds
-                    TimelineEntryCard(
-                        item = hit.item,
-                        playbackState = playbackState,
-                        thumbFile = thumbFileFor(hit.item),
-                        matchBadge = "%.0f%% match".format((hit.score * 100f).coerceIn(1f, 99f)),
-                        isIndexingRunning = indexingState.isRunning,
-                        isSelected = isSelected,
-                        isSelectionMode = isSelectionMode,
-                        onTogglePlay = { onTogglePlay(hit.item) },
-                        onSeek = { onSeek(hit.item, it) },
-                        onClick = {
-                            if (isSelectionMode) toggleSelection(hit.item.id) else selectedDetailItem = hit.item
-                        },
-                        onLongClick = { startSelection(hit.item.id) },
-                        onShare = {
-                            onBuildShareIntent(hit.item)?.let { share ->
-                                try { context.startActivity(Intent.createChooser(share, "Share capture")) } catch (_: Exception) {}
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                IconButton(onClick = { selectedIds = emptySet() }) {
+                                    Icon(
+                                        painter = painterResource(R.drawable.ic_close),
+                                        contentDescription = "Exit selection",
+                                    )
+                                }
+                                Text(
+                                    text = "${selectedItems.size} selected",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold,
+                                )
                             }
-                        },
-                        onRename = { itemToRename = hit.item },
-                        onDelete = { itemToDelete = hit.item },
-                    )
-                }
-            }
-        } else {
-            // Post-Index Suggestions Strip at the top of the Timeline
-            if (suggestions.isNotEmpty()) {
-                item(key = "suggestions_strip") {
-                    SuggestionsSection(
-                        suggestions = suggestions,
-                        itemsById = remember(items) { items.associateBy { it.id } },
-                        onDismiss = onDismissSuggestion,
-                        onOpenSourceItem = { selectedDetailItem = it },
-                    )
-                }
-            }
-
-            // Filter chips + List/Gallery toggle
-            item(key = "filters") {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    LazyRow(
-                        modifier = Modifier.weight(1f),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        items(TimelineFilter.entries, key = { it.name }) { filter ->
-                            FilterChip(
-                                selected = activeFilter == filter,
-                                onClick = { activeFilter = filter },
-                                label = { Text(filter.label) },
-                            )
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                TextButton(
+                                    onClick = {
+                                        selectedIds = if (allVisibleSelected) {
+                                            emptySet()
+                                        } else {
+                                            selectedIds + visibleIds
+                                        }
+                                    },
+                                ) {
+                                    Text(if (allVisibleSelected) "None" else "All")
+                                }
+                                IconButton(
+                                    onClick = {
+                                        onBuildMultiShareIntent(selectedItems)?.let { share ->
+                                            try {
+                                                context.startActivity(Intent.createChooser(share, "Share captures"))
+                                            } catch (_: Exception) {}
+                                        }
+                                    },
+                                ) {
+                                    Icon(
+                                        painter = painterResource(R.drawable.ic_share),
+                                        contentDescription = "Share selected",
+                                    )
+                                }
+                                IconButton(onClick = { showBatchDeleteDialog = true }) {
+                                    Icon(
+                                        painter = painterResource(R.drawable.ic_delete),
+                                        contentDescription = "Remove selected",
+                                        tint = MaterialTheme.colorScheme.error,
+                                    )
+                                }
+                            }
                         }
                     }
-                    IconButton(onClick = { galleryGridMode = !galleryGridMode }) {
-                        Icon(
-                            painter = painterResource(
-                                if (galleryGridMode) R.drawable.ic_timeline else R.drawable.ic_grid,
-                            ),
-                            contentDescription = if (galleryGridMode) "Timeline list view" else "Gallery grid view",
-                        )
-                    }
-                }
-            }
-
-            if (filteredTimeline.isEmpty()) {
-                item(key = "empty_timeline") {
-                    Card(
-                        shape = RoundedCornerShape(28.dp),
-                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(top = 8.dp),
+                } else {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(28.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(10.dp),
-                        ) {
-                            Icon(
-                                painter = painterResource(R.drawable.ic_sparkle),
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(42.dp),
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Mind Timeline",
+                                style = MaterialTheme.typography.headlineLarge,
+                                fontWeight = FontWeight.Bold,
                             )
                             Text(
-                                text = if (items.isEmpty()) "Your Mind Timeline is empty" else "No entries in this filter",
-                                style = MaterialTheme.typography.titleLarge,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                            Text(
-                                text = if (items.isEmpty()) {
-                                    "Tap the Snap Key to capture screenshots, or press & hold / triple-press to record voice notes. Then run Index Now whenever you want Gemma 4 & EmbeddingGemma 2 to transcribe and index them."
-                                } else {
-                                    "Switch filters above to see your other captures."
-                                },
+                                text = "${items.count { it.isVoiceNote }} voice · ${items.count { it.isScreenshot }} screenshots",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
-                            if (!hasAnyModel) {
-                                FilledTonalButton(onClick = onOpenModelSettings) {
-                                    Text("Set Up AI Models")
-                                }
-                            }
                         }
-                    }
-                }
-            } else {
-                groupedByDay.forEach { (dateLabel, dayItems) ->
-                    item(key = "day_$dateLabel") {
-                        Text(
-                            text = dateLabel,
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.padding(top = 4.dp),
-                        )
-                    }
-
-                    if (galleryGridMode) {
-                        val rows = dayItems.chunked(2)
-                        items(rows, key = { pair -> "grid_${pair.first().id}" }) { rowItems ->
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        if (runtimeStatus.loadedModel != LoadedModelKind.NONE) {
+                            val isIdleWarm = runtimeStatus.busyReason == null &&
+                                !indexingState.isRunning &&
+                                !searchState.isSearching
+                            Surface(
+                                shape = RoundedCornerShape(50),
+                                color = MaterialTheme.colorScheme.tertiaryContainer,
+                                contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(50))
+                                    .clickable(enabled = isIdleWarm) { onUnloadWarmModels() },
                             ) {
-                                rowItems.forEach { entry ->
-                                    CompactGalleryTile(
-                                        item = entry,
-                                        thumbFile = thumbFileFor(entry),
-                                        isPlaying = playbackState.noteId == entry.id && playbackState.isPlaying,
-                                        isSelected = entry.id in selectedIds,
-                                        modifier = Modifier.weight(1f),
-                                        onClick = {
-                                            if (isSelectionMode) toggleSelection(entry.id) else selectedDetailItem = entry
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                ) {
+                                    Text(
+                                        text = when (runtimeStatus.loadedModel) {
+                                            LoadedModelKind.GEMMA_LLM ->
+                                                "Gemma 4 · ${runtimeStatus.activeBackend?.label ?: ""}" +
+                                                    if (isIdleWarm) " (Warm)" else ""
+                                            LoadedModelKind.EMBEDDING_GEMMA ->
+                                                "Embed · ${runtimeStatus.activeBackend?.label ?: ""}" +
+                                                    if (isIdleWarm) " (Warm)" else ""
+                                            LoadedModelKind.NONE -> ""
                                         },
-                                        onLongClick = { startSelection(entry.id) },
-                                        onTogglePlay = { onTogglePlay(entry) },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.SemiBold,
                                     )
-                                }
-                                if (rowItems.size == 1) {
-                                    Spacer(modifier = Modifier.weight(1f))
+                                    if (isIdleWarm) {
+                                        Icon(
+                                            painter = painterResource(R.drawable.ic_close),
+                                            contentDescription = "Unload warm model",
+                                            modifier = Modifier.size(13.dp),
+                                        )
+                                    }
                                 }
                             }
-                        }
-                    } else {
-                        items(dayItems, key = { it.id }) { entry ->
-                            TimelineEntryCard(
-                                item = entry,
-                                playbackState = playbackState,
-                                thumbFile = thumbFileFor(entry),
-                                matchBadge = null,
-                                isIndexingRunning = indexingState.isRunning,
-                                isSelected = entry.id in selectedIds,
-                                isSelectionMode = isSelectionMode,
-                                onTogglePlay = { onTogglePlay(entry) },
-                                onSeek = { onSeek(entry, it) },
-                                onClick = {
-                                    if (isSelectionMode) toggleSelection(entry.id) else selectedDetailItem = entry
-                                },
-                                onLongClick = { startSelection(entry.id) },
-                                onShare = {
-                                    onBuildShareIntent(entry)?.let { share ->
-                                        try { context.startActivity(Intent.createChooser(share, "Share capture")) } catch (_: Exception) {}
-                                    }
-                                },
-                                onRename = { itemToRename = entry },
-                                onDelete = { itemToDelete = entry },
-                            )
                         }
                     }
                 }
             }
+
+            // Manual Indexing Control Bar at the top of the Timeline
+            item(key = "indexing_bar", contentType = "indexing_bar") {
+                ManualIndexingBar(
+                    totalItems = items.size,
+                    pendingCount = pendingCount,
+                    hasGemma = modelsConfigured.first,
+                    hasEmbed = modelsConfigured.second,
+                    indexingState = indexingState,
+                    isSearching = searchState.isSearching,
+                    onToggleIndexing = onToggleIndexing,
+                    onOpenModelSettings = onOpenModelSettings,
+                )
+            }
+
+            // Smart Mind Space Search, Text Filter & Chat Entry Bar
+            item(key = "search_bar", contentType = "search_bar") {
+                MindSpaceSearchBar(
+                    searchState = searchState,
+                    indexingRunning = indexingState.isRunning,
+                    hasActiveChat = hasActiveChat,
+                    savedChatsCount = savedChats.size,
+                    onQueryChange = onUpdateSearchQuery,
+                    onSelectMode = onSelectSearchMode,
+                    onSubmit = {
+                        focusManager.clearFocus()
+                        if (hasActiveChat && searchState.modePreference != SearchModePreference.TEXT_ONLY) {
+                            onSubmitFollowUp(searchState.query)
+                        } else {
+                            onSubmitSearch(null, null)
+                        }
+                    },
+                    onCancelSearch = onCancelSearch,
+                    onClear = {
+                        focusManager.clearFocus()
+                        onClearSearch()
+                    },
+                    onOpenChatHistory = { showSavedChatsDialog = true },
+                )
+            }
+
+            // Live recording banner
+            if (recordingState.isRecording) {
+                item(key = "recording_banner", contentType = "recording_banner") {
+                    Card(
+                        shape = RoundedCornerShape(24.dp),
+                        colors = CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.errorContainer,
+                            contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                        ),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(16.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_mic),
+                                contentDescription = null,
+                                modifier = Modifier.size(22.dp),
+                            )
+                            Column {
+                                Text(
+                                    text = "Recording voice note…",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                                Text(
+                                    text = "${formatDuration(recordingState.elapsedMs)} · ${recordingState.activeSource?.label ?: ""}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Multi-Turn Mind Space Chat Thread (when active)
+            if (hasActiveChat) {
+                val chatSession = activeChat
+                item(key = "chat_header", contentType = "chat_header") {
+                    ActiveChatHeaderBar(
+                        session = chatSession,
+                        isSearching = searchState.isSearching,
+                        onToggleSave = onToggleSaveChat,
+                        onOpenHistory = { showSavedChatsDialog = true },
+                        onCloseChat = onClearSearch,
+                    )
+                }
+
+                items(chatSession.turns, key = { "turn_${it.id}" }, contentType = { "chat_turn" }) { turn ->
+                    ChatTurnBlock(
+                        turn = turn,
+                        itemsById = itemsById,
+                        onOpenItem = { selectedDetailItem = it },
+                    )
+                }
+
+                item(key = "chat_followup_bar", contentType = "chat_followup") {
+                    ChatFollowUpComposer(
+                        isSearching = searchState.isSearching,
+                        isCancelling = searchState.isCancelling,
+                        progressMessage = searchState.progressMessage,
+                        indexingRunning = indexingState.isRunning,
+                        onSendFollowUp = { followUp ->
+                            focusManager.clearFocus()
+                            onSubmitFollowUp(followUp)
+                        },
+                        onCancelSearch = onCancelSearch,
+                    )
+                }
+            } else if (isShowingAiSearchResults) {
+                val activeResult = searchResult
+                // Direct Semantic + FTS Search Results
+                if (!activeResult.statusNote.isNullOrBlank()) {
+                    item(key = "search_note", contentType = "search_note") {
+                        Surface(
+                            shape = RoundedCornerShape(16.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                text = activeResult.statusNote,
+                                style = MaterialTheme.typography.bodySmall,
+                                modifier = Modifier.padding(12.dp),
+                            )
+                        }
+                    }
+                }
+
+                item(key = "search_hits_header", contentType = "search_hits_header") {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = buildString {
+                                append("Matching Entries (${activeResult.hits.size})")
+                                if (activeResult.usedSemanticSearch) append(" · Semantic + Time")
+                                activeResult.temporalLabel?.let { append(" · $it") }
+                            },
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                        TextButton(onClick = onClearSearch) {
+                            Text("Back to Timeline")
+                        }
+                    }
+                }
+
+                if (activeResult.hits.isEmpty()) {
+                    item(key = "no_hits", contentType = "empty") {
+                        Card(
+                            shape = RoundedCornerShape(24.dp),
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(24.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text(
+                                    text = "No matching captures found",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                Text(
+                                    text = "Try rephrasing, or tap Ask Gemma to check your recent entries.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    items(
+                        activeResult.hits,
+                        key = { "hit_${it.item.id}" },
+                        contentType = { if (it.item.isVoiceNote) "voice_card" else "shot_card" },
+                    ) { hit ->
+                        val isSelected = hit.item.id in selectedIds
+                        TimelineEntryCard(
+                            item = hit.item,
+                            playbackState = playbackState,
+                            thumbFile = thumbFileFor(hit.item),
+                            matchBadge = "%.0f%% match".format((hit.score * 100f).coerceIn(1f, 99f)),
+                            isIndexingRunning = indexingState.isRunning,
+                            isSelected = isSelected,
+                            isSelectionMode = isSelectionMode,
+                            onTogglePlay = { onTogglePlay(hit.item) },
+                            onSeek = { onSeek(hit.item, it) },
+                            onClick = {
+                                if (isSelectionMode) toggleSelection(hit.item.id) else selectedDetailItem = hit.item
+                            },
+                            onLongClick = { startSelection(hit.item.id) },
+                            onShare = {
+                                onBuildShareIntent(hit.item)?.let { share ->
+                                    try { context.startActivity(Intent.createChooser(share, "Share capture")) } catch (_: Exception) {}
+                                }
+                            },
+                            onRename = { itemToRename = hit.item },
+                            onDelete = { itemToDelete = hit.item },
+                        )
+                    }
+                }
+            } else {
+                // Post-Index Suggestions Strip at the top of the Timeline
+                if (showSuggestionsStrip) {
+                    item(key = "suggestions_strip", contentType = "suggestions") {
+                        SuggestionsSection(
+                            suggestions = suggestions,
+                            itemsById = itemsById,
+                            onDismiss = onDismissSuggestion,
+                            onOpenSourceItem = { selectedDetailItem = it },
+                        )
+                    }
+                }
+
+                // Instant text filter indicator banner
+                if (isTextFilterActive) {
+                    item(key = "text_filter_banner", contentType = "text_filter_banner") {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = "Text filter: ${filteredTimeline.size} match(es) for \"${searchState.query.trim()}\"",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.primary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            TextButton(onClick = { onUpdateSearchQuery("") }) {
+                                Text("Clear")
+                            }
+                        }
+                    }
+                }
+
+                // Filter chips + List/Gallery toggle
+                item(key = "filters", contentType = "filters") {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        LazyRow(
+                            modifier = Modifier.weight(1f),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            items(TimelineFilter.entries, key = { it.name }) { filter ->
+                                FilterChip(
+                                    selected = activeFilter == filter,
+                                    onClick = { activeFilter = filter },
+                                    label = { Text(filter.label) },
+                                )
+                            }
+                        }
+                        IconButton(onClick = { galleryGridMode = !galleryGridMode }) {
+                            Icon(
+                                painter = painterResource(
+                                    if (galleryGridMode) R.drawable.ic_timeline else R.drawable.ic_grid,
+                                ),
+                                contentDescription = if (galleryGridMode) "Timeline list view" else "Gallery grid view",
+                            )
+                        }
+                    }
+                }
+
+                if (displayRows.isEmpty()) {
+                    item(key = "empty_timeline", contentType = "empty") {
+                        Card(
+                            shape = RoundedCornerShape(28.dp),
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 8.dp),
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(28.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                Icon(
+                                    painter = painterResource(
+                                        if (isTextFilterActive) R.drawable.ic_search else R.drawable.ic_sparkle,
+                                    ),
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(42.dp),
+                                )
+                                Text(
+                                    text = when {
+                                        isTextFilterActive -> "No text matches found"
+                                        items.isEmpty() -> "Your Mind Timeline is empty"
+                                        else -> "No entries in this filter"
+                                    },
+                                    style = MaterialTheme.typography.titleLarge,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                Text(
+                                    text = when {
+                                        isTextFilterActive ->
+                                            "No titles, transcripts, OCR text, or tags matched \"${searchState.query.trim()}\"."
+                                        items.isEmpty() ->
+                                            "Tap the Snap Key to capture screenshots, or press & hold / triple-press to record voice notes. Then run Index whenever you want Gemma 4 & EmbeddingGemma 2 to transcribe and index them."
+                                        else -> "Switch filters above to see your other captures."
+                                    },
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                if (!hasAnyModel && items.isEmpty()) {
+                                    FilledTonalButton(onClick = onOpenModelSettings) {
+                                        Text("Set Up AI Models")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    items(
+                        items = displayRows,
+                        key = { it.key },
+                        contentType = { it.contentType },
+                    ) { row ->
+                        when (row) {
+                            is TimelineDisplayRow.DayHeader -> {
+                                Text(
+                                    text = row.label,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.padding(top = 4.dp),
+                                )
+                            }
+
+                            is TimelineDisplayRow.GridPair -> {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    row.items.forEach { entry ->
+                                        CompactGalleryTile(
+                                            item = entry,
+                                            thumbFile = thumbFileFor(entry),
+                                            isPlaying = playbackState.noteId == entry.id && playbackState.isPlaying,
+                                            isSelected = entry.id in selectedIds,
+                                            modifier = Modifier.weight(1f),
+                                            onClick = {
+                                                if (isSelectionMode) toggleSelection(entry.id) else selectedDetailItem = entry
+                                            },
+                                            onLongClick = { startSelection(entry.id) },
+                                            onTogglePlay = { onTogglePlay(entry) },
+                                        )
+                                    }
+                                    if (row.items.size == 1) {
+                                        Spacer(modifier = Modifier.weight(1f))
+                                    }
+                                }
+                            }
+
+                            is TimelineDisplayRow.SingleEntry -> {
+                                val entry = row.item
+                                TimelineEntryCard(
+                                    item = entry,
+                                    playbackState = playbackState,
+                                    thumbFile = thumbFileFor(entry),
+                                    matchBadge = null,
+                                    isIndexingRunning = indexingState.isRunning,
+                                    isSelected = entry.id in selectedIds,
+                                    isSelectionMode = isSelectionMode,
+                                    onTogglePlay = { onTogglePlay(entry) },
+                                    onSeek = { onSeek(entry, it) },
+                                    onClick = {
+                                        if (isSelectionMode) toggleSelection(entry.id) else selectedDetailItem = entry
+                                    },
+                                    onLongClick = { startSelection(entry.id) },
+                                    onShare = {
+                                        onBuildShareIntent(entry)?.let { share ->
+                                            try { context.startActivity(Intent.createChooser(share, "Share capture")) } catch (_: Exception) {}
+                                        }
+                                    },
+                                    onRename = { itemToRename = entry },
+                                    onDelete = { itemToDelete = entry },
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            item(key = "bottom_spacer", contentType = "spacer") { Spacer(modifier = Modifier.height(10.dp)) }
         }
 
-        item(key = "bottom_spacer") { Spacer(modifier = Modifier.height(10.dp)) }
+        // Draggable Date Fast Scrollbar (active when viewing timeline list/grid or text-filtered timeline)
+        if (!hasActiveChat && !isShowingAiSearchResults && rowDateLabels.isNotEmpty()) {
+            TimelineFastScrollbar(
+                listState = listState,
+                timelineStartIndex = timelineStartIndex,
+                rowDateLabels = rowDateLabels,
+            )
+        }
+    }
+
+    // Saved Chats History Dialog
+    if (showSavedChatsDialog) {
+        SavedChatsDialog(
+            savedChats = savedChats,
+            onDismiss = { showSavedChatsDialog = false },
+            onOpenChat = { chat ->
+                showSavedChatsDialog = false
+                onOpenSavedChat(chat)
+            },
+            onDeleteChat = onDeleteSavedChat,
+        )
     }
 
     // Rename dialog
@@ -1033,18 +1277,32 @@ private fun ManualIndexingBar(
 private fun MindSpaceSearchBar(
     searchState: SearchUiState,
     indexingRunning: Boolean,
+    hasActiveChat: Boolean,
+    savedChatsCount: Int,
     onQueryChange: (String) -> Unit,
     onSelectMode: (SearchModePreference) -> Unit,
     onSubmit: () -> Unit,
+    onCancelSearch: () -> Unit,
     onClear: () -> Unit,
+    onOpenChatHistory: () -> Unit,
 ) {
+    val isTextMode = searchState.modePreference == SearchModePreference.TEXT_ONLY
+    val aiBlockedByIndex = indexingRunning && !isTextMode
+    val inputEnabled = !searchState.isSearching && !aiBlockedByIndex
+
     val predictedMode = remember(searchState.query, searchState.modePreference) {
         SearchIntentRouter.route(searchState.query, searchState.modePreference)
     }
 
     Card(
         shape = RoundedCornerShape(24.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+        colors = CardDefaults.cardColors(
+            containerColor = if (aiBlockedByIndex) {
+                MaterialTheme.colorScheme.surfaceContainerLow.copy(alpha = 0.65f)
+            } else {
+                MaterialTheme.colorScheme.surfaceContainerLow
+            },
+        ),
         modifier = Modifier.fillMaxWidth(),
     ) {
         Column(
@@ -1054,19 +1312,33 @@ private fun MindSpaceSearchBar(
             OutlinedTextField(
                 value = searchState.query,
                 onValueChange = onQueryChange,
-                enabled = !searchState.isSearching,
+                enabled = inputEnabled,
                 singleLine = true,
-                placeholder = { Text("Search captures or ask Mind Space…") },
+                placeholder = {
+                    Text(
+                        when {
+                            aiBlockedByIndex -> "AI search & chat paused while indexing…"
+                            isTextMode -> "Filter timeline text (instant, no AI)…"
+                            hasActiveChat -> "Start a new search or ask a follow-up…"
+                            else -> "Search captures or ask Mind Space…"
+                        },
+                    )
+                },
                 leadingIcon = {
                     Icon(
                         painter = painterResource(
-                            if (predictedMode == ResolvedSearchMode.LLM_ANSWER) R.drawable.ic_sparkle else R.drawable.ic_search,
+                            if (!isTextMode && predictedMode == ResolvedSearchMode.LLM_ANSWER) {
+                                R.drawable.ic_sparkle
+                            } else {
+                                R.drawable.ic_search
+                            },
                         ),
                         contentDescription = null,
-                        tint = if (predictedMode == ResolvedSearchMode.LLM_ANSWER) {
-                            MaterialTheme.colorScheme.primary
-                        } else {
-                            MaterialTheme.colorScheme.onSurfaceVariant
+                        tint = when {
+                            aiBlockedByIndex -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f)
+                            !isTextMode && predictedMode == ResolvedSearchMode.LLM_ANSWER ->
+                                MaterialTheme.colorScheme.primary
+                            else -> MaterialTheme.colorScheme.onSurfaceVariant
                         },
                     )
                 },
@@ -1080,20 +1352,30 @@ private fun MindSpaceSearchBar(
                                 )
                             }
                         }
-                        IconButton(
-                            onClick = onSubmit,
-                            enabled = searchState.query.isNotBlank() && !searchState.isSearching && !indexingRunning,
-                        ) {
-                            Icon(
-                                painter = painterResource(R.drawable.ic_search),
-                                contentDescription = "Run search",
-                                tint = MaterialTheme.colorScheme.primary,
-                            )
+                        if (!isTextMode) {
+                            IconButton(
+                                onClick = onSubmit,
+                                enabled = searchState.query.isNotBlank() && inputEnabled,
+                            ) {
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_search),
+                                    contentDescription = "Run search",
+                                    tint = if (searchState.query.isNotBlank() && inputEnabled) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.38f)
+                                    },
+                                )
+                            }
                         }
                     }
                 },
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                keyboardActions = KeyboardActions(onSearch = { onSubmit() }),
+                keyboardActions = KeyboardActions(
+                    onSearch = {
+                        if (inputEnabled) onSubmit()
+                    },
+                ),
                 shape = RoundedCornerShape(18.dp),
                 modifier = Modifier.fillMaxWidth(),
             )
@@ -1104,38 +1386,234 @@ private fun MindSpaceSearchBar(
                 itemVerticalAlignment = Alignment.CenterVertically,
             ) {
                 SearchModePreference.entries.forEach { mode ->
+                    val modeAllowed = !searchState.isSearching &&
+                        (!indexingRunning || mode == SearchModePreference.TEXT_ONLY)
                     FilterChip(
                         selected = searchState.modePreference == mode,
                         onClick = { onSelectMode(mode) },
-                        enabled = !searchState.isSearching,
+                        enabled = modeAllowed,
                         label = { Text(mode.label) },
                     )
                 }
-                if (searchState.query.isNotBlank() && searchState.modePreference == SearchModePreference.AUTO) {
+                AssistChip(
+                    onClick = onOpenChatHistory,
+                    enabled = !searchState.isSearching,
+                    leadingIcon = {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_history),
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    },
+                    label = {
+                        Text(if (savedChatsCount > 0) "Chats ($savedChatsCount)" else "Chats")
+                    },
+                )
+                if (searchState.query.isNotBlank() &&
+                    searchState.modePreference == SearchModePreference.AUTO &&
+                    !indexingRunning
+                ) {
                     Text(
                         text = if (predictedMode == ResolvedSearchMode.LLM_ANSWER) {
-                            "→ Gemma 4 answer"
+                            "→ Gemma 4"
                         } else {
-                            "→ Fast results"
+                            "→ Semantic"
                         },
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.padding(start = 4.dp),
+                        modifier = Modifier.padding(start = 2.dp),
                     )
                 }
             }
 
-            if (searchState.isSearching) {
-                LinearProgressIndicator(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(8.dp)),
+            if (aiBlockedByIndex) {
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerHighest,
+                    contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            text = "AI search & chat paused during indexing.",
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.weight(1f),
+                        )
+                        TextButton(
+                            onClick = { onSelectMode(SearchModePreference.TEXT_ONLY) },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        ) {
+                            Text("Use Text")
+                        }
+                    }
+                }
+            }
+
+            if (searchState.isSearching && !hasActiveChat) {
+                SearchProgressCancelBlock(
+                    isCancelling = searchState.isCancelling,
+                    progressMessage = searchState.progressMessage,
+                    onCancel = onCancelSearch,
                 )
-                if (searchState.progressMessage.isNotBlank()) {
+            }
+        }
+    }
+}
+
+@Composable
+private fun SearchProgressCancelBlock(
+    isCancelling: Boolean,
+    progressMessage: String,
+    onCancel: () -> Unit,
+) {
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = if (isCancelling) {
+            MaterialTheme.colorScheme.secondaryContainer
+        } else {
+            MaterialTheme.colorScheme.primaryContainer
+        },
+        contentColor = if (isCancelling) {
+            MaterialTheme.colorScheme.onSecondaryContainer
+        } else {
+            MaterialTheme.colorScheme.onPrimaryContainer
+        },
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = searchState.progressMessage,
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.primary,
+                        text = if (isCancelling) "Cancelling query…" else "Running on-device AI…",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    if (progressMessage.isNotBlank()) {
+                        Text(
+                            text = progressMessage,
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                }
+                if (isCancelling) {
+                    FilledTonalButton(
+                        onClick = {},
+                        enabled = false,
+                    ) {
+                        Text("Stopping…")
+                    }
+                } else {
+                    Button(
+                        onClick = onCancel,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = MaterialTheme.colorScheme.error,
+                            contentColor = MaterialTheme.colorScheme.onError,
+                        ),
+                    ) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_stop),
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Stop")
+                    }
+                }
+            }
+            LinearProgressIndicator(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(8.dp)),
+            )
+        }
+    }
+}
+
+@Composable
+private fun ActiveChatHeaderBar(
+    session: ActiveChatSession,
+    isSearching: Boolean,
+    onToggleSave: () -> Unit,
+    onOpenHistory: () -> Unit,
+    onCloseChat: () -> Unit,
+) {
+    Surface(
+        shape = RoundedCornerShape(20.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        contentColor = MaterialTheme.colorScheme.onSurface,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.weight(1f),
+            ) {
+                Icon(
+                    painter = painterResource(R.drawable.ic_sparkle),
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(18.dp),
+                )
+                Column {
+                    Text(
+                        text = "Mind Space Chat",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    Text(
+                        text = "${session.turns.size} turn${if (session.turns.size == 1) "" else "s"} · " +
+                            if (session.isSaved) "Saved" else "Not saved",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                FilledTonalButton(
+                    onClick = onToggleSave,
+                    enabled = !isSearching,
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                ) {
+                    Icon(
+                        painter = painterResource(
+                            if (session.isSaved) R.drawable.ic_bookmark_filled else R.drawable.ic_bookmark,
+                        ),
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(modifier = Modifier.width(5.dp))
+                    Text(if (session.isSaved) "Saved" else "Save")
+                }
+                IconButton(onClick = onOpenHistory, enabled = !isSearching) {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_history),
+                        contentDescription = "Saved chat history",
+                    )
+                }
+                IconButton(onClick = onCloseChat, enabled = !isSearching) {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_close),
+                        contentDescription = "Close chat",
                     )
                 }
             }
@@ -1143,11 +1621,241 @@ private fun MindSpaceSearchBar(
     }
 }
 
+@Composable
+private fun ChatTurnBlock(
+    turn: ChatTurn,
+    itemsById: Map<String, TimelineItem>,
+    onOpenItem: (TimelineItem) -> Unit,
+) {
+    val citedItems = remember(turn.citedItemIds, itemsById) {
+        turn.citedItemIds.mapNotNull { itemsById[it] }
+    }
+    val structured = remember(turn, citedItems) {
+        StructuredMindAnswer(
+            answer = turn.answer,
+            keyPoints = turn.keyPoints,
+            datesOrTimes = turn.datesOrTimes,
+            locations = turn.locations,
+            citedItems = citedItems,
+        )
+    }
+
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.End,
+        ) {
+            Surface(
+                shape = RoundedCornerShape(20.dp, 20.dp, 6.dp, 20.dp),
+                color = MaterialTheme.colorScheme.primaryContainer,
+                contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                modifier = Modifier.padding(start = 36.dp),
+            ) {
+                Text(
+                    text = turn.userQuery,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                )
+            }
+        }
+
+        StructuredAnswerCard(
+            answer = structured,
+            temporalLabel = turn.temporalLabel,
+            statusNote = turn.statusNote,
+            onOpenItem = onOpenItem,
+        )
+    }
+}
+
+@Composable
+private fun ChatFollowUpComposer(
+    isSearching: Boolean,
+    isCancelling: Boolean,
+    progressMessage: String,
+    indexingRunning: Boolean,
+    onSendFollowUp: (String) -> Unit,
+    onCancelSearch: () -> Unit,
+) {
+    var followUpText by rememberSaveable { mutableStateOf("") }
+    val enabled = !isSearching && !indexingRunning
+
+    Card(
+        shape = RoundedCornerShape(24.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = if (indexingRunning) {
+                MaterialTheme.colorScheme.surfaceContainerLow.copy(alpha = 0.65f)
+            } else {
+                MaterialTheme.colorScheme.surfaceContainerHigh
+            },
+        ),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            if (isSearching) {
+                SearchProgressCancelBlock(
+                    isCancelling = isCancelling,
+                    progressMessage = progressMessage,
+                    onCancel = onCancelSearch,
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                OutlinedTextField(
+                    value = followUpText,
+                    onValueChange = { followUpText = it },
+                    enabled = enabled,
+                    singleLine = true,
+                    placeholder = {
+                        Text(
+                            if (indexingRunning) {
+                                "Follow-ups paused while indexing…"
+                            } else {
+                                "Ask a follow-up question…"
+                            },
+                        )
+                    },
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                    keyboardActions = KeyboardActions(
+                        onSend = {
+                            val trimmed = followUpText.trim()
+                            if (trimmed.isNotEmpty() && enabled) {
+                                followUpText = ""
+                                onSendFollowUp(trimmed)
+                            }
+                        },
+                    ),
+                    shape = RoundedCornerShape(18.dp),
+                    modifier = Modifier.weight(1f),
+                )
+                Button(
+                    onClick = {
+                        val trimmed = followUpText.trim()
+                        if (trimmed.isNotEmpty() && enabled) {
+                            followUpText = ""
+                            onSendFollowUp(trimmed)
+                        }
+                    },
+                    enabled = enabled && followUpText.isNotBlank(),
+                ) {
+                    Text("Ask")
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SavedChatsDialog(
+    savedChats: List<SavedChat>,
+    onDismiss: () -> Unit,
+    onOpenChat: (SavedChat) -> Unit,
+    onDeleteChat: (String) -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Saved Chats") },
+        text = {
+            if (savedChats.isEmpty()) {
+                Text(
+                    text = "No saved chats yet. Mind Space chats are temporary by default — tap Save on any conversation to keep it here and continue later.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            } else {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 420.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    savedChats.forEach { chat ->
+                        val dateText = remember(chat.updatedAtEpochMs) {
+                            FULL_DATE_FORMAT.format(
+                                Instant.ofEpochMilli(chat.updatedAtEpochMs).atZone(ZoneId.systemDefault()),
+                            )
+                        }
+                        val lastPreview = chat.turns.lastOrNull()?.answer.orEmpty()
+                        Card(
+                            shape = RoundedCornerShape(18.dp),
+                            colors = CardDefaults.cardColors(
+                                containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(18.dp))
+                                .clickable { onOpenChat(chat) },
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(3.dp),
+                                ) {
+                                    Text(
+                                        text = chat.title,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    if (lastPreview.isNotBlank()) {
+                                        Text(
+                                            text = lastPreview,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                    Text(
+                                        text = "$dateText · ${chat.turns.size} turn${if (chat.turns.size == 1) "" else "s"}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.primary,
+                                    )
+                                }
+                                IconButton(onClick = { onDeleteChat(chat.id) }) {
+                                    Icon(
+                                        painter = painterResource(R.drawable.ic_delete),
+                                        contentDescription = "Delete saved chat",
+                                        tint = MaterialTheme.colorScheme.error,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("Close") }
+        },
+    )
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun StructuredAnswerCard(
     answer: StructuredMindAnswer,
     temporalLabel: String?,
+    statusNote: String? = null,
     onOpenItem: (TimelineItem) -> Unit,
 ) {
     ElevatedCard(
@@ -1179,11 +1887,13 @@ private fun StructuredAnswerCard(
                 if (!temporalLabel.isNullOrBlank()) {
                     Surface(
                         shape = RoundedCornerShape(50),
-                        color = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f),
+                        color = MaterialTheme.colorScheme.secondary,
+                        contentColor = MaterialTheme.colorScheme.onSecondary,
                     ) {
                         Text(
                             text = temporalLabel,
                             style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
                         )
                     }
@@ -1254,6 +1964,14 @@ private fun StructuredAnswerCard(
                     }
                 }
             }
+
+            if (!statusNote.isNullOrBlank()) {
+                Text(
+                    text = statusNote,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.72f),
+                )
+            }
         }
     }
 }
@@ -1288,15 +2006,36 @@ private fun SuggestionsSection(
         ) {
             items(suggestions, key = { it.id }) { suggestion ->
                 val primarySource = suggestion.sourceItemIds.firstOrNull()?.let { itemsById[it] }
+                val cardBg = when (suggestion.category) {
+                    SuggestionCategory.ACTION_ITEM -> MaterialTheme.colorScheme.primaryContainer
+                    SuggestionCategory.UPCOMING -> MaterialTheme.colorScheme.tertiaryContainer
+                    SuggestionCategory.LOCATION -> MaterialTheme.colorScheme.secondaryContainer
+                    SuggestionCategory.IDEA, SuggestionCategory.NOTE -> MaterialTheme.colorScheme.surfaceContainerHigh
+                }
+                val cardFg = when (suggestion.category) {
+                    SuggestionCategory.ACTION_ITEM -> MaterialTheme.colorScheme.onPrimaryContainer
+                    SuggestionCategory.UPCOMING -> MaterialTheme.colorScheme.onTertiaryContainer
+                    SuggestionCategory.LOCATION -> MaterialTheme.colorScheme.onSecondaryContainer
+                    SuggestionCategory.IDEA, SuggestionCategory.NOTE -> MaterialTheme.colorScheme.onSurface
+                }
+                val badgeBg = when (suggestion.category) {
+                    SuggestionCategory.ACTION_ITEM -> MaterialTheme.colorScheme.primary
+                    SuggestionCategory.UPCOMING -> MaterialTheme.colorScheme.tertiary
+                    SuggestionCategory.LOCATION -> MaterialTheme.colorScheme.secondary
+                    SuggestionCategory.IDEA, SuggestionCategory.NOTE -> MaterialTheme.colorScheme.surfaceContainerHighest
+                }
+                val badgeFg = when (suggestion.category) {
+                    SuggestionCategory.ACTION_ITEM -> MaterialTheme.colorScheme.onPrimary
+                    SuggestionCategory.UPCOMING -> MaterialTheme.colorScheme.onTertiary
+                    SuggestionCategory.LOCATION -> MaterialTheme.colorScheme.onSecondary
+                    SuggestionCategory.IDEA, SuggestionCategory.NOTE -> MaterialTheme.colorScheme.onSurface
+                }
+
                 Card(
                     shape = RoundedCornerShape(22.dp),
                     colors = CardDefaults.cardColors(
-                        containerColor = when (suggestion.category) {
-                            SuggestionCategory.ACTION_ITEM -> MaterialTheme.colorScheme.primaryContainer
-                            SuggestionCategory.UPCOMING -> MaterialTheme.colorScheme.tertiaryContainer
-                            SuggestionCategory.LOCATION -> MaterialTheme.colorScheme.secondaryContainer
-                            SuggestionCategory.IDEA, SuggestionCategory.NOTE -> MaterialTheme.colorScheme.surfaceContainerHigh
-                        },
+                        containerColor = cardBg,
+                        contentColor = cardFg,
                     ),
                     modifier = Modifier
                         .width(268.dp)
@@ -1315,13 +2054,14 @@ private fun SuggestionsSection(
                         ) {
                             Surface(
                                 shape = RoundedCornerShape(50),
-                                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.55f),
+                                color = badgeBg,
+                                contentColor = badgeFg,
                             ) {
                                 Text(
                                     text = suggestion.category.label,
                                     style = MaterialTheme.typography.labelSmall,
                                     fontWeight = FontWeight.Bold,
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp),
                                 )
                             }
                             IconButton(
@@ -1331,6 +2071,7 @@ private fun SuggestionsSection(
                                 Icon(
                                     painter = painterResource(R.drawable.ic_close),
                                     contentDescription = "Dismiss suggestion",
+                                    tint = cardFg,
                                     modifier = Modifier.size(15.dp),
                                 )
                             }
@@ -1443,12 +2184,26 @@ private fun TimelineEntryCard(
                         )
                     }
                 } else {
-                    ScreenshotThumbnailBox(
-                        item = item,
-                        thumbFile = thumbFile,
-                        modifier = Modifier
-                            .size(54.dp)
-                            .clip(RoundedCornerShape(14.dp)),
+                    // Use a lean tonal badge here so we only decode ONE thumbnail bitmap per screenshot card
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.secondaryContainer,
+                        contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                        modifier = Modifier.size(46.dp),
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_screenshot),
+                                contentDescription = null,
+                                modifier = Modifier.size(22.dp),
+                            )
+                        }
+                    }
+                }
+
+                val formattedDate = remember(item.createdAtEpochMs) {
+                    FULL_DATE_FORMAT.format(
+                        Instant.ofEpochMilli(item.createdAtEpochMs).atZone(ZoneId.systemDefault()),
                     )
                 }
 
@@ -1462,11 +2217,7 @@ private fun TimelineEntryCard(
                     )
                     Text(
                         text = buildString {
-                            append(
-                                FULL_DATE_FORMAT.format(
-                                    Instant.ofEpochMilli(item.createdAtEpochMs).atZone(ZoneId.systemDefault()),
-                                ),
-                            )
+                            append(formattedDate)
                             if (item.isVoiceNote) {
                                 append(" · ")
                                 append(
@@ -2013,19 +2764,51 @@ private fun StatusPill(
     matchBadge: String?,
     isIndexingRunning: Boolean,
 ) {
-    val (label, containerColor) = when {
-        matchBadge != null -> matchBadge to MaterialTheme.colorScheme.primaryContainer
-        status == ProcessingStatus.COMPLETED -> "Indexed" to MaterialTheme.colorScheme.primaryContainer
-        status == ProcessingStatus.PROCESSING -> (if (isIndexingRunning) "Indexing…" else "Pending") to
-            if (isIndexingRunning) MaterialTheme.colorScheme.tertiaryContainer else MaterialTheme.colorScheme.surfaceContainerHighest
-        status == ProcessingStatus.QUEUED -> (if (isIndexingRunning) "Embedding…" else "Needs embed") to
-            MaterialTheme.colorScheme.secondaryContainer
-        status == ProcessingStatus.FAILED -> "Failed" to MaterialTheme.colorScheme.errorContainer
-        else -> "Pending" to MaterialTheme.colorScheme.surfaceContainerHighest
+    val label: String
+    val containerColor: androidx.compose.ui.graphics.Color
+    val contentColor: androidx.compose.ui.graphics.Color
+    when {
+        matchBadge != null -> {
+            label = matchBadge
+            containerColor = MaterialTheme.colorScheme.primaryContainer
+            contentColor = MaterialTheme.colorScheme.onPrimaryContainer
+        }
+        status == ProcessingStatus.COMPLETED -> {
+            label = "Indexed"
+            containerColor = MaterialTheme.colorScheme.primaryContainer
+            contentColor = MaterialTheme.colorScheme.onPrimaryContainer
+        }
+        status == ProcessingStatus.PROCESSING -> {
+            if (isIndexingRunning) {
+                label = "Indexing…"
+                containerColor = MaterialTheme.colorScheme.tertiaryContainer
+                contentColor = MaterialTheme.colorScheme.onTertiaryContainer
+            } else {
+                label = "Pending"
+                containerColor = MaterialTheme.colorScheme.surfaceContainerHighest
+                contentColor = MaterialTheme.colorScheme.onSurface
+            }
+        }
+        status == ProcessingStatus.QUEUED -> {
+            label = if (isIndexingRunning) "Embedding…" else "Needs embed"
+            containerColor = MaterialTheme.colorScheme.secondaryContainer
+            contentColor = MaterialTheme.colorScheme.onSecondaryContainer
+        }
+        status == ProcessingStatus.FAILED -> {
+            label = "Failed"
+            containerColor = MaterialTheme.colorScheme.errorContainer
+            contentColor = MaterialTheme.colorScheme.onErrorContainer
+        }
+        else -> {
+            label = "Pending"
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHighest
+            contentColor = MaterialTheme.colorScheme.onSurface
+        }
     }
     Surface(
         shape = RoundedCornerShape(50),
         color = containerColor,
+        contentColor = contentColor,
     ) {
         Text(
             text = label,

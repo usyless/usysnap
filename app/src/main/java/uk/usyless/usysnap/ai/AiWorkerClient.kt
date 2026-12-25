@@ -11,6 +11,7 @@ import android.os.Looper
 import android.os.Message
 import android.os.Messenger
 import android.util.Log
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -60,6 +61,11 @@ class AiWorkerClient(
     private var pendingConnect: CompletableDeferred<Messenger>? = null
     private var idleShutdownJob: Job? = null
     private var cancelWatchdogJob: Job? = null
+    private var searchCancelWatchdogJob: Job? = null
+    private var timelineReloadJob: Job? = null
+
+    @Volatile
+    private var activeSearchRequestId: String? = null
 
     private val pendingSearches = ConcurrentHashMap<String, CompletableDeferred<SearchResultPayload>>()
     private val searchProgressCallbacks = ConcurrentHashMap<String, (String) -> Unit>()
@@ -81,9 +87,10 @@ class AiWorkerClient(
                             if (!decoded.isRunning && decoded.phase != IndexingPhase.IDLE) {
                                 cancelWatchdogJob?.cancel()
                                 cancelWatchdogJob = null
+                                timelineReloadJob?.cancel()
                                 scope.launch {
-                                    timelineRepository.load()
-                                    scheduleShutdownIfIdle(delayMs = 1_500L)
+                                    timelineRepository.load(pruneDeletedMedia = false)
+                                    scheduleShutdownIfIdle(delayMs = POST_INDEX_SHUTDOWN_DELAY_MS)
                                 }
                             }
                         }
@@ -99,7 +106,11 @@ class AiWorkerClient(
                 }
 
                 AiWorkerProtocol.MSG_TIMELINE_UPDATED -> {
-                    scope.launch { timelineRepository.load() }
+                    timelineReloadJob?.cancel()
+                    timelineReloadJob = scope.launch {
+                        delay(200L)
+                        timelineRepository.load(pruneDeletedMedia = false)
+                    }
                 }
 
                 AiWorkerProtocol.MSG_SEARCH_PROGRESS -> {
@@ -110,6 +121,9 @@ class AiWorkerClient(
 
                 AiWorkerProtocol.MSG_SEARCH_RESULT -> {
                     if (reqId != null && payload != null) {
+                        searchCancelWatchdogJob?.cancel()
+                        searchCancelWatchdogJob = null
+                        if (activeSearchRequestId == reqId) activeSearchRequestId = null
                         val parsed = runCatching {
                             json.decodeFromString<SearchResultPayload>(payload)
                         }.getOrNull()
@@ -120,8 +134,27 @@ class AiWorkerClient(
                         } else {
                             deferred?.completeExceptionally(IllegalStateException("Invalid search payload"))
                         }
-                        scheduleShutdownIfIdle(delayMs = 1_500L)
+                        // Keep the last search/chat model temporarily warm for fast follow-ups!
+                        scheduleShutdownIfIdle(delayMs = SEARCH_KEEP_ALIVE_MS)
                     }
+                }
+
+                AiWorkerProtocol.MSG_SEARCH_CANCELLED -> {
+                    searchCancelWatchdogJob?.cancel()
+                    searchCancelWatchdogJob = null
+                    val id = reqId ?: activeSearchRequestId
+                    if (id != null) {
+                        if (activeSearchRequestId == id) activeSearchRequestId = null
+                        pendingSearches.remove(id)?.completeExceptionally(CancellationException("Query cancelled"))
+                        searchProgressCallbacks.remove(id)
+                    } else {
+                        pendingSearches.keys.toList().forEach { key ->
+                            pendingSearches.remove(key)?.completeExceptionally(CancellationException("Query cancelled"))
+                            searchProgressCallbacks.remove(key)
+                        }
+                        activeSearchRequestId = null
+                    }
+                    scheduleShutdownIfIdle(delayMs = POST_INDEX_SHUTDOWN_DELAY_MS)
                 }
 
                 AiWorkerProtocol.MSG_INSPECT_RESULT -> {
@@ -132,13 +165,16 @@ class AiWorkerClient(
                             }.getOrNull()
                         }
                         pendingInspections.remove(reqId)?.complete(parsed)
-                        scheduleShutdownIfIdle(delayMs = 1_500L)
+                        scheduleShutdownIfIdle(delayMs = POST_INDEX_SHUTDOWN_DELAY_MS)
                     }
                 }
 
                 AiWorkerProtocol.MSG_WORKER_ERROR -> {
+                    searchCancelWatchdogJob?.cancel()
+                    searchCancelWatchdogJob = null
                     val err = IllegalStateException(payload ?: "AI worker error")
                     if (reqId != null) {
+                        if (activeSearchRequestId == reqId) activeSearchRequestId = null
                         pendingSearches.remove(reqId)?.completeExceptionally(err)
                         searchProgressCallbacks.remove(reqId)
                         pendingInspections.remove(reqId)?.completeExceptionally(err)
@@ -150,7 +186,7 @@ class AiWorkerClient(
                             lastError = err.message,
                         )
                     }
-                    scheduleShutdownIfIdle(delayMs = 1_500L)
+                    scheduleShutdownIfIdle(delayMs = POST_INDEX_SHUTDOWN_DELAY_MS)
                 }
             }
         }
@@ -267,12 +303,15 @@ class AiWorkerClient(
         query: String,
         settings: AppSettings,
         modePreference: SearchModePreference,
+        chatSessionId: String? = null,
+        priorTurns: List<ChatTurnContextWire> = emptyList(),
         onProgress: (String) -> Unit,
     ): TimelineSearchResult {
         idleShutdownJob?.cancel()
         val remote = ensureConnected()
         val reqId = UUID.randomUUID().toString()
         val deferred = CompletableDeferred<SearchResultPayload>()
+        activeSearchRequestId = reqId
         pendingSearches[reqId] = deferred
         searchProgressCallbacks[reqId] = onProgress
 
@@ -280,6 +319,8 @@ class AiWorkerClient(
             query = query,
             modePreference = modePreference,
             settings = AiSettingsPayload.from(settings),
+            chatSessionId = chatSessionId,
+            priorTurns = priorTurns,
         )
         sendRemote(
             remote = remote,
@@ -289,8 +330,6 @@ class AiWorkerClient(
         )
 
         val wire = deferred.await()
-        // Reload local items and hydrate IDs into full domain objects
-        timelineRepository.load()
         val itemsById = timelineRepository.items.value.associateBy { it.id }
 
         val hits = wire.hits.mapNotNull { h ->
@@ -315,6 +354,59 @@ class AiWorkerClient(
             structuredAnswer = structured,
             statusNote = wire.statusNote,
         )
+    }
+
+    /**
+     * Immediately interrupts an in-flight search or Mind Space chat query in `:ai`
+     * (via `Conversation.cancelProcess()`) and unloads the active model.
+     */
+    fun cancelActiveSearch() {
+        val reqId = activeSearchRequestId ?: pendingSearches.keys.firstOrNull()
+        scope.launch {
+            val remote = remoteMessenger
+            if (remote != null) {
+                try {
+                    sendRemote(
+                        remote = remote,
+                        what = AiWorkerProtocol.MSG_CANCEL_SEARCH,
+                        payloadJson = null,
+                        requestId = reqId,
+                    )
+                } catch (_: Exception) {}
+                searchCancelWatchdogJob?.cancel()
+                searchCancelWatchdogJob = scope.launch {
+                    delay(15_000L)
+                    if (pendingSearches.isNotEmpty()) {
+                        shutdownLocked()
+                        pendingSearches.keys.toList().forEach { key ->
+                            pendingSearches.remove(key)?.completeExceptionally(CancellationException("Query cancelled"))
+                            searchProgressCallbacks.remove(key)
+                        }
+                        activeSearchRequestId = null
+                    }
+                }
+            } else {
+                pendingSearches.keys.toList().forEach { key ->
+                    pendingSearches.remove(key)?.completeExceptionally(CancellationException("Query cancelled"))
+                    searchProgressCallbacks.remove(key)
+                }
+                activeSearchRequestId = null
+            }
+        }
+    }
+
+    /**
+     * Called when the UI moves to background so warm search/chat models do not linger in RAM
+     * when the user is no longer actively interacting with the app (active indexing is untouched).
+     */
+    fun notifyAppBackgrounded() {
+        if (!_indexingState.value.isRunning &&
+            pendingSearches.isEmpty() &&
+            pendingInspections.isEmpty() &&
+            isBound
+        ) {
+            shutdownWorkerNow()
+        }
     }
 
     suspend fun inspectModelInWorker(
@@ -423,6 +515,9 @@ class AiWorkerClient(
 
         cancelWatchdogJob?.cancel()
         cancelWatchdogJob = null
+        searchCancelWatchdogJob?.cancel()
+        searchCancelWatchdogJob = null
+        activeSearchRequestId = null
         if (_indexingState.value.isRunning) {
             if (_indexingState.value.isCancelling) {
                 _indexingState.value = IndexingState(
@@ -452,5 +547,8 @@ class AiWorkerClient(
 
     companion object {
         private const val TAG = "AiWorkerClient"
+        private const val POST_INDEX_SHUTDOWN_DELAY_MS = 1_500L
+        /** Keeps the last search/chat model warm in `:ai` for follow-ups while the app is open. */
+        private const val SEARCH_KEEP_ALIVE_MS = 90_000L
     }
 }

@@ -1,7 +1,10 @@
 package uk.usyless.usysnap.ai
 
 import android.util.Log
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
@@ -12,6 +15,7 @@ import java.io.File
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
+import java.util.UUID
 
 data class ScoredTimelineHit(
     val item: TimelineItem,
@@ -47,11 +51,16 @@ private data class StructuredAnswerDto(
 )
 
 /**
- * Time-aware hybrid search & Mind Space Q&A engine.
+ * Time-aware hybrid search & multi-turn Mind Space Q&A engine.
  *
  * Enforces strict single-model execution via [LiteRtModelManager]:
- * - Step 1 (optional): Load EmbeddingGemma 2 → embed query → score chunks → UNLOAD EmbeddingGemma 2.
- * - Step 2 (only when routed to LLM_ANSWER): Load Gemma 4 E4B → synthesize structured JSON answer → UNLOAD Gemma 4 E4B.
+ * - Direct semantic search: Loads text-only EmbeddingGemma 2 (skips vision encoder) and keeps it
+ *   temporarily warm for rapid refinements until idle timeout / backgrounding.
+ * - Mind Space Q&A (turn 1 / cold): Loads text-only EmbeddingGemma 2 → embeds query → UNLOADS
+ *   EmbeddingGemma 2 → loads text-only Gemma 4 E4B → generates structured JSON answer, keeping
+ *   Gemma 4 + the conversation's KV cache warm for instant follow-up questions.
+ * - Mind Space Q&A (warm follow-up): Reuses the live Gemma 4 KV-cached conversation with zero
+ *   model swaps, augmenting with instant SQLite FTS5 matches if the follow-up mentions new entries.
  */
 class TimelineSearchEngine(
     private val repository: TimelineRepository,
@@ -66,10 +75,17 @@ class TimelineSearchEngine(
         rawQuery: String,
         settings: AppSettings,
         modePreference: SearchModePreference = SearchModePreference.AUTO,
+        chatSessionId: String? = null,
+        priorTurns: List<ChatTurnContextWire> = emptyList(),
         onProgress: (String) -> Unit = {},
     ): TimelineSearchResult = withContext(Dispatchers.IO) {
         val query = rawQuery.trim()
-        val resolvedMode = SearchIntentRouter.route(query, modePreference)
+        val isFollowUp = priorTurns.isNotEmpty()
+        val resolvedMode = if (isFollowUp) {
+            ResolvedSearchMode.LLM_ANSWER
+        } else {
+            SearchIntentRouter.route(query, modePreference)
+        }
         if (query.isEmpty()) {
             return@withContext TimelineSearchResult(
                 query = "",
@@ -81,6 +97,7 @@ class TimelineSearchEngine(
         val nowMs = System.currentTimeMillis()
         val temporalHint = TemporalQueryAnalyzer.analyze(query, nowMs)
         val allItems = repository.items.value
+        val itemsById = allItems.associateBy { it.id }
 
         if (allItems.isEmpty()) {
             return@withContext TimelineSearchResult(
@@ -92,7 +109,9 @@ class TimelineSearchEngine(
             )
         }
 
-        // 1. Fast FTS5 lexical match
+        currentCoroutineContext().ensureActive()
+
+        // 1. Fast FTS5 lexical match (0 ms, never touches AI models)
         onProgress("Searching timeline…")
         val ftsRaw = repository.searchFts(query, limit = 60)
         val maxFts = ftsRaw.values.maxOrNull()?.coerceAtLeast(1.0) ?: 1.0
@@ -124,10 +143,19 @@ class TimelineSearchEngine(
             }
         }
 
-        // 2. Semantic embedding search (EmbeddingGemma 2 loaded alone, then immediately unloaded!)
+        currentCoroutineContext().ensureActive()
+
+        // Check whether Gemma 4 already has a live KV-cached conversation for this follow-up.
+        // Keeping Gemma 4 warm avoids a multi-second model swap to EmbeddingGemma 2 and back.
+        val effectiveSessionId = chatSessionId ?: UUID.randomUUID().toString()
+        val canUseWarmKvFollowUp = resolvedMode == ResolvedSearchMode.LLM_ANSWER &&
+            isFollowUp &&
+            modelManager.hasWarmChatSession(effectiveSessionId)
+
+        // 2. Semantic embedding search (text-only EmbeddingGemma 2 — skips SigLIP vision encoder!)
         val embedPath = settings.embeddingModelPath?.takeIf { File(it).exists() }
         val embedSig = settings.embeddingModelSignature
-        val storedChunks = if (embedPath != null && !embedSig.isNullOrBlank()) {
+        val storedChunks = if (!canUseWarmKvFollowUp && embedPath != null && !embedSig.isNullOrBlank()) {
             repository.loadAllChunks(embedSig)
         } else {
             emptyList()
@@ -137,20 +165,26 @@ class TimelineSearchEngine(
         val bestSnippets = HashMap<String, String>()
         var usedSemantic = false
 
-        if (embedPath != null && storedChunks.isNotEmpty()) {
+        if (!canUseWarmKvFollowUp && embedPath != null && storedChunks.isNotEmpty()) {
             onProgress("Embedding query with EmbeddingGemma 2…")
-            val queryVector = runCatching {
+            val queryVector = try {
                 modelManager.withEmbeddingModel(
                     modelPath = embedPath,
                     preferredBackend = settings.embeddingBackend,
                     reason = "Embedding search query",
-                    unloadAfter = true,
+                    requireVision = false,
+                    // Keep warm after DIRECT_RESULTS; unload immediately before loading Gemma 4 for LLM_ANSWER
+                    unloadAfter = resolvedMode == ResolvedSearchMode.LLM_ANSWER,
                 ) { embedder ->
+                    currentCoroutineContext().ensureActive()
                     embedder.embedQuery(query)
                 }
-            }.onFailure {
-                Log.w(TAG, "Embedding query failed; falling back to FTS5 lexical search", it)
-            }.getOrNull()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                Log.w(TAG, "Embedding query failed; falling back to FTS5 lexical search", t)
+                null
+            }
 
             if (queryVector != null && queryVector.isNotEmpty()) {
                 usedSemantic = true
@@ -165,19 +199,18 @@ class TimelineSearchEngine(
             }
         }
 
+        currentCoroutineContext().ensureActive()
+
         // 3. Fuse semantic + lexical + temporal relevance
         val scoredHits = allItems.mapNotNull { item ->
             val sem = (semanticScores[item.id] ?: 0f).coerceAtLeast(0f)
             val lex = (lexicalScores[item.id] ?: 0f).coerceAtLeast(0f)
             val baseRelevance = if (usedSemantic) {
-                // Semantic similarity carries primary weight, with lexical match boosting exact hits
                 (sem * 0.72f) + (lex * 0.28f)
             } else {
                 lex
             }
 
-            // If user explicitly asked for a time window (e.g. "today" or "yesterday") with generic phrasing,
-            // still include items inside that time window for LLM synthesis.
             val insideExplicitWindow = temporalHint.hasWindow &&
                 item.createdAtEpochMs >= (temporalHint.windowStartMs ?: Long.MIN_VALUE) &&
                 item.createdAtEpochMs <= (temporalHint.windowEndMs ?: Long.MAX_VALUE)
@@ -214,7 +247,7 @@ class TimelineSearchEngine(
         if (resolvedMode == ResolvedSearchMode.DIRECT_RESULTS) {
             val note = when {
                 scoredHits.isEmpty() && allItems.none { it.isIndexed } ->
-                    "No indexed entries yet. Tap Index Now at the top of Timeline to transcribe & embed your captures."
+                    "No indexed entries yet. Tap Index at the top of Timeline to transcribe & embed your captures."
                 !usedSemantic && embedPath == null ->
                     "Showing fast text matches. Add EmbeddingGemma 2 in Settings for semantic search."
                 else -> null
@@ -242,75 +275,150 @@ class TimelineSearchEngine(
             )
         }
 
-        // If retrieval returned nothing, pass the most recent indexed items (or window items) so Gemma can still answer honestly
-        val contextHits = scoredHits.take(6).ifEmpty {
-            allItems
-                .filter { !it.contentText.isNullOrBlank() }
-                .take(5)
-                .map { ScoredTimelineHit(it, 0.1f, it.summary ?: it.contentText?.take(220)) }
-        }
-
-        if (contextHits.isEmpty()) {
-            return@withContext TimelineSearchResult(
-                query = query,
-                mode = ResolvedSearchMode.LLM_ANSWER,
-                temporalLabel = temporalHint.label,
-                usedSemanticSearch = usedSemantic,
-                hits = emptyList(),
-                structuredAnswer = StructuredMindAnswer(
-                    answer = "None of your timeline entries have been indexed yet. Run Index Now at the top of the Timeline so Gemma 4 can read your voice notes and screenshots.",
-                ),
-            )
-        }
-
-        onProgress("Thinking with Gemma 4 E4B (${settings.gemmaBackend.label})…")
         val nowLabel = FULL_TIME_FORMAT.format(Instant.ofEpochMilli(nowMs).atZone(ZoneId.systemDefault()))
-        val contextBlock = contextHits.mapIndexed { idx, hit ->
-            val num = idx + 1
-            val item = hit.item
-            val stamp = FULL_TIME_FORMAT.format(
-                Instant.ofEpochMilli(item.createdAtEpochMs).atZone(ZoneId.systemDefault()),
-            )
-            val body = (item.contentText ?: hit.bestSnippet).orEmpty().take(650)
-            buildString {
-                append("[$num] ${if (item.isVoiceNote) "Voice" else "Shot"} ($stamp): ${item.title}")
-                if (!item.summary.isNullOrBlank()) append("\nSummary: ${item.summary}")
-                if (body.isNotBlank()) append("\nContent: $body")
+        val priorCitedItems = priorTurns
+            .flatMap { it.citedItemIds }
+            .distinct()
+            .mapNotNull { itemsById[it] }
+
+        // Build citation numbering & prompt for either warm KV follow-up or fresh/resumed chat
+        val citationIndexToItem = LinkedHashMap<Int, TimelineItem>()
+        val llmPrompt: String
+
+        if (canUseWarmKvFollowUp) {
+            val existingMap = modelManager.warmChatItemMapping(effectiveSessionId)
+            existingMap.forEach { (num, id) ->
+                itemsById[id]?.let { citationIndexToItem[num] = it }
             }
-        }.joinToString("\n\n")
+            val alreadyIncludedIds = existingMap.values.toSet()
+            val newHits = scoredHits
+                .filter { it.item.id !in alreadyIncludedIds && !it.item.contentText.isNullOrBlank() }
+                .take(3)
 
-        val llmPrompt = """
-            Now: $nowLabel.${temporalHint.label?.let { " Time focus: $it." }.orEmpty()}
-            Question: "$query"
+            var nextNum = (citationIndexToItem.keys.maxOrNull() ?: 0) + 1
+            val newlyAddedMap = LinkedHashMap<Int, String>()
+            val newEntriesBlock = newHits.joinToString("\n\n") { hit ->
+                val num = nextNum++
+                citationIndexToItem[num] = hit.item
+                newlyAddedMap[num] = hit.item.id
+                formatCaptureEntry(num, hit.item, hit.bestSnippet)
+            }
+            if (newlyAddedMap.isNotEmpty()) {
+                modelManager.registerWarmChatItems(effectiveSessionId, newlyAddedMap)
+            }
 
-            Relevant entries:
-            $contextBlock
+            llmPrompt = buildString {
+                append("Now: ").append(nowLabel).append('.')
+                temporalHint.label?.let { append(" Time focus: ").append(it).append('.') }
+                append("\nFollow-up question: \"").append(query).append("\"\n")
+                if (newEntriesBlock.isNotBlank()) {
+                    append("\nAdditional matching entries:\n").append(newEntriesBlock).append('\n')
+                }
+                append("\nAnswer directly using our conversation and the numbered entries. Compact JSON only:\n")
+                append(JSON_SCHEMA_HINT)
+            }
+        } else {
+            val combinedHits = LinkedHashMap<String, ScoredTimelineHit>()
+            scoredHits.take(6).forEach { combinedHits[it.item.id] = it }
+            // Preserve previously cited captures when resuming a saved/cold chat
+            for (cited in priorCitedItems) {
+                if (combinedHits.size >= 8) break
+                if (cited.id !in combinedHits) {
+                    combinedHits[cited.id] = ScoredTimelineHit(
+                        item = cited,
+                        score = 0.25f,
+                        bestSnippet = cited.summary ?: cited.contentText?.take(220),
+                    )
+                }
+            }
+            val contextHits = combinedHits.values.toList().ifEmpty {
+                allItems
+                    .filter { !it.contentText.isNullOrBlank() }
+                    .take(5)
+                    .map { ScoredTimelineHit(it, 0.1f, it.summary ?: it.contentText?.take(220)) }
+            }
 
-            Answer directly using ONLY the entries above, paying attention to capture timestamps. If not present, say so. Never suggest external apps.
-            Compact JSON only:
-            {"answer":"1-3 sentences","keyPoints":["short facts"],"datesOrTimes":[],"locations":[],"cited":[1]}
-        """.trimIndent()
+            if (contextHits.isEmpty()) {
+                return@withContext TimelineSearchResult(
+                    query = query,
+                    mode = ResolvedSearchMode.LLM_ANSWER,
+                    temporalLabel = temporalHint.label,
+                    usedSemanticSearch = usedSemantic,
+                    hits = emptyList(),
+                    structuredAnswer = StructuredMindAnswer(
+                        answer = "None of your timeline entries have been indexed yet. Run Index at the top of the Timeline so Gemma 4 can read your voice notes and screenshots.",
+                    ),
+                )
+            }
 
-        val rawResponse = runCatching {
+            val contextBlock = contextHits.mapIndexed { idx, hit ->
+                val num = idx + 1
+                citationIndexToItem[num] = hit.item
+                formatCaptureEntry(num, hit.item, hit.bestSnippet)
+            }.joinToString("\n\n")
+
+            val historyBlock = if (priorTurns.isNotEmpty()) {
+                priorTurns.takeLast(4).joinToString("\n") { turn ->
+                    "User: ${turn.userQuery.take(220)}\nAssistant: ${turn.answer.take(360)}"
+                }
+            } else {
+                ""
+            }
+
+            llmPrompt = buildString {
+                append("Now: ").append(nowLabel).append('.')
+                temporalHint.label?.let { append(" Time focus: ").append(it).append('.') }
+                if (historyBlock.isNotBlank()) {
+                    append("\n\nPrevious conversation:\n").append(historyBlock)
+                }
+                append("\n\nRelevant entries:\n").append(contextBlock)
+                append("\n\nQuestion: \"").append(query).append("\"\n")
+                append("Answer directly using ONLY the entries and conversation above, paying attention to capture timestamps. If not present, say so. Never suggest external apps.\n")
+                append("Compact JSON only:\n")
+                append(JSON_SCHEMA_HINT)
+            }
+        }
+
+        onProgress(
+            if (canUseWarmKvFollowUp) {
+                "Continuing with warm Gemma 4 E4B…"
+            } else {
+                "Thinking with Gemma 4 E4B (${settings.gemmaBackend.label})…"
+            },
+        )
+
+        val (rawResponse, usedWarmKv) = try {
             modelManager.withGemmaLlm(
                 modelPath = gemmaPath,
                 preferredBackend = settings.gemmaBackend,
                 reason = "Answering Mind Space query",
                 requireVision = false,
                 requireAudio = false,
-                maxNumTokens = LiteRtModelManager.DEFAULT_TEXT_MAX_TOKENS,
-                unloadAfter = true,
+                maxNumTokens = LiteRtModelManager.CHAT_MAX_TOKENS,
+                // Keep Gemma 4 + KV cache temporarily warm for follow-up questions!
+                unloadAfter = false,
             ) { gemma ->
-                gemma.generateText(
+                currentCoroutineContext().ensureActive()
+                val res = gemma.generateInChatSession(
+                    sessionId = effectiveSessionId,
                     prompt = llmPrompt,
-                    systemInstruction = "You are UsySnap Mind Space, a private offline assistant. Output compact valid JSON only with integer entry numbers in cited.",
+                    systemInstruction = CHAT_SYSTEM_INSTRUCTION,
                     maxOutputTokens = 448,
                     temperature = 0.2,
+                    forceReset = !canUseWarmKvFollowUp,
                 )
+                if (!canUseWarmKvFollowUp) {
+                    modelManager.registerWarmChatItems(
+                        effectiveSessionId,
+                        citationIndexToItem.mapValues { it.value.id },
+                    )
+                }
+                res
             }
-        }.onFailure {
-            Log.e(TAG, "Gemma 4 answer generation failed", it)
-        }.getOrElse { err ->
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: Throwable) {
+            Log.e(TAG, "Gemma 4 answer generation failed", err)
             return@withContext TimelineSearchResult(
                 query = query,
                 mode = ResolvedSearchMode.DIRECT_RESULTS,
@@ -326,11 +434,14 @@ class TimelineSearchEngine(
             json.decodeFromString<StructuredAnswerDto>(jsonText)
         }.getOrNull()
 
+        val fallbackCited = scoredHits.take(3).map { it.item }
+            .ifEmpty { citationIndexToItem.values.take(3).toList() }
+
         val structured = if (parsed != null && parsed.answer.isNotBlank()) {
             val cited = parsed.cited
-                .mapNotNull { num -> contextHits.getOrNull(num - 1)?.item }
+                .mapNotNull { num -> citationIndexToItem[num] }
                 .distinctBy { it.id }
-                .ifEmpty { contextHits.take(3).map { it.item } }
+                .ifEmpty { fallbackCited }
             StructuredMindAnswer(
                 answer = parsed.answer.trim(),
                 keyPoints = parsed.keyPoints.map { it.trim() }.filter { it.isNotEmpty() },
@@ -341,7 +452,7 @@ class TimelineSearchEngine(
         } else {
             StructuredMindAnswer(
                 answer = rawResponse.ifBlank { "No answer generated." },
-                citedItems = contextHits.take(3).map { it.item },
+                citedItems = fallbackCited,
             )
         }
 
@@ -352,11 +463,28 @@ class TimelineSearchEngine(
             usedSemanticSearch = usedSemantic,
             hits = scoredHits.take(20),
             structuredAnswer = structured,
+            statusNote = if (usedWarmKv) "Follow-up answered via warm KV cache" else null,
         )
+    }
+
+    private fun formatCaptureEntry(num: Int, item: TimelineItem, fallbackSnippet: String?): String {
+        val stamp = FULL_TIME_FORMAT.format(
+            Instant.ofEpochMilli(item.createdAtEpochMs).atZone(ZoneId.systemDefault()),
+        )
+        val body = (item.contentText ?: fallbackSnippet).orEmpty().take(650)
+        return buildString {
+            append("[$num] ${if (item.isVoiceNote) "Voice" else "Shot"} ($stamp): ${item.title}")
+            if (!item.summary.isNullOrBlank()) append("\nSummary: ${item.summary}")
+            if (body.isNotBlank()) append("\nContent: $body")
+        }
     }
 
     companion object {
         private const val TAG = "TimelineSearchEngine"
+        private const val CHAT_SYSTEM_INSTRUCTION =
+            "You are UsySnap Mind Space, a private offline assistant. Output compact valid JSON only with integer entry numbers in cited."
+        private const val JSON_SCHEMA_HINT =
+            """{"answer":"1-3 sentences","keyPoints":["short facts"],"datesOrTimes":[],"locations":[],"cited":[1]}"""
         private val FULL_TIME_FORMAT: DateTimeFormatter =
             DateTimeFormatter.ofPattern("EEE, MMM d, yyyy 'at' HH:mm")
     }

@@ -37,18 +37,31 @@ class TimelineRepository(
     private val _suggestions = MutableStateFlow<List<TimelineSuggestion>>(emptyList())
     val suggestions: StateFlow<List<TimelineSuggestion>> = _suggestions.asStateFlow()
 
+    private val _savedChats = MutableStateFlow<List<SavedChat>>(emptyList())
+    val savedChats: StateFlow<List<SavedChat>> = _savedChats.asStateFlow()
+
     val recordingsDir: File
         get() = File(context.filesDir, "recordings").apply { mkdirs() }
 
     val thumbsDir: File
         get() = File(context.filesDir, "thumbs").apply { mkdirs() }
 
-    suspend fun load(recoverInterrupted: Boolean = false) = withContext(Dispatchers.IO) {
+    suspend fun load(
+        recoverInterrupted: Boolean = false,
+        pruneDeletedMedia: Boolean = true,
+    ) = withContext(Dispatchers.IO) {
         mutex.withLock {
             if (recoverInterrupted) {
                 database.recoverInterruptedProcessing()
             }
             val loaded = database.getAllItems()
+            if (!pruneDeletedMedia) {
+                _items.value = loaded
+                _suggestions.value = database.getActiveSuggestions()
+                _savedChats.value = database.getAllSavedChats()
+                return@withLock
+            }
+
             val removedIds = ArrayList<String>()
             val surviving = ArrayList<TimelineItem>(loaded.size)
 
@@ -88,6 +101,7 @@ class TimelineRepository(
 
             _items.value = valid
             _suggestions.value = database.getActiveSuggestions()
+            _savedChats.value = database.getAllSavedChats()
         }
     }
 
@@ -218,7 +232,7 @@ class TimelineRepository(
         )
         mutex.withLock {
             database.upsertItem(item)
-            _items.value = database.getAllItems()
+            insertItemInMemoryLocked(item)
         }
         item
     }
@@ -262,7 +276,7 @@ class TimelineRepository(
                 processingStatus = ProcessingStatus.NONE,
             )
             database.upsertItem(item)
-            _items.value = database.getAllItems()
+            insertItemInMemoryLocked(item)
             item
         }
     }
@@ -272,7 +286,10 @@ class TimelineRepository(
         if (trimmed.isEmpty()) return@withContext
         mutex.withLock {
             database.renameItem(id, trimmed)
-            _items.value = database.getAllItems()
+            val now = System.currentTimeMillis()
+            updateItemInMemoryLocked(id) { existing ->
+                existing.copy(title = trimmed, isDefaultTitle = false, updatedAtEpochMs = now)
+            }
         }
     }
 
@@ -289,7 +306,7 @@ class TimelineRepository(
                 }
                 target.thumbFileName?.let { File(thumbsDir, it).delete() }
                 database.deleteItem(id)
-                _items.value = database.getAllItems()
+                _items.value = _items.value.filterNot { it.id == id }
             }
         }
     }
@@ -301,7 +318,10 @@ class TimelineRepository(
     ) = withContext(Dispatchers.IO) {
         mutex.withLock {
             database.updateProcessingStatus(id, status, error)
-            _items.value = database.getAllItems()
+            val now = System.currentTimeMillis()
+            updateItemInMemoryLocked(id) { existing ->
+                existing.copy(processingStatus = status, processingError = error, updatedAtEpochMs = now)
+            }
         }
     }
 
@@ -326,7 +346,25 @@ class TimelineRepository(
                 llmModelSignature = llmModelSignature,
                 status = status,
             )
-            _items.value = database.getAllItems()
+            val now = System.currentTimeMillis()
+            updateItemInMemoryLocked(id) { existing ->
+                val resolvedTitle = if (existing.isDefaultTitle && !newTitle.isNullOrBlank()) {
+                    newTitle.trim()
+                } else {
+                    existing.title
+                }
+                existing.copy(
+                    title = resolvedTitle,
+                    contentText = contentText,
+                    summary = summary,
+                    tags = tags,
+                    signals = signals,
+                    llmModelSignature = llmModelSignature,
+                    processingStatus = status,
+                    processingError = null,
+                    updatedAtEpochMs = now,
+                )
+            }
         }
     }
 
@@ -337,7 +375,15 @@ class TimelineRepository(
     ) = withContext(Dispatchers.IO) {
         mutex.withLock {
             database.replaceChunksForItem(itemId, chunks, embedModelSignature)
-            _items.value = database.getAllItems()
+            val now = System.currentTimeMillis()
+            updateItemInMemoryLocked(itemId) { existing ->
+                existing.copy(
+                    embedModelSignature = embedModelSignature,
+                    processingStatus = ProcessingStatus.COMPLETED,
+                    processingError = null,
+                    updatedAtEpochMs = now,
+                )
+            }
         }
     }
 
@@ -380,8 +426,53 @@ class TimelineRepository(
     suspend fun dismissSuggestion(id: String) = withContext(Dispatchers.IO) {
         mutex.withLock {
             database.dismissSuggestion(id)
-            _suggestions.value = database.getActiveSuggestions()
+            _suggestions.value = _suggestions.value.filterNot { it.id == id }
         }
+    }
+
+    suspend fun saveChat(chat: SavedChat) = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            database.upsertSavedChat(chat)
+            val updated = _savedChats.value.filterNot { it.id == chat.id }.toMutableList()
+            updated.add(0, chat)
+            updated.sortByDescending { it.updatedAtEpochMs }
+            _savedChats.value = updated
+        }
+    }
+
+    suspend fun deleteSavedChat(id: String) = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            database.deleteSavedChat(id)
+            _savedChats.value = _savedChats.value.filterNot { it.id == id }
+        }
+    }
+
+    private fun insertItemInMemoryLocked(item: TimelineItem) {
+        val current = _items.value
+        val updated = ArrayList<TimelineItem>(current.size + 1)
+        var inserted = false
+        for (existing in current) {
+            if (existing.id == item.id) continue
+            if (!inserted && item.createdAtEpochMs >= existing.createdAtEpochMs) {
+                updated.add(item)
+                inserted = true
+            }
+            updated.add(existing)
+        }
+        if (!inserted) updated.add(item)
+        _items.value = updated
+    }
+
+    private inline fun updateItemInMemoryLocked(
+        id: String,
+        transform: (TimelineItem) -> TimelineItem,
+    ) {
+        val current = _items.value
+        val idx = current.indexOfFirst { it.id == id }
+        if (idx < 0) return
+        val copy = ArrayList<TimelineItem>(current)
+        copy[idx] = transform(current[idx])
+        _items.value = copy
     }
 
     companion object {

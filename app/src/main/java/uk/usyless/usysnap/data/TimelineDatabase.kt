@@ -48,6 +48,8 @@ class TimelineDatabase private constructor(
             }
             if (currentVersion < DB_VERSION) {
                 recreateSchemaLocked(conn)
+            } else {
+                ensureSavedChatsTableLocked(conn)
             }
             connection = conn
             return conn
@@ -62,6 +64,7 @@ class TimelineDatabase private constructor(
     private fun recreateSchemaLocked(conn: SQLiteConnection) {
         inWriteTransactionLocked(conn) {
             // Pre-release clean recreate (upgrades from legacy platform SQLite FTS4 -> bundled FTS5)
+            conn.execSQL("DROP TABLE IF EXISTS saved_chats")
             conn.execSQL("DROP TABLE IF EXISTS timeline_suggestions")
             conn.execSQL("DROP TABLE IF EXISTS timeline_fts")
             conn.execSQL("DROP TABLE IF EXISTS timeline_chunks")
@@ -146,8 +149,24 @@ class TimelineDatabase private constructor(
                 """.trimIndent(),
             )
             conn.execSQL("CREATE INDEX idx_suggestions_created ON timeline_suggestions(created_at_ms DESC)")
+            ensureSavedChatsTableLocked(conn)
             conn.execSQL("PRAGMA user_version = $DB_VERSION")
         }
+    }
+
+    private fun ensureSavedChatsTableLocked(conn: SQLiteConnection) {
+        conn.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS saved_chats (
+                id TEXT PRIMARY KEY NOT NULL,
+                title TEXT NOT NULL,
+                created_at_ms INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL,
+                turns_json TEXT NOT NULL DEFAULT '[]'
+            )
+            """.trimIndent(),
+        )
+        conn.execSQL("CREATE INDEX IF NOT EXISTS idx_saved_chats_updated ON saved_chats(updated_at_ms DESC)")
     }
 
     private inline fun <T> withDb(block: (SQLiteConnection) -> T): T = synchronized(dbLock) {
@@ -628,6 +647,60 @@ class TimelineDatabase private constructor(
     fun dismissSuggestion(id: String) = withDb { conn ->
         inWriteTransactionLocked(conn) {
             conn.prepare("UPDATE timeline_suggestions SET dismissed = 1 WHERE id = ?").use { stmt ->
+                stmt.bindText(1, id)
+                stmt.step()
+            }
+        }
+    }
+
+    fun getAllSavedChats(): List<SavedChat> = withDb { conn ->
+        val result = ArrayList<SavedChat>()
+        conn.prepare(
+            """
+            SELECT id, title, created_at_ms, updated_at_ms, turns_json
+            FROM saved_chats
+            ORDER BY updated_at_ms DESC
+            """.trimIndent(),
+        ).use { stmt ->
+            while (stmt.step()) {
+                val turnsJson = stmt.getText(4)
+                val turns = runCatching { json.decodeFromString<List<ChatTurn>>(turnsJson) }
+                    .getOrDefault(emptyList())
+                result.add(
+                    SavedChat(
+                        id = stmt.getText(0),
+                        title = stmt.getText(1),
+                        createdAtEpochMs = stmt.getLong(2),
+                        updatedAtEpochMs = stmt.getLong(3),
+                        turns = turns,
+                    ),
+                )
+            }
+        }
+        result
+    }
+
+    fun upsertSavedChat(chat: SavedChat) = withDb { conn ->
+        inWriteTransactionLocked(conn) {
+            conn.prepare(
+                """
+                INSERT OR REPLACE INTO saved_chats (id, title, created_at_ms, updated_at_ms, turns_json)
+                VALUES (?, ?, ?, ?, ?)
+                """.trimIndent(),
+            ).use { stmt ->
+                stmt.bindText(1, chat.id)
+                stmt.bindText(2, chat.title)
+                stmt.bindLong(3, chat.createdAtEpochMs)
+                stmt.bindLong(4, chat.updatedAtEpochMs)
+                stmt.bindText(5, json.encodeToString(chat.turns))
+                stmt.step()
+            }
+        }
+    }
+
+    fun deleteSavedChat(id: String) = withDb { conn ->
+        inWriteTransactionLocked(conn) {
+            conn.prepare("DELETE FROM saved_chats WHERE id = ?").use { stmt ->
                 stmt.bindText(1, id)
                 stmt.step()
             }
