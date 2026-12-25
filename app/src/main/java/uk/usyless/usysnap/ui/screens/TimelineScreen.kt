@@ -4,6 +4,13 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
 import androidx.activity.compose.PredictiveBackHandler
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
@@ -904,11 +911,33 @@ fun TimelineScreen(
             )
         }
 
-        // Full-page Mind Space Chat overlay with Material 3 predictive back reveal
+        // Keep the last non-null chat session around briefly during exit slide-out animation
+        var renderedChatSession by remember { mutableStateOf<ActiveChatSession?>(null) }
         if (hasActiveChat) {
-            val chatSession = activeChat
+            renderedChatSession = activeChat
+        }
+
+        // Full-page Mind Space Chat overlay with expressive slide transition + predictive back
+        AnimatedVisibility(
+            visible = hasActiveChat,
+            enter = slideInHorizontally(
+                animationSpec = spring(
+                    dampingRatio = Spring.DampingRatioNoBouncy,
+                    stiffness = Spring.StiffnessMediumLow,
+                ),
+                initialOffsetX = { fullWidth -> fullWidth / 3 },
+            ) + fadeIn(),
+            exit = slideOutHorizontally(
+                animationSpec = spring(
+                    dampingRatio = Spring.DampingRatioNoBouncy,
+                    stiffness = Spring.StiffnessMedium,
+                ),
+                targetOffsetX = { fullWidth -> fullWidth / 2 },
+            ) + fadeOut(),
+        ) {
+            val chatSession = renderedChatSession ?: return@AnimatedVisibility
             PredictiveBackOverlay(
-                enabled = !showSavedChatsPage && !searchState.isSearching,
+                enabled = hasActiveChat && !showSavedChatsPage && !searchState.isSearching,
                 onBack = onClearSearch,
             ) {
                 ActiveChatFullPage(
@@ -934,10 +963,26 @@ fun TimelineScreen(
             }
         }
 
-        // Full-page searchable Saved Chats overlay with Material 3 predictive back reveal
-        if (showSavedChatsPage) {
+        // Full-page searchable Saved Chats overlay with expressive slide transition + predictive back
+        AnimatedVisibility(
+            visible = showSavedChatsPage,
+            enter = slideInHorizontally(
+                animationSpec = spring(
+                    dampingRatio = Spring.DampingRatioNoBouncy,
+                    stiffness = Spring.StiffnessMediumLow,
+                ),
+                initialOffsetX = { fullWidth -> fullWidth / 3 },
+            ) + fadeIn(),
+            exit = slideOutHorizontally(
+                animationSpec = spring(
+                    dampingRatio = Spring.DampingRatioNoBouncy,
+                    stiffness = Spring.StiffnessMedium,
+                ),
+                targetOffsetX = { fullWidth -> fullWidth / 2 },
+            ) + fadeOut(),
+        ) {
             PredictiveBackOverlay(
-                enabled = true,
+                enabled = showSavedChatsPage,
                 onBack = { showSavedChatsPage = false },
             ) {
                 SavedChatsFullPage(
