@@ -3,6 +3,7 @@ package uk.usyless.usysnap.ui.screens
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
@@ -18,11 +19,14 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -75,6 +79,7 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
@@ -208,7 +213,7 @@ fun TimelineScreen(
     var selectedDetailItem by remember { mutableStateOf<TimelineItem?>(null) }
     var selectedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     var showBatchDeleteDialog by remember { mutableStateOf(false) }
-    var showSavedChatsDialog by remember { mutableStateOf(false) }
+    var showSavedChatsPage by rememberSaveable { mutableStateOf(false) }
 
     // Keep selection set pruned if items are removed
     LaunchedEffect(items) {
@@ -350,6 +355,43 @@ fun TimelineScreen(
     }
 
     Box(modifier = Modifier.fillMaxSize()) {
+        if (showSavedChatsPage) {
+            BackHandler { showSavedChatsPage = false }
+            SavedChatsFullPage(
+                savedChats = savedChats,
+                onBack = { showSavedChatsPage = false },
+                onOpenChat = { chat ->
+                    showSavedChatsPage = false
+                    onOpenSavedChat(chat)
+                },
+                onDeleteChat = onDeleteSavedChat,
+            )
+        } else if (hasActiveChat) {
+            val chatSession = activeChat
+            BackHandler(enabled = !searchState.isSearching) {
+                onClearSearch()
+            }
+            ActiveChatFullPage(
+                session = chatSession,
+                itemsById = itemsById,
+                runtimeStatus = runtimeStatus,
+                indexingRunning = indexingState.isRunning,
+                isSearching = searchState.isSearching,
+                isCancelling = searchState.isCancelling,
+                progressMessage = searchState.progressMessage,
+                pendingUserQuery = searchState.pendingUserQuery,
+                onToggleSave = onToggleSaveChat,
+                onOpenHistory = { showSavedChatsPage = true },
+                onCloseChat = onClearSearch,
+                onUnloadWarmModels = onUnloadWarmModels,
+                onSendFollowUp = { followUp ->
+                    focusManager.clearFocus()
+                    onSubmitFollowUp(followUp)
+                },
+                onCancelSearch = onCancelSearch,
+                onOpenItem = { selectedDetailItem = it },
+            )
+        } else {
         LazyColumn(
             state = listState,
             modifier = Modifier.fillMaxSize(),
@@ -536,7 +578,7 @@ fun TimelineScreen(
                         focusManager.clearFocus()
                         onClearSearch()
                     },
-                    onOpenChatHistory = { showSavedChatsDialog = true },
+                    onOpenChatHistory = { showSavedChatsPage = true },
                 )
             }
 
@@ -577,41 +619,7 @@ fun TimelineScreen(
                 }
             }
 
-            // Multi-Turn Mind Space Chat Thread (when active)
-            if (hasActiveChat) {
-                val chatSession = activeChat
-                item(key = "chat_header", contentType = "chat_header") {
-                    ActiveChatHeaderBar(
-                        session = chatSession,
-                        isSearching = searchState.isSearching,
-                        onToggleSave = onToggleSaveChat,
-                        onOpenHistory = { showSavedChatsDialog = true },
-                        onCloseChat = onClearSearch,
-                    )
-                }
-
-                items(chatSession.turns, key = { "turn_${it.id}" }, contentType = { "chat_turn" }) { turn ->
-                    ChatTurnBlock(
-                        turn = turn,
-                        itemsById = itemsById,
-                        onOpenItem = { selectedDetailItem = it },
-                    )
-                }
-
-                item(key = "chat_followup_bar", contentType = "chat_followup") {
-                    ChatFollowUpComposer(
-                        isSearching = searchState.isSearching,
-                        isCancelling = searchState.isCancelling,
-                        progressMessage = searchState.progressMessage,
-                        indexingRunning = indexingState.isRunning,
-                        onSendFollowUp = { followUp ->
-                            focusManager.clearFocus()
-                            onSubmitFollowUp(followUp)
-                        },
-                        onCancelSearch = onCancelSearch,
-                    )
-                }
-            } else if (isShowingAiSearchResults) {
+            if (isShowingAiSearchResults) {
                 val activeResult = searchResult
                 // Direct Semantic + FTS Search Results
                 if (!activeResult.statusNote.isNullOrBlank()) {
@@ -906,26 +914,15 @@ fun TimelineScreen(
         }
 
         // Draggable Date Fast Scrollbar (active when viewing timeline list/grid or text-filtered timeline)
-        if (!hasActiveChat && !isShowingAiSearchResults && rowDateLabels.isNotEmpty()) {
+        if (!isShowingAiSearchResults && rowDateLabels.isNotEmpty()) {
             TimelineFastScrollbar(
                 listState = listState,
                 timelineStartIndex = timelineStartIndex,
                 rowDateLabels = rowDateLabels,
+                layoutResetKey = Triple(activeFilter, galleryGridMode, isTextFilterActive),
             )
         }
-    }
-
-    // Saved Chats History Dialog
-    if (showSavedChatsDialog) {
-        SavedChatsDialog(
-            savedChats = savedChats,
-            onDismiss = { showSavedChatsDialog = false },
-            onOpenChat = { chat ->
-                showSavedChatsDialog = false
-                onOpenSavedChat(chat)
-            },
-            onDeleteChat = onDeleteSavedChat,
-        )
+        }
     }
 
     // Rename dialog
@@ -1543,79 +1540,306 @@ private fun SearchProgressCancelBlock(
 }
 
 @Composable
-private fun ActiveChatHeaderBar(
+private fun ActiveChatFullPage(
     session: ActiveChatSession,
+    itemsById: Map<String, TimelineItem>,
+    runtimeStatus: ModelRuntimeStatus,
+    indexingRunning: Boolean,
     isSearching: Boolean,
+    isCancelling: Boolean,
+    progressMessage: String,
+    pendingUserQuery: String?,
     onToggleSave: () -> Unit,
     onOpenHistory: () -> Unit,
     onCloseChat: () -> Unit,
+    onUnloadWarmModels: () -> Unit,
+    onSendFollowUp: (String) -> Unit,
+    onCancelSearch: () -> Unit,
+    onOpenItem: (TimelineItem) -> Unit,
 ) {
-    Surface(
-        shape = RoundedCornerShape(20.dp),
-        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-        contentColor = MaterialTheme.colorScheme.onSurface,
-        modifier = Modifier.fillMaxWidth(),
+    val chatListState = rememberLazyListState()
+    val density = LocalDensity.current
+    val imeBottomPx = WindowInsets.ime.getBottom(density)
+
+    // Total items in the chat LazyColumn (including a trailing bottom anchor item)
+    val lastAnchorIndex = session.turns.size +
+        (if (isSearching) 1 else 0) +
+        (if (session.isContextFull) 1 else 0)
+
+    // Auto-snap smoothly to the very bottom whenever a new turn arrives, follow-up runs/cancels, or context fills
+    LaunchedEffect(session.id, session.turns.size, isSearching, isCancelling, session.isContextFull) {
+        chatListState.animateScrollToItem(lastAnchorIndex)
+    }
+
+    // Keep the bottom of the conversation locked right above the rising composer throughout the keyboard animation
+    LaunchedEffect(imeBottomPx, lastAnchorIndex) {
+        if (imeBottomPx > 0) {
+            chatListState.scrollToItem(lastAnchorIndex)
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .imePadding(),
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
+        // Pinned Top Bar for the active chat
+        Surface(
+            color = MaterialTheme.colorScheme.surfaceContainerLow,
+            contentColor = MaterialTheme.colorScheme.onSurface,
+            tonalElevation = 1.dp,
+            modifier = Modifier.fillMaxWidth(),
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.weight(1f),
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                Icon(
-                    painter = painterResource(R.drawable.ic_sparkle),
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.size(18.dp),
-                )
-                Column {
-                    Text(
-                        text = "Mind Space Chat",
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.Bold,
-                    )
-                    Text(
-                        text = "${session.turns.size} turn${if (session.turns.size == 1) "" else "s"} · " +
-                            if (session.isSaved) "Saved" else "Not saved",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        IconButton(onClick = onCloseChat, enabled = !isSearching) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_arrow_back),
+                                contentDescription = "Back to Timeline",
+                            )
+                        }
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Mind Space Chat",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            val contextPct = if (session.contextTokensUsed > 0 && session.contextMaxTokens > 0) {
+                                ((session.contextTokensUsed * 100) / session.contextMaxTokens).coerceIn(1, 100)
+                            } else {
+                                0
+                            }
+                            Text(
+                                text = buildString {
+                                    append("${session.turns.size} turn${if (session.turns.size == 1) "" else "s"}")
+                                    append(if (session.isSaved) " · Saved" else " · Not saved")
+                                    if (session.isContextFull) {
+                                        append(" · Context full")
+                                    } else if (contextPct >= 50) {
+                                        append(" · $contextPct% ctx")
+                                    }
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (session.isContextFull) {
+                                    MaterialTheme.colorScheme.error
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                            )
+                        }
+                    }
+
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        FilledTonalButton(
+                            onClick = onToggleSave,
+                            enabled = !isSearching,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        ) {
+                            Icon(
+                                painter = painterResource(
+                                    if (session.isSaved) R.drawable.ic_bookmark_filled else R.drawable.ic_bookmark,
+                                ),
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Spacer(modifier = Modifier.width(5.dp))
+                            Text(if (session.isSaved) "Saved" else "Save")
+                        }
+                        IconButton(onClick = onOpenHistory, enabled = !isSearching) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_history),
+                                contentDescription = "Saved chat history",
+                            )
+                        }
+                    }
+                }
+
+                if (runtimeStatus.loadedModel != LoadedModelKind.NONE) {
+                    val isIdleWarm = runtimeStatus.busyReason == null && !indexingRunning && !isSearching
+                    Row(
+                        modifier = Modifier.padding(start = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = MaterialTheme.colorScheme.tertiaryContainer,
+                            contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(50))
+                                .clickable(enabled = isIdleWarm) { onUnloadWarmModels() },
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                            ) {
+                                Text(
+                                    text = when (runtimeStatus.loadedModel) {
+                                        LoadedModelKind.GEMMA_LLM ->
+                                            "Gemma 4 · ${runtimeStatus.activeBackend?.label ?: ""}" +
+                                                if (isIdleWarm) " (Warm)" else ""
+                                        LoadedModelKind.EMBEDDING_GEMMA ->
+                                            "Embed · ${runtimeStatus.activeBackend?.label ?: ""}" +
+                                                if (isIdleWarm) " (Warm)" else ""
+                                        LoadedModelKind.NONE -> ""
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                if (isIdleWarm) {
+                                    Icon(
+                                        painter = painterResource(R.drawable.ic_close),
+                                        contentDescription = "Unload warm model",
+                                        modifier = Modifier.size(13.dp),
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
             }
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                FilledTonalButton(
-                    onClick = onToggleSave,
-                    enabled = !isSearching,
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                ) {
-                    Icon(
-                        painter = painterResource(
-                            if (session.isSaved) R.drawable.ic_bookmark_filled else R.drawable.ic_bookmark,
+        }
+
+        // Scrollable conversation thread (auto-snaps to bottom!)
+        LazyColumn(
+            state = chatListState,
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth(),
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            items(session.turns, key = { "turn_${it.id}" }, contentType = { "chat_turn" }) { turn ->
+                ChatTurnBlock(
+                    turn = turn,
+                    itemsById = itemsById,
+                    onOpenItem = onOpenItem,
+                )
+            }
+
+            if (isSearching) {
+                item(key = "pending_turn", contentType = "pending_turn") {
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        if (!pendingUserQuery.isNullOrBlank()) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.End,
+                            ) {
+                                Surface(
+                                    shape = RoundedCornerShape(20.dp, 20.dp, 6.dp, 20.dp),
+                                    color = MaterialTheme.colorScheme.primaryContainer,
+                                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    modifier = Modifier.padding(start = 36.dp),
+                                ) {
+                                    Text(
+                                        text = pendingUserQuery,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.Medium,
+                                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                                    )
+                                }
+                            }
+                        }
+                        SearchProgressCancelBlock(
+                            isCancelling = isCancelling,
+                            progressMessage = progressMessage,
+                            onCancel = onCancelSearch,
+                        )
+                    }
+                }
+            }
+
+            if (session.isContextFull) {
+                item(key = "context_limit_card", contentType = "context_limit") {
+                    Card(
+                        shape = RoundedCornerShape(22.dp),
+                        colors = CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.tertiaryContainer,
+                            contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
                         ),
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp),
-                    )
-                    Spacer(modifier = Modifier.width(5.dp))
-                    Text(if (session.isSaved) "Saved" else "Save")
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Text(
+                                text = "Context limit reached",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                            )
+                            Text(
+                                text = "This conversation has filled Gemma 4's ${session.contextMaxTokens}-token on-device context window. You can save it for later or start a new chat to keep asking questions.",
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                            Button(
+                                onClick = onCloseChat,
+                                enabled = !isSearching,
+                            ) {
+                                Text("Start New Chat")
+                            }
+                        }
+                    }
                 }
-                IconButton(onClick = onOpenHistory, enabled = !isSearching) {
-                    Icon(
-                        painter = painterResource(R.drawable.ic_history),
-                        contentDescription = "Saved chat history",
+            }
+
+            // Trailing anchor item so scrollToItem(lastAnchorIndex) snaps the very bottom of the last card into view
+            item(key = "chat_bottom_anchor", contentType = "spacer") {
+                Spacer(modifier = Modifier.height(1.dp))
+            }
+        }
+
+        // Docked Bottom Follow-Up Composer (stays cleanly padded above keyboard)
+        Surface(
+            color = MaterialTheme.colorScheme.surfaceContainerLow,
+            tonalElevation = 2.dp,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            if (session.isContextFull) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = "Chat context full (${session.contextMaxTokens} tok)",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                    Button(
+                        onClick = onCloseChat,
+                        enabled = !isSearching,
+                    ) {
+                        Text("New Chat")
+                    }
                 }
-                IconButton(onClick = onCloseChat, enabled = !isSearching) {
-                    Icon(
-                        painter = painterResource(R.drawable.ic_close),
-                        contentDescription = "Close chat",
-                    )
-                }
+            } else {
+                ChatFollowUpComposer(
+                    isSearching = isSearching,
+                    indexingRunning = indexingRunning,
+                    onSendFollowUp = onSendFollowUp,
+                )
             }
         }
     }
@@ -1675,179 +1899,279 @@ private fun ChatTurnBlock(
 @Composable
 private fun ChatFollowUpComposer(
     isSearching: Boolean,
-    isCancelling: Boolean,
-    progressMessage: String,
     indexingRunning: Boolean,
     onSendFollowUp: (String) -> Unit,
-    onCancelSearch: () -> Unit,
 ) {
     var followUpText by rememberSaveable { mutableStateOf("") }
     val enabled = !isSearching && !indexingRunning
 
-    Card(
-        shape = RoundedCornerShape(24.dp),
-        colors = CardDefaults.cardColors(
-            containerColor = if (indexingRunning) {
-                MaterialTheme.colorScheme.surfaceContainerLow.copy(alpha = 0.65f)
-            } else {
-                MaterialTheme.colorScheme.surfaceContainerHigh
-            },
-        ),
-        modifier = Modifier.fillMaxWidth(),
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        Column(
-            modifier = Modifier.padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            if (isSearching) {
-                SearchProgressCancelBlock(
-                    isCancelling = isCancelling,
-                    progressMessage = progressMessage,
-                    onCancel = onCancelSearch,
-                )
-            }
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                OutlinedTextField(
-                    value = followUpText,
-                    onValueChange = { followUpText = it },
-                    enabled = enabled,
-                    singleLine = true,
-                    placeholder = {
-                        Text(
-                            if (indexingRunning) {
-                                "Follow-ups paused while indexing…"
-                            } else {
-                                "Ask a follow-up question…"
-                            },
-                        )
+        OutlinedTextField(
+            value = followUpText,
+            onValueChange = { followUpText = it },
+            enabled = enabled,
+            singleLine = true,
+            placeholder = {
+                Text(
+                    when {
+                        indexingRunning -> "Follow-ups paused while indexing…"
+                        isSearching -> "Waiting for Gemma 4…"
+                        else -> "Ask a follow-up question…"
                     },
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                    keyboardActions = KeyboardActions(
-                        onSend = {
-                            val trimmed = followUpText.trim()
-                            if (trimmed.isNotEmpty() && enabled) {
-                                followUpText = ""
-                                onSendFollowUp(trimmed)
-                            }
-                        },
-                    ),
-                    shape = RoundedCornerShape(18.dp),
-                    modifier = Modifier.weight(1f),
                 )
-                Button(
-                    onClick = {
-                        val trimmed = followUpText.trim()
-                        if (trimmed.isNotEmpty() && enabled) {
-                            followUpText = ""
-                            onSendFollowUp(trimmed)
-                        }
-                    },
-                    enabled = enabled && followUpText.isNotBlank(),
-                ) {
-                    Text("Ask")
+            },
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+            keyboardActions = KeyboardActions(
+                onSend = {
+                    val trimmed = followUpText.trim()
+                    if (trimmed.isNotEmpty() && enabled) {
+                        followUpText = ""
+                        onSendFollowUp(trimmed)
+                    }
+                },
+            ),
+            shape = RoundedCornerShape(20.dp),
+            modifier = Modifier.weight(1f),
+        )
+        Button(
+            onClick = {
+                val trimmed = followUpText.trim()
+                if (trimmed.isNotEmpty() && enabled) {
+                    followUpText = ""
+                    onSendFollowUp(trimmed)
                 }
-            }
+            },
+            enabled = enabled && followUpText.isNotBlank(),
+        ) {
+            Text("Ask")
         }
     }
 }
 
 @Composable
-private fun SavedChatsDialog(
+private fun SavedChatsFullPage(
     savedChats: List<SavedChat>,
-    onDismiss: () -> Unit,
+    onBack: () -> Unit,
     onOpenChat: (SavedChat) -> Unit,
     onDeleteChat: (String) -> Unit,
 ) {
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("Saved Chats") },
-        text = {
-            if (savedChats.isEmpty()) {
-                Text(
-                    text = "No saved chats yet. Mind Space chats are temporary by default — tap Save on any conversation to keep it here and continue later.",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            } else {
-                Column(
+    var searchQuery by rememberSaveable { mutableStateOf("") }
+    val trimmedQuery = searchQuery.trim()
+
+    val filteredChats = remember(savedChats, trimmedQuery) {
+        if (trimmedQuery.isEmpty()) {
+            savedChats.map { it to null as String? }
+        } else {
+            val qLower = trimmedQuery.lowercase()
+            savedChats.mapNotNull { chat ->
+                if (chat.title.lowercase().contains(qLower)) {
+                    chat to chat.turns.lastOrNull()?.answer
+                } else {
+                    val matchingTurn = chat.turns.firstOrNull { turn ->
+                        turn.userQuery.lowercase().contains(qLower) ||
+                            turn.answer.lowercase().contains(qLower) ||
+                            turn.keyPoints.any { it.lowercase().contains(qLower) }
+                    }
+                    if (matchingTurn != null) {
+                        val snippet = if (matchingTurn.userQuery.lowercase().contains(qLower)) {
+                            "Q: ${matchingTurn.userQuery}"
+                        } else {
+                            matchingTurn.answer
+                        }
+                        chat to snippet
+                    } else {
+                        null
+                    }
+                }
+            }
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .imePadding(),
+    ) {
+        Surface(
+            color = MaterialTheme.colorScheme.surfaceContainerLow,
+            contentColor = MaterialTheme.colorScheme.onSurface,
+            tonalElevation = 1.dp,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    IconButton(onClick = onBack) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_arrow_back),
+                            contentDescription = "Back",
+                        )
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Saved Chats",
+                            style = MaterialTheme.typography.titleLarge,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        Text(
+                            text = "${savedChats.size} saved conversation${if (savedChats.size == 1) "" else "s"}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+
+                OutlinedTextField(
+                    value = searchQuery,
+                    onValueChange = { searchQuery = it },
+                    singleLine = true,
+                    placeholder = { Text("Search saved chats…") },
+                    leadingIcon = {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_search),
+                            contentDescription = null,
+                        )
+                    },
+                    trailingIcon = {
+                        if (searchQuery.isNotEmpty()) {
+                            IconButton(onClick = { searchQuery = "" }) {
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_close),
+                                    contentDescription = "Clear chat search",
+                                )
+                            }
+                        }
+                    },
+                    shape = RoundedCornerShape(18.dp),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(max = 420.dp)
-                        .verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                        .padding(horizontal = 6.dp),
+                )
+            }
+        }
+
+        if (filteredChats.isEmpty()) {
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .padding(28.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    savedChats.forEach { chat ->
-                        val dateText = remember(chat.updatedAtEpochMs) {
-                            FULL_DATE_FORMAT.format(
-                                Instant.ofEpochMilli(chat.updatedAtEpochMs).atZone(ZoneId.systemDefault()),
-                            )
-                        }
-                        val lastPreview = chat.turns.lastOrNull()?.answer.orEmpty()
-                        Card(
-                            shape = RoundedCornerShape(18.dp),
-                            colors = CardDefaults.cardColors(
-                                containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                            ),
+                    Icon(
+                        painter = painterResource(
+                            if (trimmedQuery.isNotEmpty()) R.drawable.ic_search else R.drawable.ic_history,
+                        ),
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(40.dp),
+                    )
+                    Text(
+                        text = if (trimmedQuery.isNotEmpty()) "No matching saved chats" else "No saved chats yet",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        text = if (trimmedQuery.isNotEmpty()) {
+                            "No saved chat titles, questions, or answers matched \"$trimmedQuery\"."
+                        } else {
+                            "Mind Space chats are temporary by default. Tap Save on any chat to keep it here and continue later."
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+        } else {
+            LazyColumn(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                items(filteredChats, key = { it.first.id }, contentType = { "saved_chat" }) { (chat, snippet) ->
+                    val dateText = remember(chat.updatedAtEpochMs) {
+                        FULL_DATE_FORMAT.format(
+                            Instant.ofEpochMilli(chat.updatedAtEpochMs).atZone(ZoneId.systemDefault()),
+                        )
+                    }
+                    val preview = snippet ?: chat.turns.lastOrNull()?.answer.orEmpty()
+                    Card(
+                        shape = RoundedCornerShape(20.dp),
+                        colors = CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(20.dp))
+                            .clickable { onOpenChat(chat) },
+                    ) {
+                        Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(18.dp))
-                                .clickable { onOpenChat(chat) },
+                                .padding(14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(12.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
                             ) {
-                                Column(
-                                    modifier = Modifier.weight(1f),
-                                    verticalArrangement = Arrangement.spacedBy(3.dp),
-                                ) {
+                                Text(
+                                    text = chat.title,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                if (preview.isNotBlank()) {
                                     Text(
-                                        text = chat.title,
-                                        style = MaterialTheme.typography.titleSmall,
-                                        fontWeight = FontWeight.SemiBold,
-                                        maxLines = 1,
+                                        text = preview,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 2,
                                         overflow = TextOverflow.Ellipsis,
                                     )
-                                    if (lastPreview.isNotBlank()) {
-                                        Text(
-                                            text = lastPreview,
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            maxLines = 2,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                    }
-                                    Text(
-                                        text = "$dateText · ${chat.turns.size} turn${if (chat.turns.size == 1) "" else "s"}",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.primary,
-                                    )
                                 }
-                                IconButton(onClick = { onDeleteChat(chat.id) }) {
-                                    Icon(
-                                        painter = painterResource(R.drawable.ic_delete),
-                                        contentDescription = "Delete saved chat",
-                                        tint = MaterialTheme.colorScheme.error,
-                                        modifier = Modifier.size(18.dp),
-                                    )
-                                }
+                                Text(
+                                    text = "$dateText · ${chat.turns.size} turn${if (chat.turns.size == 1) "" else "s"}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary,
+                                )
+                            }
+                            IconButton(onClick = { onDeleteChat(chat.id) }) {
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_delete),
+                                    contentDescription = "Delete saved chat",
+                                    tint = MaterialTheme.colorScheme.error,
+                                    modifier = Modifier.size(20.dp),
+                                )
                             }
                         }
                     }
                 }
             }
-        },
-        confirmButton = {
-            TextButton(onClick = onDismiss) { Text("Close") }
-        },
-    )
+        }
+    }
 }
 
 @OptIn(ExperimentalLayoutApi::class)

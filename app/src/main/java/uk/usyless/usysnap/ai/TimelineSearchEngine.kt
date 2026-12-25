@@ -39,6 +39,9 @@ data class TimelineSearchResult(
     val hits: List<ScoredTimelineHit> = emptyList(),
     val structuredAnswer: StructuredMindAnswer? = null,
     val statusNote: String? = null,
+    val contextTokensUsed: Int = 0,
+    val contextMaxTokens: Int = LiteRtModelManager.UNIFIED_MAX_TOKENS,
+    val contextLimitReached: Boolean = false,
 )
 
 @Serializable
@@ -387,7 +390,7 @@ class TimelineSearchEngine(
             },
         )
 
-        val (rawResponse, usedWarmKv) = try {
+        val genResult = try {
             modelManager.withGemmaLlm(
                 modelPath = gemmaPath,
                 preferredBackend = settings.gemmaBackend,
@@ -407,7 +410,7 @@ class TimelineSearchEngine(
                     temperature = 0.2,
                     forceReset = !canUseWarmKvFollowUp,
                 )
-                if (!canUseWarmKvFollowUp) {
+                if (!canUseWarmKvFollowUp && !res.abortedBeforeSend) {
                     modelManager.registerWarmChatItems(
                         effectiveSessionId,
                         citationIndexToItem.mapValues { it.value.id },
@@ -429,6 +432,22 @@ class TimelineSearchEngine(
             )
         }
 
+        if (genResult.abortedBeforeSend && genResult.contextLimitReached) {
+            return@withContext TimelineSearchResult(
+                query = query,
+                mode = ResolvedSearchMode.LLM_ANSWER,
+                temporalLabel = temporalHint.label,
+                usedSemanticSearch = usedSemantic,
+                hits = scoredHits.take(20),
+                structuredAnswer = null,
+                statusNote = "This chat reached the ${genResult.maxNumTokens}-token context limit. Start a new chat to continue.",
+                contextTokensUsed = genResult.tokenCount,
+                contextMaxTokens = genResult.maxNumTokens,
+                contextLimitReached = true,
+            )
+        }
+
+        val rawResponse = genResult.text
         val parsed = runCatching {
             val jsonText = LlmJsonExtractor.extractObject(rawResponse) ?: rawResponse
             json.decodeFromString<StructuredAnswerDto>(jsonText)
@@ -463,7 +482,10 @@ class TimelineSearchEngine(
             usedSemanticSearch = usedSemantic,
             hits = scoredHits.take(20),
             structuredAnswer = structured,
-            statusNote = if (usedWarmKv) "Follow-up answered via warm KV cache" else null,
+            statusNote = if (genResult.usedWarmKv) "Follow-up answered via warm KV cache" else null,
+            contextTokensUsed = genResult.tokenCount,
+            contextMaxTokens = genResult.maxNumTokens,
+            contextLimitReached = genResult.contextLimitReached,
         )
     }
 

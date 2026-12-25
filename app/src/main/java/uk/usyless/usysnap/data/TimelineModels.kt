@@ -177,4 +177,7 @@ data class ActiveChatSession(
     val turns: List<ChatTurn> = emptyList(),
     val isSaved: Boolean = false,
     val createdAtEpochMs: Long = System.currentTimeMillis(),
+    val contextTokensUsed: Int = 0,
+    val contextMaxTokens: Int = 3072,
+    val isContextFull: Boolean = false,
 )

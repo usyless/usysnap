@@ -48,12 +48,17 @@ import kotlin.math.roundToInt
 /**
  * Right-edge draggable fast scrollbar for the Mind Timeline that displays a floating
  * Material 3 Expressive date pill while dragging or fast-scrolling.
+ *
+ * Tracks per-item measured heights in pixels so thumb motion is 100% continuous and
+ * monotonic during normal scrolling—zero snapping or jitter when items of varying
+ * heights enter/leave the viewport.
  */
 @Composable
 fun TimelineFastScrollbar(
     listState: LazyListState,
     timelineStartIndex: Int,
     rowDateLabels: List<String>,
+    layoutResetKey: Any = Unit,
     modifier: Modifier = Modifier,
 ) {
     val canScroll by remember {
@@ -70,6 +75,9 @@ fun TimelineFastScrollbar(
     var recentlyActive by remember { mutableStateOf(false) }
     var lastHapticDate by remember { mutableStateOf<String?>(null) }
 
+    // Cache measured pixel heights per LazyColumn index (non-state map to avoid recomposition loops)
+    val measuredHeights = remember(layoutResetKey, rowDateLabels.size) { HashMap<Int, Int>() }
+
     val isScrolling = listState.isScrollInProgress
     LaunchedEffect(isScrolling, isDragging) {
         if (isScrolling || isDragging) {
@@ -80,19 +88,63 @@ fun TimelineFastScrollbar(
         }
     }
 
-    val scrollFraction by remember(timelineStartIndex, rowDateLabels.size) {
+    val scrollMetrics by remember(timelineStartIndex, rowDateLabels.size, layoutResetKey) {
         derivedStateOf {
             val layout = listState.layoutInfo
+            val visible = layout.visibleItemsInfo
             val totalItems = layout.totalItemsCount
-            val visibleCount = layout.visibleItemsInfo.size.coerceAtLeast(1)
-            val maxFirstIndex = (totalItems - visibleCount).coerceAtLeast(1)
-            val first = listState.firstVisibleItemIndex
-            val frac = (first.toFloat() / maxFirstIndex.toFloat()).coerceIn(0f, 1f)
-            frac
+            if (visible.isEmpty() || totalItems <= 1) {
+                return@derivedStateOf ScrollMetrics(0f, 1f, 240, 0)
+            }
+
+            for (info in visible) {
+                if (info.size > 0) {
+                    measuredHeights[info.index] = info.size
+                }
+            }
+
+            var measuredSum = 0L
+            for (h in measuredHeights.values) {
+                measuredSum += h
+            }
+            val measuredCount = measuredHeights.size.coerceAtLeast(1)
+            val avgHeight = (measuredSum / measuredCount).toInt().coerceAtLeast(1)
+
+            val spacing = layout.mainAxisItemSpacing
+            val viewportHeight = (layout.viewportEndOffset - layout.viewportStartOffset).coerceAtLeast(1)
+            val totalPadding = layout.beforeContentPadding + layout.afterContentPadding
+            val unmeasuredCount = (totalItems - measuredHeights.size).coerceAtLeast(0)
+
+            val estimatedTotalHeight = (
+                measuredSum +
+                    unmeasuredCount.toLong() * avgHeight.toLong() +
+                    spacing.toLong() * (totalItems - 1).coerceAtLeast(0).toLong() +
+                    totalPadding.toLong()
+                ).toFloat()
+            val maxScrollPx = (estimatedTotalHeight - viewportHeight.toFloat()).coerceAtLeast(1f)
+
+            val firstIdx = listState.firstVisibleItemIndex
+            val firstOffset = listState.firstVisibleItemScrollOffset
+            var scrolledPx = firstOffset.toFloat()
+            for (i in 0 until firstIdx) {
+                scrolledPx += (measuredHeights[i] ?: avgHeight) + spacing
+            }
+
+            val fraction = when {
+                !listState.canScrollBackward -> 0f
+                !listState.canScrollForward -> 1f
+                else -> (scrolledPx / maxScrollPx).coerceIn(0f, 1f)
+            }
+            ScrollMetrics(
+                fraction = fraction,
+                maxScrollPx = maxScrollPx,
+                avgHeight = avgHeight,
+                spacing = spacing,
+            )
         }
     }
 
-    val displayFraction = if (isDragging) dragFraction else scrollFraction
+    val displayFraction = if (isDragging) dragFraction else scrollMetrics.fraction
 
     val activeDateLabel by remember(timelineStartIndex, rowDateLabels, displayFraction, isDragging) {
         derivedStateOf {
@@ -151,11 +203,30 @@ fun TimelineFastScrollbar(
         fun jumpToPixelY(yPx: Float) {
             val frac = ((yPx - thumbHeightPx / 2f) / usableTrackPx).coerceIn(0f, 1f)
             dragFraction = frac
-            val targetRow = (frac * (rowDateLabels.size - 1)).roundToInt()
-                .coerceIn(0, rowDateLabels.lastIndex)
-            val targetLazyIndex = if (frac <= 0.005f) 0 else timelineStartIndex + targetRow
+            val totalItems = listState.layoutInfo.totalItemsCount
+            if (totalItems <= 0) return
+
+            if (frac <= 0.005f) {
+                coroutineScope.launch { listState.scrollToItem(0, 0) }
+                return
+            }
+
+            val metrics = scrollMetrics
+            val targetPx = frac * metrics.maxScrollPx
+            var acc = 0f
+            var targetIdx = 0
+            var targetOffset = 0
+            for (i in 0 until totalItems) {
+                val step = ((measuredHeights[i] ?: metrics.avgHeight) + metrics.spacing).toFloat()
+                if (acc + step > targetPx || i == totalItems - 1) {
+                    targetIdx = i
+                    targetOffset = (targetPx - acc).roundToInt().coerceAtLeast(0)
+                    break
+                }
+                acc += step
+            }
             coroutineScope.launch {
-                listState.scrollToItem(targetLazyIndex)
+                listState.scrollToItem(targetIdx, targetOffset)
             }
         }
 
@@ -190,13 +261,13 @@ fun TimelineFastScrollbar(
                 .align(Alignment.TopEnd)
                 .fillMaxHeight()
                 .width(28.dp)
-                .pointerInput(timelineStartIndex, rowDateLabels.size, usableTrackPx) {
+                .pointerInput(timelineStartIndex, rowDateLabels.size, usableTrackPx, layoutResetKey) {
                     detectTapGestures { offset ->
                         recentlyActive = true
                         jumpToPixelY(offset.y)
                     }
                 }
-                .pointerInput(timelineStartIndex, rowDateLabels.size, usableTrackPx) {
+                .pointerInput(timelineStartIndex, rowDateLabels.size, usableTrackPx, layoutResetKey) {
                     detectVerticalDragGestures(
                         onDragStart = { startOffset ->
                             isDragging = true
@@ -235,3 +306,10 @@ fun TimelineFastScrollbar(
         }
     }
 }
+
+private data class ScrollMetrics(
+    val fraction: Float,
+    val maxScrollPx: Float,
+    val avgHeight: Int,
+    val spacing: Int,
+)

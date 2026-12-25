@@ -271,6 +271,9 @@ class AiWorkerService : Service() {
                         )
                     },
                     statusNote = result.statusNote,
+                    contextTokensUsed = result.contextTokensUsed,
+                    contextMaxTokens = result.contextMaxTokens,
+                    contextLimitReached = result.contextLimitReached,
                 )
                 sendToMessenger(
                     target = replyTo ?: activeReplyTo,

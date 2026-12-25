@@ -353,6 +353,9 @@ class AiWorkerClient(
             hits = hits,
             structuredAnswer = structured,
             statusNote = wire.statusNote,
+            contextTokensUsed = wire.contextTokensUsed,
+            contextMaxTokens = wire.contextMaxTokens,
+            contextLimitReached = wire.contextLimitReached,
         )
     }
 

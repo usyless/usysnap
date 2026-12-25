@@ -183,6 +183,9 @@ data class SearchResultPayload(
     val hits: List<SearchHitWire> = emptyList(),
     val structuredAnswer: StructuredAnswerWire? = null,
     val statusNote: String? = null,
+    val contextTokensUsed: Int = 0,
+    val contextMaxTokens: Int = LiteRtModelManager.UNIFIED_MAX_TOKENS,
+    val contextLimitReached: Boolean = false,
 )
 
 @Serializable

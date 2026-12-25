@@ -60,6 +60,7 @@ data class SearchUiState(
     val isSearching: Boolean = false,
     val isCancelling: Boolean = false,
     val progressMessage: String = "",
+    val pendingUserQuery: String? = null,
     val result: TimelineSearchResult? = null,
     val textFilterMatchIds: Set<String>? = null,
 )
@@ -574,6 +575,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         val existingSession = if (continueActiveChat) _activeChat.value else null
+        if (existingSession?.isContextFull == true) {
+            _messages.tryEmit("This chat reached the context limit. Start a new chat to continue.")
+            return
+        }
         val sessionId = existingSession?.id ?: UUID.randomUUID().toString()
         val priorTurns = existingSession?.turns?.map { turn ->
             ChatTurnContextWire(
@@ -589,6 +594,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             isSearching = true,
             isCancelling = false,
             progressMessage = if (continueActiveChat) "Preparing follow-up…" else "Preparing query…",
+            pendingUserQuery = if (continueActiveChat) query else null,
             textFilterMatchIds = null,
         )
 
@@ -608,7 +614,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
 
                 val structured = result.structuredAnswer
-                if (structured != null) {
+                if (result.contextLimitReached && structured == null && existingSession != null) {
+                    _activeChat.value = existingSession.copy(
+                        contextTokensUsed = result.contextTokensUsed.coerceAtLeast(existingSession.contextTokensUsed),
+                        contextMaxTokens = result.contextMaxTokens,
+                        isContextFull = true,
+                    )
+                    _searchState.value = _searchState.value.copy(
+                        isSearching = false,
+                        isCancelling = false,
+                        progressMessage = "",
+                        pendingUserQuery = null,
+                        result = result,
+                    )
+                    _messages.tryEmit(
+                        result.statusNote
+                            ?: "This chat reached the context limit. Start a new chat to continue.",
+                    )
+                } else if (structured != null) {
                     val now = System.currentTimeMillis()
                     val newTurn = ChatTurn(
                         id = UUID.randomUUID().toString(),
@@ -624,7 +647,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         statusNote = result.statusNote,
                     )
                     val updatedSession = if (existingSession != null) {
-                        existingSession.copy(turns = existingSession.turns + newTurn)
+                        existingSession.copy(
+                            turns = existingSession.turns + newTurn,
+                            contextTokensUsed = result.contextTokensUsed,
+                            contextMaxTokens = result.contextMaxTokens,
+                            isContextFull = result.contextLimitReached,
+                        )
                     } else {
                         ActiveChatSession(
                             id = sessionId,
@@ -632,6 +660,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             turns = listOf(newTurn),
                             isSaved = false,
                             createdAtEpochMs = now,
+                            contextTokensUsed = result.contextTokensUsed,
+                            contextMaxTokens = result.contextMaxTokens,
+                            isContextFull = result.contextLimitReached,
                         )
                     }
                     _activeChat.value = updatedSession
@@ -651,6 +682,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         isSearching = false,
                         isCancelling = false,
                         progressMessage = "",
+                        pendingUserQuery = null,
                         result = result,
                     )
                 } else {
@@ -661,6 +693,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         isSearching = false,
                         isCancelling = false,
                         progressMessage = "",
+                        pendingUserQuery = null,
                         result = result,
                     )
                 }
@@ -669,6 +702,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     isSearching = false,
                     isCancelling = false,
                     progressMessage = "",
+                    pendingUserQuery = null,
                 )
                 _messages.tryEmit("Query cancelled. Models unloaded.")
             } catch (t: Throwable) {
@@ -677,6 +711,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     isSearching = false,
                     isCancelling = false,
                     progressMessage = "",
+                    pendingUserQuery = null,
                 )
                 if (wasCancelling) {
                     _messages.tryEmit("Query cancelled. Models unloaded.")

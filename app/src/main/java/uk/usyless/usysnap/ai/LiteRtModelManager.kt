@@ -2,6 +2,7 @@ package uk.usyless.usysnap.ai
 
 import android.content.Context
 import android.util.Log
+import uk.usyless.usysnap.BuildConfig
 import com.google.ai.edge.litertlm.Backend
 import com.google.ai.edge.litertlm.BackendType
 import com.google.ai.edge.litertlm.Content
@@ -84,6 +85,7 @@ class LiteRtModelManager(private val context: Context) {
 
     @OptIn(ExperimentalApi::class)
     private fun enableBenchmarkFlag() {
+        if (!BuildConfig.DEBUG) return
         try {
             ExperimentalFlags.enableBenchmark = true
         } catch (_: Throwable) {}
@@ -525,6 +527,8 @@ class LiteRtModelManager(private val context: Context) {
         const val DEFAULT_TEXT_MAX_TOKENS = UNIFIED_MAX_TOKENS
         const val CHAT_MAX_TOKENS = UNIFIED_MAX_TOKENS
         const val MULTIMODAL_MAX_TOKENS = UNIFIED_MAX_TOKENS
+        /** Reserve enough headroom for a follow-up question + structured JSON answer before flagging context full. */
+        const val CHAT_CONTEXT_RESERVE_TOKENS = 576
 
         /**
          * Chooses the best supported vision token budget from the model's compiled signatures
@@ -549,6 +553,15 @@ class LiteRtModelManager(private val context: Context) {
         }
     }
 }
+
+data class ChatGenerationResult(
+    val text: String,
+    val usedWarmKv: Boolean,
+    val tokenCount: Int,
+    val maxNumTokens: Int,
+    val contextLimitReached: Boolean,
+    val abortedBeforeSend: Boolean,
+)
 
 class GemmaSessionRunner(
     private val engine: Engine,
@@ -648,8 +661,9 @@ class GemmaSessionRunner(
 
     /**
      * Generates a response inside a persistent KV-cached [Conversation] keyed by [sessionId].
-     * Reuses the warm KV cache for follow-up turns until context headroom runs low, avoiding
-     * re-prefilling earlier turns and timeline snippets.
+     * Reuses the warm KV cache for follow-up turns; when context approaches [maxNumTokens],
+     * flags [ChatGenerationResult.contextLimitReached] so the UI prompts the user to start a new chat
+     * instead of silently dropping earlier turns.
      */
     fun generateInChatSession(
         sessionId: String,
@@ -658,12 +672,26 @@ class GemmaSessionRunner(
         maxOutputTokens: Int = 448,
         temperature: Double = 0.2,
         forceReset: Boolean = false,
-    ): Pair<String, Boolean> {
+    ): ChatGenerationResult {
         val existing = if (!forceReset) getWarmConversation(sessionId) else null
-        val canReuse = existing != null && runCatching {
-            existing.isAlive && existing.getTokenCount() < (maxNumTokens - maxOutputTokens - 192)
-        }.getOrDefault(false)
+        val safeCeiling = (maxNumTokens - LiteRtModelManager.CHAT_CONTEXT_RESERVE_TOKENS).coerceAtLeast(512)
 
+        if (existing != null && existing.isAlive) {
+            val currentTokens = runCatching { existing.getTokenCount() }.getOrDefault(0)
+            val estPromptTokens = (prompt.length / 4).coerceAtLeast(1)
+            if (currentTokens + estPromptTokens >= maxNumTokens - maxOutputTokens) {
+                return ChatGenerationResult(
+                    text = "",
+                    usedWarmKv = true,
+                    tokenCount = currentTokens,
+                    maxNumTokens = maxNumTokens,
+                    contextLimitReached = true,
+                    abortedBeforeSend = true,
+                )
+            }
+        }
+
+        val canReuse = existing != null && existing.isAlive
         val conversation = if (canReuse) {
             existing
         } else {
@@ -683,8 +711,29 @@ class GemmaSessionRunner(
         return try {
             val response = conversation.sendMessage(prompt)
             logBenchmark(if (canReuse) "chat_followup_kv" else "chat_fresh", conversation)
-            response.extractPlainText().trim() to canReuse
+            val postTokens = runCatching { conversation.getTokenCount() }.getOrDefault(0)
+            ChatGenerationResult(
+                text = response.extractPlainText().trim(),
+                usedWarmKv = canReuse,
+                tokenCount = postTokens,
+                maxNumTokens = maxNumTokens,
+                contextLimitReached = postTokens >= safeCeiling,
+                abortedBeforeSend = false,
+            )
         } catch (t: Throwable) {
+            val msg = t.message.orEmpty().lowercase()
+            if (msg.contains("max_num_tokens") || msg.contains("context") || msg.contains("token limit") || msg.contains("kv cache")) {
+                val postTokens = runCatching { conversation.getTokenCount() }.getOrDefault(maxNumTokens)
+                clearWarmConversation()
+                return ChatGenerationResult(
+                    text = "",
+                    usedWarmKv = canReuse,
+                    tokenCount = postTokens,
+                    maxNumTokens = maxNumTokens,
+                    contextLimitReached = true,
+                    abortedBeforeSend = true,
+                )
+            }
             // Reset warm conversation if cancelled or errored so KV state is never half-written
             clearWarmConversation()
             throw t
@@ -695,6 +744,7 @@ class GemmaSessionRunner(
 
     @OptIn(ExperimentalApi::class)
     private fun logBenchmark(label: String, conversation: Conversation) {
+        if (!BuildConfig.DEBUG) return
         try {
             val b = conversation.getBenchmarkInfo()
             Log.i(
