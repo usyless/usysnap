@@ -7,6 +7,7 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.lifecycle.Lifecycle
@@ -15,6 +16,8 @@ import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.launch
 import uk.usyless.usysnap.ai.ModelSlot
 import uk.usyless.usysnap.ui.theme.UsySnapTheme
+import java.time.LocalDateTime
+import java.time.format.DateTimeFormatter
 
 class MainActivity : ComponentActivity() {
 
@@ -45,6 +48,30 @@ class MainActivity : ComponentActivity() {
         ActivityResultContracts.StartIntentSenderForResult(),
     ) { result ->
         viewModel.onTrashRequestResult(result.resultCode == Activity.RESULT_OK)
+    }
+
+    private val photoPickerLauncher = registerForActivityResult(
+        ActivityResultContracts.PickMultipleVisualMedia(),
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            viewModel.importGalleryPhotos(uris)
+        }
+    }
+
+    private val exportBackupLauncher = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("application/zip"),
+    ) { uri ->
+        if (uri != null) {
+            viewModel.exportAllData(uri)
+        }
+    }
+
+    private val importBackupLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null) {
+            viewModel.importAllData(uri)
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -82,6 +109,18 @@ class MainActivity : ComponentActivity() {
                         pendingModelSlot = slot
                         modelPickerLauncher.launch(arrayOf("*/*"))
                     },
+                    onPickGalleryPhotos = {
+                        photoPickerLauncher.launch(
+                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+                        )
+                    },
+                    onExportBackup = {
+                        val stamp = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd-HHmm"))
+                        exportBackupLauncher.launch("UsySnap-Backup-$stamp.zip")
+                    },
+                    onImportBackup = {
+                        importBackupLauncher.launch(arrayOf("application/zip", "application/octet-stream", "*/*"))
+                    },
                     onRequestTrashScreenshots = { items ->
                         val request = viewModel.prepareTrashScreenshotsRequest(items)
                         if (request != null) {
@@ -112,9 +151,14 @@ class MainActivity : ComponentActivity() {
             intent.removeExtra(EXTRA_START_LISTENER)
             viewModel.startListener()
         }
+        if (intent?.getBooleanExtra(EXTRA_OPEN_TIMELINE, false) == true) {
+            intent.removeExtra(EXTRA_OPEN_TIMELINE)
+            viewModel.requestOpenTimelineTab()
+        }
     }
 
     companion object {
         const val EXTRA_START_LISTENER = "uk.usyless.usysnap.extra.START_LISTENER"
+        const val EXTRA_OPEN_TIMELINE = "uk.usyless.usysnap.extra.OPEN_TIMELINE"
     }
 }

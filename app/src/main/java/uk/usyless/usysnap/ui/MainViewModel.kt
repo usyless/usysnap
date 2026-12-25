@@ -65,6 +65,12 @@ data class ModelImportState(
         get() = if (totalBytes > 0L) (copiedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f) else 0f
 }
 
+data class BackupTransferState(
+    val isRunning: Boolean = false,
+    val isExporting: Boolean = false,
+    val statusText: String = "",
+)
+
 class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val app = application as UsySnapApp
@@ -106,6 +112,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _modelImportState = MutableStateFlow(ModelImportState())
     val modelImportState: StateFlow<ModelImportState> = _modelImportState.asStateFlow()
+
+    private val _backupTransferState = MutableStateFlow(BackupTransferState())
+    val backupTransferState: StateFlow<BackupTransferState> = _backupTransferState.asStateFlow()
+
+    private val _openTimelineEvents = kotlinx.coroutines.flow.MutableSharedFlow<Unit>(extraBufferCapacity = 2)
+    val openTimelineEvents: SharedFlow<Unit> = _openTimelineEvents
 
     private val _gemmaModelInfo = MutableStateFlow<InspectedModelInfo?>(null)
     val gemmaModelInfo: StateFlow<InspectedModelInfo?> = _gemmaModelInfo.asStateFlow()
@@ -152,6 +164,114 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun modelsDirectoryHint(): String = container.modelStorageManager.externalModelsPathHint()
 
     fun thumbFileFor(item: TimelineItem): File? = coordinator.thumbFileFor(item)
+
+    fun localImageFileFor(item: TimelineItem): File? = coordinator.localImageFileFor(item)
+
+    fun requestOpenTimelineTab() {
+        _openTimelineEvents.tryEmit(Unit)
+    }
+
+    fun importGalleryPhotos(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        viewModelScope.launch {
+            val imported = container.timelineRepository.addImportedPhotos(uris)
+            if (imported.isEmpty()) {
+                coordinator.showMessage("Could not import selected photo(s).")
+            } else if (imported.size == 1) {
+                coordinator.showMessage("Photo added to Timeline")
+            } else {
+                coordinator.showMessage("Added ${imported.size} photos to Timeline")
+            }
+        }
+    }
+
+    fun addTextNote(title: String?, body: String) {
+        if (body.isBlank()) return
+        viewModelScope.launch {
+            val added = container.timelineRepository.addTextNote(title, body)
+            if (added != null) {
+                coordinator.showMessage("Note added to Timeline")
+            }
+        }
+    }
+
+    // --- Global Data Backup Export / Import ---
+
+    fun exportAllData(destinationUri: Uri) {
+        if (_backupTransferState.value.isRunning) {
+            coordinator.showMessage("A backup operation is already running.")
+            return
+        }
+        viewModelScope.launch {
+            _backupTransferState.value = BackupTransferState(
+                isRunning = true,
+                isExporting = true,
+                statusText = "Starting export…",
+            )
+            runCatching {
+                container.dataBackupManager.exportToUri(destinationUri) { progress ->
+                    _backupTransferState.value = _backupTransferState.value.copy(statusText = progress)
+                }
+            }.onSuccess { summary ->
+                _backupTransferState.value = BackupTransferState()
+                coordinator.showMessage(
+                    "Exported ${summary.itemCount} items, ${summary.mediaFileCount} media files, ${summary.savedChatCount} chats.",
+                )
+            }.onFailure { err ->
+                _backupTransferState.value = BackupTransferState()
+                coordinator.showMessage("Export failed: ${err.message ?: err.javaClass.simpleName}")
+            }
+        }
+    }
+
+    fun importAllData(sourceUri: Uri) {
+        if (_backupTransferState.value.isRunning) {
+            coordinator.showMessage("A backup operation is already running.")
+            return
+        }
+        if (indexingState.value.isRunning || searchState.value.isSearching || recordingState.value.isRecording) {
+            coordinator.showMessage("Stop active recording, indexing, or search before importing a backup.")
+            return
+        }
+        viewModelScope.launch {
+            _backupTransferState.value = BackupTransferState(
+                isRunning = true,
+                isExporting = false,
+                statusText = "Preparing restore…",
+            )
+            container.audioPlayer.stop()
+            container.aiWorkerClient.shutdownWorkerNow()
+            runCatching {
+                container.dataBackupManager.importFromUri(sourceUri) { progress ->
+                    _backupTransferState.value = _backupTransferState.value.copy(statusText = progress)
+                }
+            }.onSuccess { summary ->
+                _backupTransferState.value = BackupTransferState()
+                coordinator.resetSearchForModelChange()
+                refreshSystemState()
+                coordinator.showMessage(
+                    "Restored ${summary.itemCount} items, ${summary.savedChatCount} chats, and settings.",
+                )
+            }.onFailure { err ->
+                _backupTransferState.value = BackupTransferState()
+                coordinator.showMessage("Import failed: ${err.message ?: err.javaClass.simpleName}")
+            }
+        }
+    }
+
+    // --- Indexing Reminder Settings ---
+
+    fun setIndexingReminderEnabled(enabled: Boolean) {
+        viewModelScope.launch { container.settingsRepository.setIndexingReminderEnabled(enabled) }
+    }
+
+    fun setIndexingReminderIntervalHours(hours: Int) {
+        viewModelScope.launch { container.settingsRepository.setIndexingReminderIntervalHours(hours) }
+    }
+
+    fun setIndexingReminderWindow(startHour: Int, endHour: Int) {
+        viewModelScope.launch { container.settingsRepository.setIndexingReminderWindow(startHour, endHour) }
+    }
 
     fun refreshSystemState() {
         refreshTick.value += 1

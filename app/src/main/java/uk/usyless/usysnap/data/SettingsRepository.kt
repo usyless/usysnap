@@ -41,6 +41,10 @@ class SettingsRepository(private val context: Context) {
         val EMBEDDING_BACKEND = stringPreferencesKey("embedding_backend")
         val TRANSCRIPTION_LANGUAGE = stringPreferencesKey("transcription_language")
         val DELETE_ORIGINAL_MODEL_AFTER_IMPORT = booleanPreferencesKey("delete_original_model_after_import")
+        val INDEXING_REMINDER_ENABLED = booleanPreferencesKey("indexing_reminder_enabled")
+        val INDEXING_REMINDER_INTERVAL_HOURS = intPreferencesKey("indexing_reminder_interval_hours")
+        val INDEXING_REMINDER_START_HOUR = intPreferencesKey("indexing_reminder_start_hour")
+        val INDEXING_REMINDER_END_HOUR = intPreferencesKey("indexing_reminder_end_hour")
     }
 
     val settingsFlow: Flow<AppSettings> = context.settingsDataStore.data.map { prefs ->
@@ -80,6 +84,10 @@ class SettingsRepository(private val context: Context) {
                 ?: AcceleratorBackend.GPU,
             transcriptionLanguage = prefs[Keys.TRANSCRIPTION_LANGUAGE]?.takeIf { it.isNotBlank() } ?: "English",
             deleteOriginalModelAfterImport = prefs[Keys.DELETE_ORIGINAL_MODEL_AFTER_IMPORT] ?: false,
+            indexingReminderEnabled = prefs[Keys.INDEXING_REMINDER_ENABLED] ?: true,
+            indexingReminderIntervalHours = (prefs[Keys.INDEXING_REMINDER_INTERVAL_HOURS] ?: 4).coerceIn(1, 24),
+            indexingReminderStartHour = (prefs[Keys.INDEXING_REMINDER_START_HOUR] ?: 12).coerceIn(0, 23),
+            indexingReminderEndHour = (prefs[Keys.INDEXING_REMINDER_END_HOUR] ?: 0).coerceIn(0, 23),
         )
     }
 
@@ -186,5 +194,60 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setDeleteOriginalModelAfterImport(enabled: Boolean) {
         context.settingsDataStore.edit { it[Keys.DELETE_ORIGINAL_MODEL_AFTER_IMPORT] = enabled }
+    }
+
+    suspend fun setIndexingReminderEnabled(enabled: Boolean) {
+        context.settingsDataStore.edit { it[Keys.INDEXING_REMINDER_ENABLED] = enabled }
+    }
+
+    suspend fun setIndexingReminderIntervalHours(hours: Int) {
+        context.settingsDataStore.edit { it[Keys.INDEXING_REMINDER_INTERVAL_HOURS] = hours.coerceIn(1, 24) }
+    }
+
+    suspend fun setIndexingReminderWindow(startHour: Int, endHour: Int) {
+        context.settingsDataStore.edit {
+            it[Keys.INDEXING_REMINDER_START_HOUR] = startHour.coerceIn(0, 23)
+            it[Keys.INDEXING_REMINDER_END_HOUR] = endHour.coerceIn(0, 23)
+        }
+    }
+
+    suspend fun applyRestoredSettings(restored: AppSettings) {
+        context.settingsDataStore.edit { prefs ->
+            prefs[Keys.AUDIO_SOURCE] = restored.audioSource.name
+            prefs[Keys.SAMPLE_RATE] = restored.sampleRate.name
+            prefs[Keys.ENCODING] = restored.encoding.name
+            prefs[Keys.CHANNEL_MODE] = restored.channelMode.name
+            if (restored.preferredInputDeviceId == null) {
+                prefs.remove(Keys.PREFERRED_INPUT_DEVICE_ID)
+            } else {
+                prefs[Keys.PREFERRED_INPUT_DEVICE_ID] = restored.preferredInputDeviceId
+            }
+            prefs[Keys.HOLD_THRESHOLD_MS] = restored.holdThresholdMs.coerceIn(150L, 600L)
+            prefs[Keys.MULTI_PRESS_WINDOW_MS] = restored.multiPressWindowMs.coerceIn(200L, 450L)
+            prefs[Keys.HAPTICS_ENABLED] = restored.hapticsEnabled
+            prefs[Keys.RECORDING_POPUP_ENABLED] = restored.recordingPopupEnabled
+            prefs[Keys.POPUP_VERTICAL_OFFSET_DP] = restored.popupVerticalOffsetDp.coerceIn(-48, 48)
+            prefs[Keys.NATIVE_KEY_OFF_CONFIRMED] = restored.nativeKeyOffConfirmed
+            prefs[Keys.BATTERY_STEP_SKIPPED] = restored.batteryStepSkipped
+            prefs[Keys.GEMMA_BACKEND] = restored.gemmaBackend.name
+            prefs[Keys.EMBEDDING_BACKEND] = restored.embeddingBackend.name
+            prefs[Keys.TRANSCRIPTION_LANGUAGE] = restored.transcriptionLanguage.trim().ifEmpty { "English" }
+            prefs[Keys.DELETE_ORIGINAL_MODEL_AFTER_IMPORT] = restored.deleteOriginalModelAfterImport
+            prefs[Keys.INDEXING_REMINDER_ENABLED] = restored.indexingReminderEnabled
+            prefs[Keys.INDEXING_REMINDER_INTERVAL_HOURS] = restored.indexingReminderIntervalHours.coerceIn(1, 24)
+            prefs[Keys.INDEXING_REMINDER_START_HOUR] = restored.indexingReminderStartHour.coerceIn(0, 23)
+            prefs[Keys.INDEXING_REMINDER_END_HOUR] = restored.indexingReminderEndHour.coerceIn(0, 23)
+            // Keep existing local model paths if present, or restore if the exported paths exist on disk
+            if (!restored.gemmaModelPath.isNullOrBlank() && java.io.File(restored.gemmaModelPath).exists()) {
+                prefs[Keys.GEMMA_MODEL_PATH] = restored.gemmaModelPath
+                prefs[Keys.GEMMA_MODEL_NAME] = restored.gemmaModelName ?: restored.gemmaModelPath.substringAfterLast('/')
+                prefs[Keys.GEMMA_MODEL_SIGNATURE] = restored.gemmaModelSignature.orEmpty()
+            }
+            if (!restored.embeddingModelPath.isNullOrBlank() && java.io.File(restored.embeddingModelPath).exists()) {
+                prefs[Keys.EMBEDDING_MODEL_PATH] = restored.embeddingModelPath
+                prefs[Keys.EMBEDDING_MODEL_NAME] = restored.embeddingModelName ?: restored.embeddingModelPath.substringAfterLast('/')
+                prefs[Keys.EMBEDDING_MODEL_SIGNATURE] = restored.embeddingModelSignature.orEmpty()
+            }
+        }
     }
 }

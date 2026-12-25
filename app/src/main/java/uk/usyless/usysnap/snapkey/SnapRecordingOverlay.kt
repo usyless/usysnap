@@ -30,11 +30,12 @@ import kotlin.math.sin
  * physical left-edge Snap Key using [WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY]
  * (zero extra permissions — no SYSTEM_ALERT_WINDOW needed).
  *
- * Physical calibration for OPPO Find X9 Pro:
- * - Measured phone height: 1060 px; Snap Key top: 217 px; Snap Key height: 53 px
- *   -> center at 243.5 / 1060 = 22.97% of phone body.
- * - Accounting for symmetrical 1.15 mm display bezels + ~0.85 mm frame (~1.24% top/bottom):
- *   active screen vertical center = (0.2297 - 0.0124) / (1 - 2 * 0.0124) ≈ 22.3% from screen top.
+ * Physical calibration for OPPO Find X9 Pro (verified by close-up hardware measurement at 476 dpi):
+ * - At 0.223f + 1.0 dp offset with a 40 dp visible pill (447 photo-px), the physical Snap Key
+ *   spanned 507 photo-px (+35 px top gap, +25 px bottom gap):
+ *   -> true Snap Key height = 40 * (507 / 447) ≈ 45.4 dp -> visible pill height set to 45.5 dp
+ *      (53.5 dp window with 4 dp top/bottom shadow padding) to span the full physical button.
+ *   -> true Snap Key vertical center = 0.223f + 0.55 dp / 931.8 dp ≈ 0.2236f from screen top.
  */
 class SnapRecordingOverlay(private val context: Context) {
 
@@ -245,10 +246,10 @@ class SnapRecordingOverlay(private val context: Context) {
     companion object {
         /**
          * Center of the physical Snap Key on the OPPO Find X9 Pro expressed as a fraction
-         * of the active display height (measured: 217px start, 53px height on 1060px body,
-         * adjusted for symmetrical 1.15mm bezels + frame).
+         * of the active display height (verified by direct photo measurement of the popup
+         * against the physical 507-px Snap Key span).
          */
-        const val SNAP_KEY_CENTER_SCREEN_FRACTION = 0.223f
+        const val SNAP_KEY_CENTER_SCREEN_FRACTION = 0.2236f
     }
 }
 
@@ -272,8 +273,10 @@ private class RecordingPillView(
     private fun dp(value: Float): Float =
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, value, resources.displayMetrics)
 
-    val pillWidthPx: Int = dp(138f).roundToInt()
-    val pillHeightPx: Int = dp(48f).roundToInt()
+    val pillWidthPx: Int = dp(144f).roundToInt()
+    // 45.5 dp visible pill + 4 dp top/bottom shadow padding = 53.5 dp window height
+    // Matches the full physical height of the OPPO Find X9 Pro Snap Key (~45.4 dp)
+    val pillHeightPx: Int = dp(53.5f).roundToInt()
 
     private val isDarkTheme: Boolean
         get() = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
@@ -339,7 +342,7 @@ private class RecordingPillView(
         barPaint.color = barColor
 
         textPaint.color = textColor
-        textPaint.textSize = dp(13f)
+        textPaint.textSize = dp(13.5f)
         textPaint.typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
         textPaint.fontFeatureSettings = "tnum"
 

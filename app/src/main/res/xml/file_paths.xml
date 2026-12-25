@@ -4,6 +4,9 @@
         name="recordings"
         path="recordings/" />
     <files-path
+        name="photos"
+        path="photos/" />
+    <files-path
         name="thumbs"
         path="thumbs/" />
 </paths>

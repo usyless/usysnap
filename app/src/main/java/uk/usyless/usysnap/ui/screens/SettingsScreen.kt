@@ -5,6 +5,8 @@ import android.content.ClipboardManager
 import android.content.Intent
 import android.net.Uri
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -66,7 +68,9 @@ import uk.usyless.usysnap.data.AudioSourceOption
 import uk.usyless.usysnap.data.ChannelModeOption
 import uk.usyless.usysnap.data.SampleRateOption
 import uk.usyless.usysnap.snapkey.SnapKeyLogParser
+import uk.usyless.usysnap.system.IndexingReminderScheduler
 import uk.usyless.usysnap.system.SetupStatus
+import uk.usyless.usysnap.ui.BackupTransferState
 import uk.usyless.usysnap.ui.ModelImportState
 import java.io.File
 import kotlin.math.roundToInt
@@ -81,6 +85,7 @@ fun SettingsScreen(
     gemmaModelInfo: InspectedModelInfo?,
     embeddingModelInfo: InspectedModelInfo?,
     modelImportState: ModelImportState,
+    backupTransferState: BackupTransferState,
     availableModelFiles: List<File>,
     modelsDirectoryHint: String,
     onPickModelFile: (ModelSlot) -> Unit,
@@ -92,6 +97,11 @@ fun SettingsScreen(
     onChangeTranscriptionLanguage: (String) -> Unit,
     onToggleDeleteOriginalAfterImport: (Boolean) -> Unit,
     onPurgeAiIndex: () -> Unit,
+    onToggleIndexingReminder: (Boolean) -> Unit,
+    onSelectReminderInterval: (Int) -> Unit,
+    onSelectReminderWindow: (Int, Int) -> Unit,
+    onExportBackup: () -> Unit,
+    onImportBackup: () -> Unit,
     onSelectAudioSource: (AudioSourceOption) -> Unit,
     onSelectSampleRate: (SampleRateOption) -> Unit,
     onSelectEncoding: (AudioEncodingOption) -> Unit,
@@ -109,6 +119,8 @@ fun SettingsScreen(
     val context = LocalContext.current
     var scanSlotDialog by remember { mutableStateOf<ModelSlot?>(null) }
     var confirmPurgeDialog by remember { mutableStateOf(false) }
+    var confirmImportBackupDialog by remember { mutableStateOf(false) }
+    var pickingHourTarget by remember { mutableStateOf<String?>(null) } // "start" or "end"
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -333,6 +345,192 @@ fun SettingsScreen(
                     ) {
                         OutlinedButton(onClick = { confirmPurgeDialog = true }) {
                             Text("Purge AI Index & Suggestions", color = MaterialTheme.colorScheme.error)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Periodic Indexing Reminder Notifications (with Hourly Gate)
+        item {
+            Card(
+                shape = RoundedCornerShape(24.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier.padding(18.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onToggleIndexingReminder(!settings.indexingReminderEnabled) },
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 12.dp),
+                        ) {
+                            Text(
+                                text = "Indexing Reminder Notifications",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold,
+                            )
+                            Text(
+                                text = "Reminds you periodically when unindexed captures are waiting. Skips re-sending if an unread reminder is still in your notification shade.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Switch(
+                            checked = settings.indexingReminderEnabled,
+                            onCheckedChange = onToggleIndexingReminder,
+                        )
+                    }
+
+                    if (settings.indexingReminderEnabled) {
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+
+                        Text(
+                            text = "Check Interval",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            listOf(2, 4, 6, 8).forEach { hours ->
+                                FilterChip(
+                                    selected = settings.indexingReminderIntervalHours == hours,
+                                    onClick = { onSelectReminderInterval(hours) },
+                                    label = { Text(if (hours == 4) "Every 4h (Default)" else "Every ${hours}h") },
+                                )
+                            }
+                        }
+
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+
+                        val startLabel = IndexingReminderScheduler.formatHourLabel(settings.indexingReminderStartHour)
+                        val endLabel = IndexingReminderScheduler.formatHourLabel(settings.indexingReminderEndHour)
+                        Text(
+                            text = "Allowed Hours Gate",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                        Text(
+                            text = if (settings.indexingReminderStartHour == settings.indexingReminderEndHour) {
+                                "Allowed 24 hours a day (no quiet hours)."
+                            } else {
+                                "Only send indexing reminders between $startLabel and $endLabel."
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            FilledTonalButton(
+                                onClick = { pickingHourTarget = "start" },
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Text("From: $startLabel")
+                            }
+                            FilledTonalButton(
+                                onClick = { pickingHourTarget = "end" },
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Text("To: $endLabel")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Global Data Export & Import Backup Card
+        item {
+            Card(
+                shape = RoundedCornerShape(24.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier.padding(18.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            text = "Global Data Export & Import",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        Text(
+                            text = "Exports all timeline items, voice recordings, imported photos, screenshots, AI transcripts/embeddings, saved chats, and settings into a single offline .zip archive (excludes multi-GB .litertlm model files).",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+
+                    if (backupTransferState.isRunning) {
+                        Surface(
+                            shape = RoundedCornerShape(16.dp),
+                            color = MaterialTheme.colorScheme.primaryContainer,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Text(
+                                    text = backupTransferState.statusText.ifBlank {
+                                        if (backupTransferState.isExporting) "Exporting backup…" else "Importing backup…"
+                                    },
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                LinearProgressIndicator(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(8.dp)),
+                                )
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        FilledTonalButton(
+                            onClick = onExportBackup,
+                            enabled = !backupTransferState.isRunning,
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_upload),
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Export .zip")
+                        }
+                        OutlinedButton(
+                            onClick = { confirmImportBackupDialog = true },
+                            enabled = !backupTransferState.isRunning,
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_download),
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Import .zip")
                         }
                     }
                 }
@@ -714,7 +912,7 @@ fun SettingsScreen(
                         Column(modifier = Modifier.weight(1f)) {
                             Text("Snap Key Edge Popup", style = MaterialTheme.typography.titleSmall)
                             Text(
-                                "Shows a live recording animation docked to the left bezel right next to the Find X9 Pro Snap Key (22.3% from top).",
+                                "Shows a full-height live recording animation docked to the left bezel right next to the Find X9 Pro Snap Key (22.36% from top).",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -940,7 +1138,7 @@ fun SettingsScreen(
             onDismissRequest = { confirmPurgeDialog = false },
             title = { Text("Purge all AI index data?") },
             text = {
-                Text("This clears all transcripts, screenshot OCR text, embeddings, and Mind Space suggestions so they can be cleanly recreated. Your audio files and screenshots are NOT deleted.")
+                Text("This clears all transcripts, screenshot/photo OCR text, summaries, embeddings, and Mind Space suggestions so they can be cleanly recreated. Your audio files, screenshots, imported photos, and text notes are NOT deleted.")
             },
             confirmButton = {
                 TextButton(
@@ -954,6 +1152,63 @@ fun SettingsScreen(
             },
             dismissButton = {
                 TextButton(onClick = { confirmPurgeDialog = false }) { Text("Cancel") }
+            },
+        )
+    }
+
+    if (confirmImportBackupDialog) {
+        AlertDialog(
+            onDismissRequest = { confirmImportBackupDialog = false },
+            title = { Text("Import global backup?") },
+            text = {
+                Text("Importing a .zip archive will replace your current Timeline entries, voice recordings, imported photos, embeddings, saved chats, and settings with the contents of the backup.")
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        confirmImportBackupDialog = false
+                        onImportBackup()
+                    },
+                ) {
+                    Text("Choose Backup .zip")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmImportBackupDialog = false }) { Text("Cancel") }
+            },
+        )
+    }
+
+    pickingHourTarget?.let { target ->
+        val isStart = target == "start"
+        val selectedHour = if (isStart) settings.indexingReminderStartHour else settings.indexingReminderEndHour
+        AlertDialog(
+            onDismissRequest = { pickingHourTarget = null },
+            title = { Text(if (isStart) "Reminder Window Start" else "Reminder Window End") },
+            text = {
+                FlowRow(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    (0..23).forEach { hour ->
+                        FilterChip(
+                            selected = hour == selectedHour,
+                            onClick = {
+                                if (isStart) {
+                                    onSelectReminderWindow(hour, settings.indexingReminderEndHour)
+                                } else {
+                                    onSelectReminderWindow(settings.indexingReminderStartHour, hour)
+                                }
+                                pickingHourTarget = null
+                            },
+                            label = { Text(IndexingReminderScheduler.formatHourLabel(hour)) },
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { pickingHourTarget = null }) { Text("Close") }
             },
         )
     }

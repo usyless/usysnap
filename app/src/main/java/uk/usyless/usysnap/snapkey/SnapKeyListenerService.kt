@@ -464,6 +464,7 @@ class SnapKeyListenerService : Service() {
                 },
             )
             uk.usyless.usysnap.ai.AiWorkerService.ensureIndexingChannel(context)
+            uk.usyless.usysnap.system.IndexingReminderScheduler.ensureChannel(context)
         }
 
         fun showResumeNotification(context: Context) {

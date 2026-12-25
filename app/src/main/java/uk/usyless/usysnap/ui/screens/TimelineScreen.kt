@@ -108,6 +108,9 @@ import uk.usyless.usysnap.data.SuggestionCategory
 import uk.usyless.usysnap.data.TimelineItem
 import uk.usyless.usysnap.data.TimelineItemType
 import uk.usyless.usysnap.data.TimelineSuggestion
+import uk.usyless.usysnap.data.countUnindexedItems
+import uk.usyless.usysnap.data.isItemUnindexed
+import uk.usyless.usysnap.system.ScheduleIntentHelper
 import uk.usyless.usysnap.ui.SearchUiState
 import uk.usyless.usysnap.ui.ThumbnailLoader
 import uk.usyless.usysnap.ui.components.TimelineFastScrollbar
@@ -121,6 +124,8 @@ private enum class TimelineFilter(val label: String) {
     ALL("All"),
     VOICE("Voice"),
     SCREENSHOTS("Screenshots"),
+    PHOTOS("Photos"),
+    NOTES("Notes"),
     UNINDEXED("Unindexed"),
 }
 
@@ -142,7 +147,11 @@ private sealed class TimelineDisplayRow {
         override val scrollDateLabel: String,
     ) : TimelineDisplayRow() {
         override val key: String = item.id
-        override val contentType: String = if (item.isVoiceNote) "voice_card" else "shot_card"
+        override val contentType: String = when (item.type) {
+            TimelineItemType.VOICE_NOTE -> "voice_card"
+            TimelineItemType.TEXT_NOTE -> "note_card"
+            TimelineItemType.SCREENSHOT, TimelineItemType.PHOTO -> "visual_card"
+        }
     }
 
     data class GridPair(
@@ -174,6 +183,9 @@ fun TimelineScreen(
     searchState: SearchUiState,
     savedChatsCount: Int,
     thumbFileFor: (TimelineItem) -> File?,
+    localImageFileFor: (TimelineItem) -> File?,
+    onPickGalleryPhotos: () -> Unit,
+    onAddTextNote: (String?, String) -> Unit,
     onUpdateSearchQuery: (String) -> Unit,
     onSelectSearchMode: (SearchModePreference) -> Unit,
     onSubmitSearch: (String?, SearchModePreference?) -> Unit,
@@ -206,6 +218,7 @@ fun TimelineScreen(
     var selectedDetailItem by remember { mutableStateOf<TimelineItem?>(null) }
     var selectedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     var showBatchDeleteDialog by remember { mutableStateOf(false) }
+    var showWriteNoteDialog by remember { mutableStateOf(false) }
 
     // Keep selection set pruned if items are removed
     LaunchedEffect(items) {
@@ -236,14 +249,13 @@ fun TimelineScreen(
         hasGemma to hasEmbed
     }
     val hasAnyModel = modelsConfigured.first || modelsConfigured.second
-    val pendingCount = remember(items, settings.gemmaModelSignature, settings.embeddingModelSignature) {
-        items.count { item ->
-            val needsLlm = modelsConfigured.first &&
-                (item.contentText.isNullOrBlank() || item.llmModelSignature != settings.gemmaModelSignature)
-            val needsEmbed = modelsConfigured.second &&
-                (item.embedModelSignature != settings.embeddingModelSignature || item.processingStatus != ProcessingStatus.COMPLETED)
-            needsLlm || needsEmbed || item.processingStatus == ProcessingStatus.FAILED
-        }
+    val pendingCount = remember(items, settings.gemmaModelSignature, settings.embeddingModelSignature, modelsConfigured) {
+        countUnindexedItems(
+            items = items,
+            settings = settings,
+            hasGemmaModel = modelsConfigured.first,
+            hasEmbedModel = modelsConfigured.second,
+        )
     }
 
     val searchResult = searchState.result
@@ -273,7 +285,11 @@ fun TimelineScreen(
                 TimelineFilter.ALL -> base
                 TimelineFilter.VOICE -> base.filter { it.isVoiceNote }
                 TimelineFilter.SCREENSHOTS -> base.filter { it.isScreenshot }
-                TimelineFilter.UNINDEXED -> base.filter { !it.isIndexed }
+                TimelineFilter.PHOTOS -> base.filter { it.isPhoto }
+                TimelineFilter.NOTES -> base.filter { it.isTextNote }
+                TimelineFilter.UNINDEXED -> base.filter {
+                    isItemUnindexed(it, settings, modelsConfigured.first, modelsConfigured.second)
+                }
             }
         }
     }
@@ -445,61 +461,108 @@ fun TimelineScreen(
                         }
                     }
                 } else {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "Mind Timeline",
-                                style = MaterialTheme.typography.headlineLarge,
-                                fontWeight = FontWeight.Bold,
-                            )
-                            Text(
-                                text = "${items.count { it.isVoiceNote }} voice · ${items.count { it.isScreenshot }} screenshots",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                        if (runtimeStatus.loadedModel != LoadedModelKind.NONE) {
-                            val isIdleWarm = runtimeStatus.busyReason == null &&
-                                !indexingState.isRunning &&
-                                !searchState.isSearching
-                            Surface(
-                                shape = RoundedCornerShape(50),
-                                color = MaterialTheme.colorScheme.tertiaryContainer,
-                                contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(50))
-                                    .clickable(enabled = isIdleWarm) { onUnloadWarmModels() },
-                            ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Mind Timeline",
+                                    style = MaterialTheme.typography.headlineLarge,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                                val subtitleParts = remember(items) {
+                                    val voice = items.count { it.isVoiceNote }
+                                    val shots = items.count { it.isScreenshot }
+                                    val photos = items.count { it.isPhoto }
+                                    val notes = items.count { it.isTextNote }
+                                    buildList {
+                                        if (voice > 0 || items.isEmpty()) add("$voice voice")
+                                        if (shots > 0 || items.isEmpty()) add("$shots screenshots")
+                                        if (photos > 0) add("$photos photos")
+                                        if (notes > 0) add("$notes notes")
+                                    }.joinToString(" · ")
+                                }
+                                Text(
+                                    text = subtitleParts,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            if (runtimeStatus.loadedModel != LoadedModelKind.NONE) {
+                                val isIdleWarm = runtimeStatus.busyReason == null &&
+                                    !indexingState.isRunning &&
+                                    !searchState.isSearching
+                                Surface(
+                                    shape = RoundedCornerShape(50),
+                                    color = MaterialTheme.colorScheme.tertiaryContainer,
+                                    contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(50))
+                                        .clickable(enabled = isIdleWarm) { onUnloadWarmModels() },
                                 ) {
-                                    Text(
-                                        text = when (runtimeStatus.loadedModel) {
-                                            LoadedModelKind.GEMMA_LLM ->
-                                                "Gemma 4 · ${runtimeStatus.activeBackend?.label ?: ""}" +
-                                                    if (isIdleWarm) " (Warm)" else ""
-                                            LoadedModelKind.EMBEDDING_GEMMA ->
-                                                "Embed · ${runtimeStatus.activeBackend?.label ?: ""}" +
-                                                    if (isIdleWarm) " (Warm)" else ""
-                                            LoadedModelKind.NONE -> ""
-                                        },
-                                        style = MaterialTheme.typography.labelSmall,
-                                        fontWeight = FontWeight.SemiBold,
-                                    )
-                                    if (isIdleWarm) {
-                                        Icon(
-                                            painter = painterResource(R.drawable.ic_close),
-                                            contentDescription = "Unload warm model",
-                                            modifier = Modifier.size(13.dp),
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                    ) {
+                                        Text(
+                                            text = when (runtimeStatus.loadedModel) {
+                                                LoadedModelKind.GEMMA_LLM ->
+                                                    "Gemma 4 · ${runtimeStatus.activeBackend?.label ?: ""}" +
+                                                        if (isIdleWarm) " (Warm)" else ""
+                                                LoadedModelKind.EMBEDDING_GEMMA ->
+                                                    "Embed · ${runtimeStatus.activeBackend?.label ?: ""}" +
+                                                        if (isIdleWarm) " (Warm)" else ""
+                                                LoadedModelKind.NONE -> ""
+                                            },
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.SemiBold,
                                         )
+                                        if (isIdleWarm) {
+                                            Icon(
+                                                painter = painterResource(R.drawable.ic_close),
+                                                contentDescription = "Unload warm model",
+                                                modifier = Modifier.size(13.dp),
+                                            )
+                                        }
                                     }
                                 }
+                            }
+                        }
+
+                        // Quick manual capture buttons: Write Text Note & Import Gallery Photo(s)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            FilledTonalButton(
+                                onClick = { showWriteNoteDialog = true },
+                                modifier = Modifier.weight(1f),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                            ) {
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_note),
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Write Note")
+                            }
+                            FilledTonalButton(
+                                onClick = onPickGalleryPhotos,
+                                modifier = Modifier.weight(1f),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                            ) {
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_photo),
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Import Photo")
                             }
                         }
                     }
@@ -687,6 +750,7 @@ fun TimelineScreen(
                             itemsById = itemsById,
                             onDismiss = onDismissSuggestion,
                             onOpenSourceItem = { selectedDetailItem = it },
+                            onScheduleFeedback = onCopyFeedback,
                         )
                     }
                 }
@@ -883,6 +947,48 @@ fun TimelineScreen(
         }
     }
 
+    // Write Text Note dialog
+    if (showWriteNoteDialog) {
+        var noteTitle by remember { mutableStateOf("") }
+        var noteBody by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { showWriteNoteDialog = false },
+            title = { Text("Write Note") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedTextField(
+                        value = noteTitle,
+                        onValueChange = { noteTitle = it },
+                        singleLine = true,
+                        label = { Text("Title (optional — Gemma 4 can name it)") },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = noteBody,
+                        onValueChange = { noteBody = it },
+                        minLines = 3,
+                        maxLines = 8,
+                        label = { Text("Message") },
+                        placeholder = { Text("Write a note, reminder, idea, or memo…") },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onAddTextNote(noteTitle.takeIf { it.isNotBlank() }, noteBody)
+                        showWriteNoteDialog = false
+                    },
+                    enabled = noteBody.isNotBlank(),
+                ) { Text("Add to Timeline") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showWriteNoteDialog = false }) { Text("Cancel") }
+            },
+        )
+    }
+
     // Rename dialog
     itemToRename?.let { target ->
         var text by remember(target.id) { mutableStateOf(target.title) }
@@ -951,12 +1057,23 @@ fun TimelineScreen(
                 },
             )
         } else {
+            val deleteTitle = when {
+                target.isPhoto -> "Remove imported photo?"
+                target.isTextNote -> "Delete text note?"
+                else -> "Delete voice note?"
+            }
+            val deleteBody = when {
+                target.isPhoto ->
+                    "This removes \"${target.title}\" and its AI index from UsySnap. Your original photo in Gallery is untouched."
+                target.isTextNote ->
+                    "This permanently deletes \"${target.title}\" and its AI summary & embeddings."
+                else ->
+                    "This permanently deletes \"${target.title}\" (${formatTimelineFileSize(target.fileSizeBytes)}) and its transcript & embeddings."
+            }
             AlertDialog(
                 onDismissRequest = { itemToDelete = null },
-                title = { Text("Delete voice note?") },
-                text = {
-                    Text("This permanently deletes \"${target.title}\" (${formatTimelineFileSize(target.fileSizeBytes)}) and its transcript & embeddings.")
-                },
+                title = { Text(deleteTitle) },
+                text = { Text(deleteBody) },
                 confirmButton = {
                     TextButton(
                         onClick = {
@@ -964,7 +1081,10 @@ fun TimelineScreen(
                             itemToDelete = null
                         },
                     ) {
-                        Text("Delete", color = MaterialTheme.colorScheme.error)
+                        Text(
+                            text = if (target.isPhoto) "Remove" else "Delete",
+                            color = MaterialTheme.colorScheme.error,
+                        )
                     }
                 },
                 dismissButton = {
@@ -978,7 +1098,7 @@ fun TimelineScreen(
     if (showBatchDeleteDialog && selectedIds.isNotEmpty()) {
         val selectedItems = items.filter { it.id in selectedIds }
         val selectedShots = selectedItems.filter { it.isScreenshot }
-        val selectedVoices = selectedItems.filter { it.isVoiceNote }
+        val selectedOthers = selectedItems.filter { !it.isScreenshot }
 
         AlertDialog(
             onDismissRequest = { showBatchDeleteDialog = false },
@@ -986,13 +1106,13 @@ fun TimelineScreen(
             text = {
                 Text(
                     buildString {
-                        if (selectedShots.isNotEmpty() && selectedVoices.isNotEmpty()) {
-                            append("Includes ${selectedShots.size} screenshot(s) and ${selectedVoices.size} voice note(s). ")
-                            append("Voice notes will be deleted permanently. Choose whether to keep the screenshot files in Gallery or move them to the Recycling Bin.")
+                        if (selectedShots.isNotEmpty() && selectedOthers.isNotEmpty()) {
+                            append("Includes ${selectedShots.size} screenshot(s) and ${selectedOthers.size} other item(s). ")
+                            append("Voice notes, text notes, and imported photo copies will be removed from UsySnap (original gallery photos stay untouched). Choose whether to keep the screenshot files in Gallery or move them to the Recycling Bin.")
                         } else if (selectedShots.isNotEmpty()) {
                             append("Remove ${selectedShots.size} screenshot(s) from UsySnap's timeline while keeping the files in Gallery, or move the files to the system Recycling Bin.")
                         } else {
-                            append("Permanently delete ${selectedVoices.size} voice note(s) along with their transcripts and embeddings?")
+                            append("Remove ${selectedOthers.size} selected item(s) along with their AI summaries and embeddings? (Original gallery photos stay untouched.)")
                         }
                     },
                 )
@@ -1033,7 +1153,7 @@ fun TimelineScreen(
                             showBatchDeleteDialog = false
                         },
                     ) {
-                        Text("Delete ${selectedVoices.size}", color = MaterialTheme.colorScheme.error)
+                        Text("Remove ${selectedOthers.size}", color = MaterialTheme.colorScheme.error)
                     }
                 }
             },
@@ -1050,6 +1170,7 @@ fun TimelineScreen(
             item = latest,
             playbackState = playbackState,
             thumbFile = thumbFileFor(latest),
+            localImageFile = localImageFileFor(latest),
             onDismiss = { selectedDetailItem = null },
             onTogglePlay = { onTogglePlay(latest) },
             onSeek = { onSeek(latest, it) },
@@ -1058,6 +1179,7 @@ fun TimelineScreen(
                 cm?.setPrimaryClip(ClipData.newPlainText("UsySnap text", text))
                 onCopyFeedback("Copied text")
             },
+            onScheduleFeedback = onCopyFeedback,
             onShare = {
                 onBuildShareIntent(latest)?.let { share ->
                     try { context.startActivity(Intent.createChooser(share, "Share capture")) } catch (_: Exception) {}
@@ -1599,7 +1721,12 @@ internal fun StructuredAnswerCard(
                             leadingIcon = {
                                 Icon(
                                     painter = painterResource(
-                                        if (item.isVoiceNote) R.drawable.ic_waveform else R.drawable.ic_screenshot,
+                                        when (item.type) {
+                                            TimelineItemType.VOICE_NOTE -> R.drawable.ic_waveform
+                                            TimelineItemType.PHOTO -> R.drawable.ic_photo
+                                            TimelineItemType.TEXT_NOTE -> R.drawable.ic_note
+                                            TimelineItemType.SCREENSHOT -> R.drawable.ic_screenshot
+                                        },
                                     ),
                                     contentDescription = null,
                                     modifier = Modifier.size(16.dp),
@@ -1627,7 +1754,9 @@ private fun SuggestionsSection(
     itemsById: Map<String, TimelineItem>,
     onDismiss: (String) -> Unit,
     onOpenSourceItem: (TimelineItem) -> Unit,
+    onScheduleFeedback: (String) -> Unit,
 ) {
+    val context = LocalContext.current
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -1744,7 +1873,6 @@ private fun SuggestionsSection(
                                 overflow = TextOverflow.Ellipsis,
                             )
                             if (!suggestion.timeHint.isNullOrBlank() || !suggestion.locationHint.isNullOrBlank()) {
-                                Spacer(modifier = Modifier.weight(1f))
                                 val hintLine = listOfNotNull(
                                     suggestion.timeHint?.let { "When: $it" },
                                     suggestion.locationHint?.let { "Where: $it" },
@@ -1753,9 +1881,94 @@ private fun SuggestionsSection(
                                     text = hintLine,
                                     style = MaterialTheme.typography.labelSmall,
                                     fontWeight = FontWeight.Medium,
-                                    maxLines = 1,
+                                    maxLines = 2,
                                     overflow = TextOverflow.Ellipsis,
                                 )
+                            }
+
+                            val isTimed = !suggestion.timeHint.isNullOrBlank() ||
+                                suggestion.category == SuggestionCategory.UPCOMING
+                            if (isTimed) {
+                                Spacer(modifier = Modifier.weight(1f))
+                                val refMs = primarySource?.createdAtEpochMs ?: suggestion.createdAtEpochMs
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Surface(
+                                        shape = RoundedCornerShape(50),
+                                        color = badgeBg.copy(alpha = 0.16f),
+                                        contentColor = cardFg,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .clip(RoundedCornerShape(50))
+                                            .clickable {
+                                                val ok = ScheduleIntentHelper.launchCalendarEvent(
+                                                    context = context,
+                                                    title = suggestion.title,
+                                                    description = suggestion.detail,
+                                                    location = suggestion.locationHint,
+                                                    timeHint = suggestion.timeHint,
+                                                    referenceEpochMs = refMs,
+                                                )
+                                                if (!ok) onScheduleFeedback("No Calendar app found")
+                                            },
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.Center,
+                                        ) {
+                                            Icon(
+                                                painter = painterResource(R.drawable.ic_calendar),
+                                                contentDescription = null,
+                                                modifier = Modifier.size(14.dp),
+                                            )
+                                            Spacer(modifier = Modifier.width(4.dp))
+                                            Text(
+                                                text = "Calendar",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = FontWeight.SemiBold,
+                                            )
+                                        }
+                                    }
+                                    Surface(
+                                        shape = RoundedCornerShape(50),
+                                        color = badgeBg.copy(alpha = 0.16f),
+                                        contentColor = cardFg,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .clip(RoundedCornerShape(50))
+                                            .clickable {
+                                                val ok = ScheduleIntentHelper.launchGoogleTask(
+                                                    context = context,
+                                                    title = suggestion.title,
+                                                    details = suggestion.detail,
+                                                    timeHint = suggestion.timeHint,
+                                                    location = suggestion.locationHint,
+                                                )
+                                                if (!ok) onScheduleFeedback("No Tasks app found")
+                                            },
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.Center,
+                                        ) {
+                                            Icon(
+                                                painter = painterResource(R.drawable.ic_task),
+                                                contentDescription = null,
+                                                modifier = Modifier.size(14.dp),
+                                            )
+                                            Spacer(modifier = Modifier.width(4.dp))
+                                            Text(
+                                                text = "Task",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = FontWeight.SemiBold,
+                                            )
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -1839,8 +2052,23 @@ private fun TimelineEntryCard(
                             contentDescription = if (isPlaying) "Pause" else "Play",
                         )
                     }
+                } else if (item.isTextNote) {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.tertiaryContainer,
+                        contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
+                        modifier = Modifier.size(46.dp),
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_note),
+                                contentDescription = null,
+                                modifier = Modifier.size(22.dp),
+                            )
+                        }
+                    }
                 } else {
-                    // Use a lean tonal badge here so we only decode ONE thumbnail bitmap per screenshot card
+                    // Use a lean tonal badge here so we only decode ONE thumbnail bitmap per visual card
                     Surface(
                         shape = RoundedCornerShape(14.dp),
                         color = MaterialTheme.colorScheme.secondaryContainer,
@@ -1849,7 +2077,9 @@ private fun TimelineEntryCard(
                     ) {
                         Box(contentAlignment = Alignment.Center) {
                             Icon(
-                                painter = painterResource(R.drawable.ic_screenshot),
+                                painter = painterResource(
+                                    if (item.isPhoto) R.drawable.ic_photo else R.drawable.ic_screenshot,
+                                ),
                                 contentDescription = null,
                                 modifier = Modifier.size(22.dp),
                             )
@@ -1937,7 +2167,7 @@ private fun TimelineEntryCard(
                         }
                     }
                 }
-            } else {
+            } else if (item.isVisualMedia) {
                 ScreenshotThumbnailBox(
                     item = item,
                     thumbFile = thumbFile,
@@ -2061,7 +2291,7 @@ private fun TimelineEntryCard(
                     )
                     Spacer(modifier = Modifier.width(4.dp))
                     Text(
-                        text = if (item.isScreenshot) "Remove" else "Delete",
+                        text = if (item.isScreenshot || item.isPhoto) "Remove" else "Delete",
                         color = MaterialTheme.colorScheme.error,
                     )
                 }
@@ -2100,7 +2330,7 @@ private fun CompactGalleryTile(
     ) {
         Box {
             Column {
-                if (item.isScreenshot) {
+                if (item.isVisualMedia) {
                     ScreenshotThumbnailBox(
                         item = item,
                         thumbFile = thumbFile,
@@ -2109,6 +2339,33 @@ private fun CompactGalleryTile(
                             .fillMaxWidth()
                             .aspectRatio(1.05f),
                     )
+                } else if (item.isTextNote) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .aspectRatio(1.05f)
+                            .background(MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.45f))
+                            .padding(12.dp),
+                    ) {
+                        Column(
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_note),
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onTertiaryContainer,
+                                modifier = Modifier.size(20.dp),
+                            )
+                            Text(
+                                text = item.summary?.takeIf { it.isNotBlank() }
+                                    ?: item.contentText.orEmpty(),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 5,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
                 } else {
                     Box(
                         modifier = Modifier
@@ -2229,21 +2486,25 @@ internal fun TimelineDetailDialog(
     item: TimelineItem,
     playbackState: PlaybackState,
     thumbFile: File?,
+    localImageFile: File? = null,
     onDismiss: () -> Unit,
     onTogglePlay: () -> Unit,
     onSeek: (Float) -> Unit,
     onCopyText: (String) -> Unit,
+    onScheduleFeedback: (String) -> Unit = {},
     onShare: () -> Unit,
     onRename: () -> Unit,
     onDelete: () -> Unit,
 ) {
     val context = LocalContext.current
     var fullBitmap by remember(item.id) { mutableStateOf<ImageBitmap?>(null) }
+    var selectedTimeIndex by remember(item.id, item.signals.datesOrTimes) { mutableStateOf(0) }
 
-    LaunchedEffect(item.id) {
-        if (item.isScreenshot) {
+    LaunchedEffect(item.id, localImageFile?.path, item.mediaUri) {
+        if (item.isVisualMedia) {
             fullBitmap = ThumbnailLoader.loadFullImage(
                 context = context,
+                localImageFile = localImageFile,
                 mediaUri = item.mediaUri,
                 fallbackThumbFile = thumbFile,
             )
@@ -2295,7 +2556,7 @@ internal fun TimelineDetailDialog(
                     }
                 }
 
-                if (item.isScreenshot) {
+                if (item.isVisualMedia) {
                     fullBitmap?.let { bmp ->
                         Image(
                             bitmap = bmp,
@@ -2308,7 +2569,7 @@ internal fun TimelineDetailDialog(
                                 .background(MaterialTheme.colorScheme.surfaceContainerHighest),
                         )
                     }
-                } else {
+                } else if (item.isVoiceNote) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -2353,7 +2614,11 @@ internal fun TimelineDetailDialog(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
-                            text = if (item.isVoiceNote) "Gemma 4 Transcript" else "Extracted Text & Context",
+                            text = when (item.type) {
+                                TimelineItemType.VOICE_NOTE -> "Gemma 4 Transcript"
+                                TimelineItemType.TEXT_NOTE -> "Note Message"
+                                TimelineItemType.SCREENSHOT, TimelineItemType.PHOTO -> "Extracted Text & Context"
+                            },
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.SemiBold,
                         )
@@ -2392,6 +2657,94 @@ internal fun TimelineDetailDialog(
                     }
                 }
 
+                // Calendar Event & Google Tasks quick scheduling when dates/times were extracted
+                if (item.signals.datesOrTimes.isNotEmpty()) {
+                    val activeTime = item.signals.datesOrTimes.getOrElse(selectedTimeIndex) {
+                        item.signals.datesOrTimes.first()
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(18.dp),
+                        color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.65f),
+                        contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                text = "Schedule ($activeTime)",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            if (item.signals.datesOrTimes.size > 1) {
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    item.signals.datesOrTimes.forEachIndexed { idx, timeStr ->
+                                        FilterChip(
+                                            selected = idx == selectedTimeIndex,
+                                            onClick = { selectedTimeIndex = idx },
+                                            label = { Text(timeStr) },
+                                        )
+                                    }
+                                }
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                FilledTonalButton(
+                                    onClick = {
+                                        val ok = ScheduleIntentHelper.launchCalendarEvent(
+                                            context = context,
+                                            title = item.title,
+                                            description = item.summary?.takeIf { it.isNotBlank() }
+                                                ?: item.contentText?.take(300),
+                                            location = item.signals.locations.firstOrNull(),
+                                            timeHint = activeTime,
+                                            referenceEpochMs = item.createdAtEpochMs,
+                                        )
+                                        if (!ok) onScheduleFeedback("No Calendar app found")
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Icon(
+                                        painter = painterResource(R.drawable.ic_calendar),
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Calendar")
+                                }
+                                FilledTonalButton(
+                                    onClick = {
+                                        val ok = ScheduleIntentHelper.launchGoogleTask(
+                                            context = context,
+                                            title = item.title,
+                                            details = item.summary?.takeIf { it.isNotBlank() }
+                                                ?: item.contentText?.take(300),
+                                            timeHint = activeTime,
+                                            location = item.signals.locations.firstOrNull(),
+                                        )
+                                        if (!ok) onScheduleFeedback("No Tasks app found")
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Icon(
+                                        painter = painterResource(R.drawable.ic_task),
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Task")
+                                }
+                            }
+                        }
+                    }
+                }
+
                 HorizontalDivider()
 
                 Row(
@@ -2404,7 +2757,11 @@ internal fun TimelineDetailDialog(
                     }
                     TextButton(onClick = onDelete) {
                         Text(
-                            text = if (item.isScreenshot) "Remove…" else "Delete",
+                            text = when {
+                                item.isScreenshot -> "Remove…"
+                                item.isPhoto -> "Remove"
+                                else -> "Delete"
+                            },
                             color = MaterialTheme.colorScheme.error,
                         )
                     }

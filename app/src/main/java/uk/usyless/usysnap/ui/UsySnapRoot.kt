@@ -29,6 +29,7 @@ import androidx.lifecycle.repeatOnLifecycle
 import uk.usyless.usysnap.R
 import uk.usyless.usysnap.ai.ModelSlot
 import uk.usyless.usysnap.data.TimelineItem
+import uk.usyless.usysnap.data.countUnindexedItems
 import uk.usyless.usysnap.ui.screens.HomeScreen
 import uk.usyless.usysnap.ui.screens.SettingsScreen
 import uk.usyless.usysnap.ui.screens.TimelineScreen
@@ -46,6 +47,9 @@ fun UsySnapRoot(
     onRequestPhotosPermission: () -> Unit,
     onRequestNotificationPermission: () -> Unit,
     onPickModelFile: (ModelSlot) -> Unit,
+    onPickGalleryPhotos: () -> Unit,
+    onExportBackup: () -> Unit,
+    onImportBackup: () -> Unit,
     onRequestTrashScreenshots: (List<TimelineItem>) -> Unit,
     onOpenSavedChats: () -> Unit,
 ) {
@@ -65,14 +69,31 @@ fun UsySnapRoot(
     val searchState by viewModel.searchState.collectAsStateWithLifecycle()
     val savedChats by viewModel.savedChats.collectAsStateWithLifecycle()
     val modelImportState by viewModel.modelImportState.collectAsStateWithLifecycle()
+    val backupTransferState by viewModel.backupTransferState.collectAsStateWithLifecycle()
     val gemmaModelInfo by viewModel.gemmaModelInfo.collectAsStateWithLifecycle()
     val embeddingModelInfo by viewModel.embeddingModelInfo.collectAsStateWithLifecycle()
     val availableModelFiles by viewModel.availableModelFiles.collectAsStateWithLifecycle()
     val hardwareCapabilities by viewModel.hardwareCapabilities.collectAsStateWithLifecycle()
 
+    val unindexedCount = remember(
+        timelineItems,
+        settings.gemmaModelPath,
+        settings.gemmaModelSignature,
+        settings.embeddingModelPath,
+        settings.embeddingModelSignature,
+    ) {
+        countUnindexedItems(timelineItems, settings)
+    }
+
     LaunchedEffect(Unit) {
         if (!setupStatus.isCoreReady) {
             activeTab = AppTab.HOME
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        viewModel.openTimelineEvents.collect {
+            activeTab = AppTab.TIMELINE
         }
     }
 
@@ -98,8 +119,10 @@ fun UsySnapRoot(
                                 badge = {
                                     when {
                                         tab == AppTab.HOME && !setupStatus.isCoreReady -> Badge()
-                                        tab == AppTab.TIMELINE && timelineItems.isNotEmpty() -> {
-                                            Badge { Text(timelineItems.size.coerceAtMost(99).toString()) }
+                                        tab == AppTab.TIMELINE && unindexedCount > 0 -> {
+                                            Badge {
+                                                Text(if (unindexedCount > 99) "99+" else unindexedCount.toString())
+                                            }
                                         }
                                     }
                                 },
@@ -157,6 +180,9 @@ fun UsySnapRoot(
                     searchState = searchState,
                     savedChatsCount = savedChats.size,
                     thumbFileFor = viewModel::thumbFileFor,
+                    localImageFileFor = viewModel::localImageFileFor,
+                    onPickGalleryPhotos = onPickGalleryPhotos,
+                    onAddTextNote = viewModel::addTextNote,
                     onUpdateSearchQuery = viewModel::updateSearchQuery,
                     onSelectSearchMode = viewModel::setSearchModePreference,
                     onSubmitSearch = { q, mode -> viewModel.submitSearch(q, mode) },
@@ -185,6 +211,7 @@ fun UsySnapRoot(
                     gemmaModelInfo = gemmaModelInfo,
                     embeddingModelInfo = embeddingModelInfo,
                     modelImportState = modelImportState,
+                    backupTransferState = backupTransferState,
                     availableModelFiles = availableModelFiles,
                     modelsDirectoryHint = viewModel.modelsDirectoryHint(),
                     onPickModelFile = onPickModelFile,
@@ -196,6 +223,11 @@ fun UsySnapRoot(
                     onChangeTranscriptionLanguage = viewModel::setTranscriptionLanguage,
                     onToggleDeleteOriginalAfterImport = viewModel::setDeleteOriginalModelAfterImport,
                     onPurgeAiIndex = viewModel::purgeAiIndexManually,
+                    onToggleIndexingReminder = viewModel::setIndexingReminderEnabled,
+                    onSelectReminderInterval = viewModel::setIndexingReminderIntervalHours,
+                    onSelectReminderWindow = viewModel::setIndexingReminderWindow,
+                    onExportBackup = onExportBackup,
+                    onImportBackup = onImportBackup,
                     onSelectAudioSource = viewModel::setAudioSource,
                     onSelectSampleRate = viewModel::setSampleRate,
                     onSelectEncoding = viewModel::setEncoding,

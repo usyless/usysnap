@@ -493,9 +493,15 @@ class TimelineSearchEngine(
         val stamp = FULL_TIME_FORMAT.format(
             Instant.ofEpochMilli(item.createdAtEpochMs).atZone(ZoneId.systemDefault()),
         )
+        val kindTag = when (item.type) {
+            uk.usyless.usysnap.data.TimelineItemType.VOICE_NOTE -> "Voice"
+            uk.usyless.usysnap.data.TimelineItemType.SCREENSHOT -> "Shot"
+            uk.usyless.usysnap.data.TimelineItemType.PHOTO -> "Photo"
+            uk.usyless.usysnap.data.TimelineItemType.TEXT_NOTE -> "Note"
+        }
         val body = (item.contentText ?: fallbackSnippet).orEmpty().take(650)
         return buildString {
-            append("[$num] ${if (item.isVoiceNote) "Voice" else "Shot"} ($stamp): ${item.title}")
+            append("[$num] $kindTag ($stamp): ${item.title}")
             if (!item.summary.isNullOrBlank()) append("\nSummary: ${item.summary}")
             if (body.isNotBlank()) append("\nContent: $body")
         }

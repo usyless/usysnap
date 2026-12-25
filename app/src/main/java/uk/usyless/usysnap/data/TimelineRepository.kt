@@ -4,6 +4,8 @@ import android.Manifest
 import android.content.ContentUris
 import android.content.Context
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.ImageDecoder
 import android.net.Uri
 import android.provider.MediaStore
 import androidx.core.content.FileProvider
@@ -15,6 +17,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import uk.usyless.usysnap.ui.ThumbnailLoader
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.time.Instant
 import java.time.ZoneId
@@ -43,6 +46,9 @@ class TimelineRepository(
     val recordingsDir: File
         get() = File(context.filesDir, "recordings").apply { mkdirs() }
 
+    val photosDir: File
+        get() = File(context.filesDir, "photos").apply { mkdirs() }
+
     val thumbsDir: File
         get() = File(context.filesDir, "thumbs").apply { mkdirs() }
 
@@ -65,11 +71,19 @@ class TimelineRepository(
             val removedIds = ArrayList<String>()
             val surviving = ArrayList<TimelineItem>(loaded.size)
 
-            // 1. Prune voice notes whose internal audio file was removed
+            // 1. Prune voice notes or imported photos whose internal files were removed
             for (item in loaded) {
                 if (item.isVoiceNote) {
                     val fileName = item.audioFileName
                     if (fileName == null || !File(recordingsDir, fileName).exists()) {
+                        removedIds.add(item.id)
+                        continue
+                    }
+                } else if (item.isPhoto) {
+                    val fileName = item.localImageFileName
+                    if (fileName == null || !File(photosDir, fileName).exists()) {
+                        item.thumbFileName?.let { File(thumbsDir, it).delete() }
+                        ThumbnailLoader.evict(item.id)
                         removedIds.add(item.id)
                         continue
                     }
@@ -120,6 +134,10 @@ class TimelineRepository(
         val mediaEntries = ArrayList<Pair<TimelineItem, Long>>()
         for (item in items) {
             if (!item.isScreenshot) continue
+            // If this screenshot was restored from a backup with a local copy, don't prune it if MediaStore lacks the old ID
+            if (!item.localImageFileName.isNullOrBlank() && File(photosDir, item.localImageFileName).exists()) {
+                continue
+            }
             val uriStr = item.mediaUri ?: continue
             val mediaId = runCatching {
                 val uri = Uri.parse(uriStr)
@@ -185,6 +203,12 @@ class TimelineRepository(
         return File(recordingsDir, name)
     }
 
+    fun localImageFileFor(item: TimelineItem): File? {
+        val name = item.localImageFileName ?: return null
+        val file = File(photosDir, name)
+        return if (file.exists()) file else null
+    }
+
     fun thumbFileFor(item: TimelineItem): File? {
         val name = item.thumbFileName ?: return null
         val file = File(thumbsDir, name)
@@ -198,12 +222,21 @@ class TimelineRepository(
                 FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
             }
 
+            TimelineItemType.PHOTO -> {
+                val file = localImageFileFor(item) ?: thumbFileFor(item) ?: return null
+                FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+            }
+
             TimelineItemType.SCREENSHOT -> {
-                item.mediaUri?.let { Uri.parse(it) }
+                localImageFileFor(item)?.let {
+                    FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", it)
+                } ?: item.mediaUri?.let { Uri.parse(it) }
                     ?: thumbFileFor(item)?.let {
                         FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", it)
                     }
             }
+
+            TimelineItemType.TEXT_NOTE -> null
         }
     }
 
@@ -281,6 +314,138 @@ class TimelineRepository(
         }
     }
 
+    /**
+     * Imports one or more gallery photos picked via Android's Photo Picker into app-owned
+     * internal storage (`files/photos/`) with WebP thumbnails so they remain accessible to `:ai`
+     * across reboots and are included cleanly in global backups.
+     */
+    suspend fun addImportedPhotos(uris: List<Uri>): List<TimelineItem> = withContext(Dispatchers.IO) {
+        if (uris.isEmpty()) return@withContext emptyList()
+        val imported = ArrayList<TimelineItem>(uris.size)
+        val baseNow = System.currentTimeMillis()
+
+        uris.forEachIndexed { idx, uri ->
+            val id = UUID.randomUUID().toString()
+            val mime = runCatching { context.contentResolver.getType(uri) }.getOrNull().orEmpty().lowercase()
+            val ext = when {
+                mime.contains("png") -> "png"
+                mime.contains("webp") -> "webp"
+                mime.contains("heic") || mime.contains("heif") -> "heic"
+                else -> "jpg"
+            }
+            val photoFileName = "photo_${id.take(12)}.$ext"
+            val outFile = File(photosDir, photoFileName)
+
+            val copiedOk = runCatching {
+                context.contentResolver.openInputStream(uri)?.use { input ->
+                    outFile.outputStream().use { output ->
+                        input.copyTo(output)
+                    }
+                    true
+                } ?: false
+            }.getOrDefault(false)
+
+            if (!copiedOk || !outFile.exists() || outFile.length() <= 0L) {
+                outFile.delete()
+                return@forEachIndexed
+            }
+
+            var width = 0
+            var height = 0
+            var thumbName: String? = null
+            try {
+                val source = ImageDecoder.createSource(outFile)
+                val bitmap = ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+                    width = info.size.width
+                    height = info.size.height
+                    decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                    val longest = maxOf(width, height)
+                    if (longest > MAX_THUMB_EDGE_PX) {
+                        val scale = MAX_THUMB_EDGE_PX.toFloat() / longest.toFloat()
+                        decoder.setTargetSize(
+                            (width * scale).toInt().coerceAtLeast(1),
+                            (height * scale).toInt().coerceAtLeast(1),
+                        )
+                    }
+                }
+                try {
+                    val bytes = ByteArrayOutputStream().use { bos ->
+                        bitmap.compress(Bitmap.CompressFormat.WEBP_LOSSY, 82, bos)
+                        bos.toByteArray()
+                    }
+                    if (bytes.isNotEmpty()) {
+                        val tName = "thumb_${id.take(12)}.webp"
+                        File(thumbsDir, tName).writeBytes(bytes)
+                        thumbName = tName
+                    }
+                } finally {
+                    bitmap.recycle()
+                }
+            } catch (_: Exception) {}
+
+            val createdAt = baseNow + idx
+            val stamp = TITLE_STAMP_FORMAT.format(
+                Instant.ofEpochMilli(createdAt).atZone(ZoneId.systemDefault()),
+            )
+            val item = TimelineItem(
+                id = id,
+                type = TimelineItemType.PHOTO,
+                title = "Photo · $stamp",
+                isDefaultTitle = true,
+                createdAtEpochMs = createdAt,
+                updatedAtEpochMs = createdAt,
+                fileSizeBytes = outFile.length(),
+                localImageFileName = photoFileName,
+                thumbFileName = thumbName,
+                imageWidth = width,
+                imageHeight = height,
+                processingStatus = ProcessingStatus.NONE,
+            )
+            mutex.withLock {
+                database.upsertItem(item)
+                insertItemInMemoryLocked(item)
+            }
+            imported.add(item)
+        }
+        imported
+    }
+
+    /**
+     * Adds a user-written text message into the Timeline as an unindexed [TimelineItemType.TEXT_NOTE].
+     * On manual Index, Gemma 4 generates a concise title (if default), summary, tags, and signals,
+     * and EmbeddingGemma 2 embeds the message for semantic search.
+     */
+    suspend fun addTextNote(
+        title: String?,
+        body: String,
+    ): TimelineItem? = withContext(Dispatchers.IO) {
+        val trimmedBody = body.trim()
+        if (trimmedBody.isEmpty()) return@withContext null
+        val now = System.currentTimeMillis()
+        val id = UUID.randomUUID().toString()
+        val trimmedTitle = title?.trim().orEmpty()
+        val isDefault = trimmedTitle.isEmpty()
+        val stamp = TITLE_STAMP_FORMAT.format(
+            Instant.ofEpochMilli(now).atZone(ZoneId.systemDefault()),
+        )
+        val item = TimelineItem(
+            id = id,
+            type = TimelineItemType.TEXT_NOTE,
+            title = if (isDefault) "Note · $stamp" else trimmedTitle,
+            isDefaultTitle = isDefault,
+            createdAtEpochMs = now,
+            updatedAtEpochMs = now,
+            fileSizeBytes = trimmedBody.toByteArray(Charsets.UTF_8).size.toLong(),
+            contentText = trimmedBody,
+            processingStatus = ProcessingStatus.NONE,
+        )
+        mutex.withLock {
+            database.upsertItem(item)
+            insertItemInMemoryLocked(item)
+        }
+        item
+    }
+
     suspend fun renameItem(id: String, newTitle: String) = withContext(Dispatchers.IO) {
         val trimmed = newTitle.trim()
         if (trimmed.isEmpty()) return@withContext
@@ -304,6 +469,7 @@ class TimelineRepository(
                 if (deleteInternalAudio && target.isVoiceNote) {
                     target.audioFileName?.let { File(recordingsDir, it).delete() }
                 }
+                target.localImageFileName?.let { File(photosDir, it).delete() }
                 target.thumbFileName?.let { File(thumbsDir, it).delete() }
                 database.deleteItem(id)
                 _items.value = _items.value.filterNot { it.id == id }
@@ -384,6 +550,44 @@ class TimelineRepository(
                     updatedAtEpochMs = now,
                 )
             }
+        }
+    }
+
+    suspend fun loadAllChunksForExport(): List<TimelineChunk> =
+        withContext(Dispatchers.IO) {
+            mutex.withLock {
+                database.loadAllChunksFull()
+            }
+        }
+
+    suspend fun snapshotAllForExport(): ExportSnapshot = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            ExportSnapshot(
+                items = database.getAllItems(),
+                chunks = database.loadAllChunksFull(),
+                suggestions = database.getActiveSuggestions(),
+                savedChats = database.getAllSavedChats(),
+            )
+        }
+    }
+
+    suspend fun replaceAllFromBackup(
+        items: List<TimelineItem>,
+        chunks: List<TimelineChunk>,
+        suggestions: List<TimelineSuggestion>,
+        savedChats: List<SavedChat>,
+    ) = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            ThumbnailLoader.clearAll()
+            database.replaceAllData(
+                items = items,
+                chunks = chunks,
+                suggestions = suggestions,
+                savedChats = savedChats,
+            )
+            _items.value = database.getAllItems()
+            _suggestions.value = database.getActiveSuggestions()
+            _savedChats.value = database.getAllSavedChats()
         }
     }
 
@@ -477,6 +681,14 @@ class TimelineRepository(
 
     companion object {
         private const val MEDIASTORE_BATCH_SIZE = 400
+        private const val MAX_THUMB_EDGE_PX = 720
         private val TITLE_STAMP_FORMAT: DateTimeFormatter = DateTimeFormatter.ofPattern("MMM d, HH:mm")
     }
 }
+
+data class ExportSnapshot(
+    val items: List<TimelineItem>,
+    val chunks: List<TimelineChunk>,
+    val suggestions: List<TimelineSuggestion>,
+    val savedChats: List<SavedChat>,
+)

@@ -230,7 +230,7 @@ class TimelineIndexer(
                     (hasExistingIndexedText && repository.suggestions.value.isEmpty()))
 
             if (gemmaPath != null && (itemsNeedingExtraction.isNotEmpty() || mayRefreshSuggestions)) {
-                val needsVision = itemsNeedingExtraction.any { it.isScreenshot }
+                val needsVision = itemsNeedingExtraction.any { it.isVisualMedia }
                 val needsAudio = itemsNeedingExtraction.any { it.isVoiceNote }
                 val maxTokens = if (needsVision || needsAudio) {
                     LiteRtModelManager.MULTIMODAL_MAX_TOKENS
@@ -287,10 +287,15 @@ class TimelineIndexer(
                                 _state.value = _state.value.copy(
                                     completedCount = idx,
                                     totalCount = itemsNeedingExtraction.size,
-                                    currentDetail = if (item.isVoiceNote) {
-                                        "Transcribing \"${item.title}\" (${idx + 1}/${itemsNeedingExtraction.size})…"
-                                    } else {
-                                        "Reading screenshot \"${item.title}\" (${idx + 1}/${itemsNeedingExtraction.size})…"
+                                    currentDetail = when (item.type) {
+                                        TimelineItemType.VOICE_NOTE ->
+                                            "Transcribing \"${item.title}\" (${idx + 1}/${itemsNeedingExtraction.size})…"
+                                        TimelineItemType.SCREENSHOT ->
+                                            "Reading screenshot \"${item.title}\" (${idx + 1}/${itemsNeedingExtraction.size})…"
+                                        TimelineItemType.PHOTO ->
+                                            "Analyzing photo \"${item.title}\" (${idx + 1}/${itemsNeedingExtraction.size})…"
+                                        TimelineItemType.TEXT_NOTE ->
+                                            "Summarizing note \"${item.title}\" (${idx + 1}/${itemsNeedingExtraction.size})…"
                                     },
                                 )
 
@@ -306,12 +311,20 @@ class TimelineIndexer(
                                             prefetchedWavChunks = (currentPrepared as? PreparedMedia.Audio)?.wavChunks,
                                         )
 
-                                        TimelineItemType.SCREENSHOT -> processScreenshot(
+                                        TimelineItemType.SCREENSHOT,
+                                        TimelineItemType.PHOTO -> processVisualItem(
                                             item = item,
                                             gemma = gemma,
                                             settings = settings,
                                             hasEmbeddingModel = embedPath != null,
                                             prefetchedImageBytes = (currentPrepared as? PreparedMedia.Image)?.jpegBytes,
+                                        )
+
+                                        TimelineItemType.TEXT_NOTE -> processTextNote(
+                                            item = item,
+                                            gemma = gemma,
+                                            settings = settings,
+                                            hasEmbeddingModel = embedPath != null,
                                         )
                                     }
                                     Log.i(TAG, "Extracted ${item.type.name} ${item.id} in ${System.currentTimeMillis() - itemStartMs} ms")
@@ -366,7 +379,7 @@ class TimelineIndexer(
             val refreshedItems = repository.items.value
             val itemsNeedingEmbedding = if (embedPath != null) {
                 refreshedItems.filter { item ->
-                    val hasTextOrVisual = !item.contentText.isNullOrBlank() || item.isScreenshot
+                    val hasTextOrVisual = !item.contentText.isNullOrBlank() || item.isVisualMedia
                     hasTextOrVisual &&
                         (item.embedModelSignature != embedSig || item.processingStatus != ProcessingStatus.COMPLETED)
                 }
@@ -375,7 +388,7 @@ class TimelineIndexer(
             }
 
             if (embedPath != null && itemsNeedingEmbedding.isNotEmpty()) {
-                val embedNeedsVision = itemsNeedingEmbedding.any { it.isScreenshot }
+                val embedNeedsVision = itemsNeedingEmbedding.any { it.isVisualMedia }
                 _state.value = IndexingState(
                     isRunning = true,
                     phase = IndexingPhase.EMBEDDING_VECTORS,
@@ -408,9 +421,15 @@ class TimelineIndexer(
                                 val timestampLabel = FULL_TIME_FORMAT.format(
                                     Instant.ofEpochMilli(item.createdAtEpochMs).atZone(ZoneId.systemDefault()),
                                 )
+                                val typeLabel = when (item.type) {
+                                    TimelineItemType.VOICE_NOTE -> "Voice Note"
+                                    TimelineItemType.SCREENSHOT -> "Screenshot"
+                                    TimelineItemType.PHOTO -> "Photo"
+                                    TimelineItemType.TEXT_NOTE -> "Text Note"
+                                }
                                 val composite = buildString {
                                     append("Captured: ").append(timestampLabel).append('\n')
-                                    append("Type: ").append(if (item.isVoiceNote) "Voice Note" else "Screenshot").append('\n')
+                                    append("Type: ").append(typeLabel).append('\n')
                                     if (!item.summary.isNullOrBlank()) {
                                         append("Summary: ").append(item.summary).append('\n')
                                     }
@@ -436,11 +455,11 @@ class TimelineIndexer(
                             }
 
                             // If the user loaded a vision-capable EmbeddingGemma 2 (e.g. 440M or 740M),
-                            // also embed the actual screenshot pixels directly into the shared vector space!
-                            if (item.isScreenshot && embedder.supportsVision) {
+                            // also embed the actual screenshot/photo pixels directly into the shared vector space!
+                            if (item.isVisualMedia && embedder.supportsVision) {
                                 val visionPixels = ((embedder.visionTokensPerImage ?: 140) * 9 * 256)
                                     .coerceIn(161_280, EMBED_VISION_MAX_PIXELS)
-                                val imgBytes = loadScreenshotJpegBytes(
+                                val imgBytes = loadVisualJpegBytes(
                                     item = item,
                                     maxPixels = visionPixels,
                                     maxEdgePx = EMBED_VISION_MAX_EDGE_PX,
@@ -459,7 +478,7 @@ class TimelineIndexer(
                                                 itemId = item.id,
                                                 chunkIndex = nextChunkIdx++,
                                                 chunkText = item.summary?.takeIf { it.isNotBlank() }
-                                                    ?: "[Visual screenshot embedding: ${item.title}]",
+                                                    ?: "[Visual embedding: ${item.title}]",
                                                 embedding = visualVec,
                                                 modelSignature = embedSig,
                                             ),
@@ -547,8 +566,9 @@ class TimelineIndexer(
                 val file = repository.audioFileFor(item)?.takeIf { it.exists() } ?: return null
                 PreparedMedia.Audio(AudioChunker.decodeAndChunkToWav(file, AudioChunker.MAX_CHUNK_SECONDS))
             }
-            TimelineItemType.SCREENSHOT -> {
-                val bytes = loadScreenshotJpegBytes(
+            TimelineItemType.SCREENSHOT,
+            TimelineItemType.PHOTO -> {
+                val bytes = loadVisualJpegBytes(
                     item = item,
                     maxPixels = LLM_VISION_MAX_PIXELS,
                     maxEdgePx = LLM_VISION_MAX_EDGE_PX,
@@ -556,6 +576,7 @@ class TimelineIndexer(
                 ) ?: return null
                 PreparedMedia.Image(bytes)
             }
+            TimelineItemType.TEXT_NOTE -> null
         }
     }.getOrNull()
 
@@ -633,35 +654,36 @@ class TimelineIndexer(
         )
     }
 
-    private suspend fun processScreenshot(
+    private suspend fun processVisualItem(
         item: TimelineItem,
         gemma: GemmaSessionRunner,
         settings: AppSettings,
         hasEmbeddingModel: Boolean,
         prefetchedImageBytes: ByteArray? = null,
     ) {
-        val imageBytes = prefetchedImageBytes ?: loadScreenshotJpegBytes(
+        val imageBytes = prefetchedImageBytes ?: loadVisualJpegBytes(
             item = item,
             maxPixels = LLM_VISION_MAX_PIXELS,
             maxEdgePx = LLM_VISION_MAX_EDGE_PX,
             jpegQuality = LLM_VISION_JPEG_QUALITY,
-        ) ?: error("Original screenshot missing or unreadable for ${item.title}")
+        ) ?: error("Original image missing or unreadable for ${item.title}")
 
         val timestampLabel = FULL_TIME_FORMAT.format(
             Instant.ofEpochMilli(item.createdAtEpochMs).atZone(ZoneId.systemDefault()),
         )
+        val subject = if (item.isPhoto) "photo" else "phone screenshot"
 
         val visionPrompt = """
-            Analyze this phone screenshot captured on $timestampLabel.
-            Read the key visible text and identify what the screenshot is about.
+            Analyze this $subject captured on $timestampLabel.
+            Read the key visible text and identify what the $subject is about.
             Respond ONLY with minified single-line JSON (no markdown, no extra whitespace):
-            {"title":"3-6 word title","extractedText":"key readable text (concise, up to ~120 words)","description":"brief visual context (app, receipt, map, message, webpage)","summary":"1 concise sentence","tags":["up to 4 lowercase tags"],"actionItems":[],"datesOrTimes":[],"locations":[],"ideas":[]}
+            {"title":"3-6 word title","extractedText":"key readable text (concise, up to ~120 words)","description":"brief visual context (scene, object, app, receipt, map, message, webpage)","summary":"1 concise sentence","tags":["up to 4 lowercase tags"],"actionItems":[],"datesOrTimes":[],"locations":[],"ideas":[]}
         """.trimIndent()
 
         val raw = gemma.analyzeImage(
             imageBytes = imageBytes,
             prompt = visionPrompt,
-            systemInstruction = "Extract concise OCR text and memory metadata from screenshots as minified single-line valid JSON only.",
+            systemInstruction = "Extract concise OCR text and memory metadata from images as minified single-line valid JSON only.",
             maxOutputTokens = 384,
         )
 
@@ -702,6 +724,57 @@ class TimelineIndexer(
         )
     }
 
+    private suspend fun processTextNote(
+        item: TimelineItem,
+        gemma: GemmaSessionRunner,
+        settings: AppSettings,
+        hasEmbeddingModel: Boolean,
+    ) {
+        val noteText = item.contentText?.trim().orEmpty()
+        require(noteText.isNotEmpty()) { "Text note is empty" }
+
+        val timestampLabel = FULL_TIME_FORMAT.format(
+            Instant.ofEpochMilli(item.createdAtEpochMs).atZone(ZoneId.systemDefault()),
+        )
+
+        val metaPrompt = """
+            Analyze this personal text note written on $timestampLabel.
+            Note:
+            $noteText
+
+            Respond ONLY with minified single-line JSON (no markdown, no extra whitespace):
+            {"title":"3-6 word title","summary":"1 concise sentence","tags":["up to 4 lowercase tags"],"actionItems":[],"datesOrTimes":[],"locations":[],"ideas":[]}
+        """.trimIndent()
+
+        val extracted = runCatching {
+            val raw = gemma.generateText(
+                prompt = metaPrompt,
+                systemInstruction = "Extract concise personal memory metadata as minified single-line valid JSON only.",
+                maxOutputTokens = 256,
+                temperature = 0.1,
+            )
+            val jsonText = LlmJsonExtractor.extractObject(raw) ?: raw
+            json.decodeFromString<VoiceExtractionDto>(jsonText)
+        }.getOrNull()
+
+        repository.saveLlmExtraction(
+            id = item.id,
+            newTitle = extracted?.title?.take(64),
+            contentText = noteText,
+            summary = extracted?.summary?.takeIf { it.isNotBlank() },
+            tags = extracted?.tags?.map { it.trim() }?.filter { it.isNotEmpty() }?.distinct()?.take(5)
+                ?: emptyList(),
+            signals = ExtractedSignals(
+                actionItems = extracted?.actionItems?.filter { it.isNotBlank() } ?: emptyList(),
+                datesOrTimes = extracted?.datesOrTimes?.filter { it.isNotBlank() } ?: emptyList(),
+                locations = extracted?.locations?.filter { it.isNotBlank() } ?: emptyList(),
+                ideas = extracted?.ideas?.filter { it.isNotBlank() } ?: emptyList(),
+            ),
+            llmModelSignature = settings.gemmaModelSignature.orEmpty(),
+            status = if (hasEmbeddingModel) ProcessingStatus.QUEUED else ProcessingStatus.COMPLETED,
+        )
+    }
+
     private suspend fun generateSuggestionsWithRunner(
         gemma: GemmaSessionRunner,
         indexedItems: List<TimelineItem>,
@@ -727,8 +800,14 @@ class TimelineIndexer(
                 if (item.signals.locations.isNotEmpty()) add("places=${item.signals.locations.joinToString("; ")}")
                 if (item.signals.ideas.isNotEmpty()) add("ideas=${item.signals.ideas.joinToString("; ")}")
             }.joinToString(" | ")
+            val kindTag = when (item.type) {
+                TimelineItemType.VOICE_NOTE -> "Voice"
+                TimelineItemType.SCREENSHOT -> "Shot"
+                TimelineItemType.PHOTO -> "Photo"
+                TimelineItemType.TEXT_NOTE -> "Note"
+            }
             buildString {
-                append("[$num] ${if (item.isVoiceNote) "Voice" else "Shot"} ($stamp): ${item.title}")
+                append("[$num] $kindTag ($stamp): ${item.title}")
                 if (!item.summary.isNullOrBlank()) append("\nSummary: ${item.summary}")
                 if (snippet.isNotBlank()) append("\nText: $snippet")
                 if (signalsLine.isNotEmpty()) append("\nSignals: $signalsLine")
@@ -788,18 +867,20 @@ class TimelineIndexer(
         }
     }
 
-    private fun loadScreenshotJpegBytes(
+    private fun loadVisualJpegBytes(
         item: TimelineItem,
         maxPixels: Int,
         maxEdgePx: Int,
         jpegQuality: Int,
     ): ByteArray? {
-        val source = if (!item.mediaUri.isNullOrBlank()) {
-            // Read directly from the original system MediaStore image; never silently fall back
-            // to a stale cached thumbnail if the user deleted the screenshot from Gallery.
-            runCatching { ImageDecoder.createSource(context.contentResolver, Uri.parse(item.mediaUri)) }.getOrNull()
-        } else {
-            repository.thumbFileFor(item)?.let { file ->
+        val localFile = repository.localImageFileFor(item)
+        val source = when {
+            localFile != null -> runCatching { ImageDecoder.createSource(localFile) }.getOrNull()
+            !item.mediaUri.isNullOrBlank() ->
+                // Read directly from the original system MediaStore image; never silently fall back
+                // to a stale cached thumbnail if the user deleted the screenshot from Gallery.
+                runCatching { ImageDecoder.createSource(context.contentResolver, Uri.parse(item.mediaUri)) }.getOrNull()
+            else -> repository.thumbFileFor(item)?.let { file ->
                 runCatching { ImageDecoder.createSource(file) }.getOrNull()
             }
         } ?: return null

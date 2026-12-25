@@ -16,6 +16,8 @@ enum class AcceleratorBackend(
 enum class TimelineItemType {
     VOICE_NOTE,
     SCREENSHOT,
+    PHOTO,
+    TEXT_NOTE,
 }
 
 @Serializable
@@ -50,8 +52,9 @@ data class TimelineItem(
     val durationMs: Long = 0L,
     val fileSizeBytes: Long = 0L,
     val audioMeta: AudioMetadata? = null,
-    // Screenshot properties
+    // Screenshot & imported photo properties
     val mediaUri: String? = null,
+    val localImageFileName: String? = null,
     val thumbFileName: String? = null,
     val imageWidth: Int = 0,
     val imageHeight: Int = 0,
@@ -67,10 +70,38 @@ data class TimelineItem(
 ) {
     val isVoiceNote: Boolean get() = type == TimelineItemType.VOICE_NOTE
     val isScreenshot: Boolean get() = type == TimelineItemType.SCREENSHOT
+    val isPhoto: Boolean get() = type == TimelineItemType.PHOTO
+    val isTextNote: Boolean get() = type == TimelineItemType.TEXT_NOTE
+    val isVisualMedia: Boolean get() = type == TimelineItemType.SCREENSHOT || type == TimelineItemType.PHOTO
 
     val isIndexed: Boolean
         get() = processingStatus == ProcessingStatus.COMPLETED && !contentText.isNullOrBlank()
 }
+
+/**
+ * Shared predicate determining whether [item] still needs indexing under [settings].
+ * Used consistently across the Timeline nav badge, ManualIndexingBar, Unindexed filter,
+ * and periodic indexing reminder notifications.
+ */
+fun isItemUnindexed(
+    item: TimelineItem,
+    settings: AppSettings,
+    hasGemmaModel: Boolean = !settings.gemmaModelPath.isNullOrBlank() && java.io.File(settings.gemmaModelPath).exists(),
+    hasEmbedModel: Boolean = !settings.embeddingModelPath.isNullOrBlank() && java.io.File(settings.embeddingModelPath).exists(),
+): Boolean {
+    if (item.processingStatus != ProcessingStatus.COMPLETED) return true
+    if (item.contentText.isNullOrBlank()) return true
+    if (hasGemmaModel && item.llmModelSignature != settings.gemmaModelSignature) return true
+    if (hasEmbedModel && item.embedModelSignature != settings.embeddingModelSignature) return true
+    return false
+}
+
+fun countUnindexedItems(
+    items: List<TimelineItem>,
+    settings: AppSettings,
+    hasGemmaModel: Boolean = !settings.gemmaModelPath.isNullOrBlank() && java.io.File(settings.gemmaModelPath).exists(),
+    hasEmbedModel: Boolean = !settings.embeddingModelPath.isNullOrBlank() && java.io.File(settings.embeddingModelPath).exists(),
+): Int = items.count { isItemUnindexed(it, settings, hasGemmaModel, hasEmbedModel) }
 
 data class TimelineChunk(
     val id: Long = 0L,

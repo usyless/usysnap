@@ -7,19 +7,24 @@ import android.os.Bundle
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import uk.usyless.usysnap.ai.AiWorkerClient
 import uk.usyless.usysnap.ai.ModelStorageManager
 import uk.usyless.usysnap.audio.HighQualityAudioRecorder
 import uk.usyless.usysnap.audio.WavAudioPlayer
+import uk.usyless.usysnap.data.DataBackupManager
 import uk.usyless.usysnap.data.NoOpCapturePostProcessor
 import uk.usyless.usysnap.data.ScreenshotProcessor
 import uk.usyless.usysnap.data.SettingsRepository
 import uk.usyless.usysnap.data.TimelineDatabase
 import uk.usyless.usysnap.data.TimelineRepository
 import uk.usyless.usysnap.data.VoiceNoteProcessor
+import uk.usyless.usysnap.data.countUnindexedItems
 import uk.usyless.usysnap.snapkey.ScreenshotCaptureTracker
 import uk.usyless.usysnap.snapkey.SnapKeyListenerService
+import uk.usyless.usysnap.system.IndexingReminderScheduler
 import uk.usyless.usysnap.ui.MindSpaceCoordinator
 import uk.usyless.usysnap.ui.ThumbnailLoader
 
@@ -44,6 +49,7 @@ class AppContainer(application: Application) {
 
     val modelStorageManager = ModelStorageManager(application)
     val aiWorkerClient = AiWorkerClient(application, timelineRepository)
+    val dataBackupManager = DataBackupManager(application, timelineRepository, settingsRepository)
 
     val mindSpaceCoordinator = MindSpaceCoordinator(
         app = application,
@@ -96,6 +102,31 @@ class UsySnapApp : Application() {
 
         appScope.launch {
             container.timelineRepository.load(recoverInterrupted = true)
+            var lastReminderKey: List<Int>? = null
+            combine(
+                container.timelineRepository.items,
+                container.settingsRepository.settingsFlow,
+            ) { items, settings ->
+                val unindexed = countUnindexedItems(items, settings)
+                val key = listOf(
+                    if (settings.indexingReminderEnabled) 1 else 0,
+                    settings.indexingReminderIntervalHours,
+                    settings.indexingReminderStartHour,
+                    settings.indexingReminderEndHour,
+                )
+                Triple(settings, unindexed, key)
+            }.distinctUntilChanged { a, b ->
+                a.second == b.second && a.third == b.third
+            }.collect { (settings, unindexed, key) ->
+                val settingsChanged = lastReminderKey != null && lastReminderKey != key
+                lastReminderKey = key
+                IndexingReminderScheduler.syncSchedule(
+                    context = this@UsySnapApp,
+                    settings = settings,
+                    unindexedCount = unindexed,
+                    forceReschedule = settingsChanged,
+                )
+            }
         }
     }
 

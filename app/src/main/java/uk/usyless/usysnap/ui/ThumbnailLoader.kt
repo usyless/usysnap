@@ -43,10 +43,19 @@ object ThumbnailLoader {
 
     suspend fun loadFullImage(
         context: Context,
+        localImageFile: File? = null,
         mediaUri: String?,
         fallbackThumbFile: File?,
         maxEdgePx: Int = 1800,
     ): ImageBitmap? = withContext(Dispatchers.IO) {
+        if (localImageFile != null && localImageFile.exists()) {
+            decodeScaled(
+                context = context,
+                thumbFile = localImageFile,
+                mediaUri = null,
+                maxEdgePx = maxEdgePx,
+            )?.asImageBitmap()?.let { return@withContext it }
+        }
         decodeScaled(
             context = context,
             thumbFile = null,

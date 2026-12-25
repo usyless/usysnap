@@ -229,4 +229,9 @@ data class AppSettings(
     val embeddingBackend: AcceleratorBackend = AcceleratorBackend.GPU,
     val transcriptionLanguage: String = "English",
     val deleteOriginalModelAfterImport: Boolean = false,
+    // Unindexed reminder notification settings (default: every 4h between 12:00 and 00:00)
+    val indexingReminderEnabled: Boolean = true,
+    val indexingReminderIntervalHours: Int = 4,
+    val indexingReminderStartHour: Int = 12,
+    val indexingReminderEndHour: Int = 0,
 )

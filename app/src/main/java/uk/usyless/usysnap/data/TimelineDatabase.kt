@@ -84,6 +84,7 @@ class TimelineDatabase private constructor(
                     file_size_bytes INTEGER NOT NULL DEFAULT 0,
                     audio_meta_json TEXT,
                     media_uri TEXT,
+                    local_image_file_name TEXT,
                     thumb_file_name TEXT,
                     image_width INTEGER NOT NULL DEFAULT 0,
                     image_height INTEGER NOT NULL DEFAULT 0,
@@ -227,32 +228,37 @@ class TimelineDatabase private constructor(
 
     fun upsertItem(item: TimelineItem) = withDb { conn ->
         inWriteTransactionLocked(conn) {
-            conn.prepare(UPSERT_ITEM_SQL).use { stmt ->
-                stmt.bindText(1, item.id)
-                stmt.bindText(2, item.type.name)
-                stmt.bindText(3, item.title)
-                stmt.bindLong(4, if (item.isDefaultTitle) 1L else 0L)
-                stmt.bindLong(5, item.createdAtEpochMs)
-                stmt.bindLong(6, item.updatedAtEpochMs)
-                stmt.bindTextOrNull(7, item.audioFileName)
-                stmt.bindLong(8, item.durationMs)
-                stmt.bindLong(9, item.fileSizeBytes)
-                stmt.bindTextOrNull(10, item.audioMeta?.let { json.encodeToString(it) })
-                stmt.bindTextOrNull(11, item.mediaUri)
-                stmt.bindTextOrNull(12, item.thumbFileName)
-                stmt.bindLong(13, item.imageWidth.toLong())
-                stmt.bindLong(14, item.imageHeight.toLong())
-                stmt.bindTextOrNull(15, item.contentText)
-                stmt.bindTextOrNull(16, item.summary)
-                stmt.bindText(17, json.encodeToString(item.tags))
-                stmt.bindText(18, json.encodeToString(item.signals))
-                stmt.bindText(19, item.processingStatus.name)
-                stmt.bindTextOrNull(20, item.processingError)
-                stmt.bindTextOrNull(21, item.llmModelSignature)
-                stmt.bindTextOrNull(22, item.embedModelSignature)
-                stmt.step()
-            }
+            upsertItemLocked(conn, item)
             syncFtsLocked(conn, item)
+        }
+    }
+
+    private fun upsertItemLocked(conn: SQLiteConnection, item: TimelineItem) {
+        conn.prepare(UPSERT_ITEM_SQL).use { stmt ->
+            stmt.bindText(1, item.id)
+            stmt.bindText(2, item.type.name)
+            stmt.bindText(3, item.title)
+            stmt.bindLong(4, if (item.isDefaultTitle) 1L else 0L)
+            stmt.bindLong(5, item.createdAtEpochMs)
+            stmt.bindLong(6, item.updatedAtEpochMs)
+            stmt.bindTextOrNull(7, item.audioFileName)
+            stmt.bindLong(8, item.durationMs)
+            stmt.bindLong(9, item.fileSizeBytes)
+            stmt.bindTextOrNull(10, item.audioMeta?.let { json.encodeToString(it) })
+            stmt.bindTextOrNull(11, item.mediaUri)
+            stmt.bindTextOrNull(12, item.localImageFileName)
+            stmt.bindTextOrNull(13, item.thumbFileName)
+            stmt.bindLong(14, item.imageWidth.toLong())
+            stmt.bindLong(15, item.imageHeight.toLong())
+            stmt.bindTextOrNull(16, item.contentText)
+            stmt.bindTextOrNull(17, item.summary)
+            stmt.bindText(18, json.encodeToString(item.tags))
+            stmt.bindText(19, json.encodeToString(item.signals))
+            stmt.bindText(20, item.processingStatus.name)
+            stmt.bindTextOrNull(21, item.processingError)
+            stmt.bindTextOrNull(22, item.llmModelSignature)
+            stmt.bindTextOrNull(23, item.embedModelSignature)
+            stmt.step()
         }
     }
 
@@ -302,7 +308,7 @@ class TimelineDatabase private constructor(
                 """
                 UPDATE timeline_items
                 SET processing_status = CASE
-                        WHEN content_text IS NOT NULL AND content_text != '' THEN ?
+                        WHEN llm_model_sig IS NOT NULL AND llm_model_sig != '' THEN ?
                         ELSE ?
                     END,
                     updated_at_ms = ?
@@ -423,6 +429,116 @@ class TimelineDatabase private constructor(
         }
     }
 
+    fun loadAllChunksFull(): List<TimelineChunk> = withDb { conn ->
+        val result = ArrayList<TimelineChunk>()
+        conn.prepare(
+            "SELECT id, item_id, chunk_index, chunk_text, embedding_blob, model_sig FROM timeline_chunks ORDER BY item_id, chunk_index",
+        ).use { stmt ->
+            while (stmt.step()) {
+                val vector = decodeFloatArray(stmt.getBlob(4))
+                if (vector.isNotEmpty()) {
+                    result.add(
+                        TimelineChunk(
+                            id = stmt.getLong(0),
+                            itemId = stmt.getText(1),
+                            chunkIndex = stmt.getLong(2).toInt(),
+                            chunkText = stmt.getText(3),
+                            embedding = vector,
+                            modelSignature = stmt.getText(5),
+                        ),
+                    )
+                }
+            }
+        }
+        result
+    }
+
+    /**
+     * Atomically replaces all timeline items, vector chunks, suggestions, and saved chats
+     * during a global backup restore, rebuilding the FTS5 index cleanly.
+     */
+    fun replaceAllData(
+        items: List<TimelineItem>,
+        chunks: List<TimelineChunk>,
+        suggestions: List<TimelineSuggestion>,
+        savedChats: List<SavedChat>,
+    ) = withDb { conn ->
+        inWriteTransactionLocked(conn) {
+            conn.execSQL("DELETE FROM saved_chats")
+            conn.execSQL("DELETE FROM timeline_suggestions")
+            conn.execSQL("DELETE FROM timeline_chunks")
+            conn.execSQL("DELETE FROM timeline_fts")
+            conn.execSQL("DELETE FROM timeline_items")
+
+            for (item in items) {
+                upsertItemLocked(conn, item)
+                syncFtsLocked(conn, item)
+            }
+
+            val validItemIds = items.map { it.id }.toSet()
+            conn.prepare(
+                """
+                INSERT INTO timeline_chunks (item_id, chunk_index, chunk_text, embedding_blob, embedding_dim, model_sig)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """.trimIndent(),
+            ).use { stmt ->
+                for (chunk in chunks) {
+                    if (chunk.itemId !in validItemIds || chunk.embedding.isEmpty()) continue
+                    stmt.reset()
+                    stmt.clearBindings()
+                    stmt.bindText(1, chunk.itemId)
+                    stmt.bindLong(2, chunk.chunkIndex.toLong())
+                    stmt.bindText(3, chunk.chunkText)
+                    stmt.bindBlob(4, encodeFloatArray(chunk.embedding))
+                    stmt.bindLong(5, chunk.embedding.size.toLong())
+                    stmt.bindText(6, chunk.modelSignature)
+                    stmt.step()
+                }
+            }
+
+            conn.prepare(
+                """
+                INSERT OR REPLACE INTO timeline_suggestions
+                    (id, category, title, detail, time_hint, location_hint, source_item_ids_json, created_at_ms, dismissed)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """.trimIndent(),
+            ).use { stmt ->
+                for (s in suggestions) {
+                    stmt.reset()
+                    stmt.clearBindings()
+                    stmt.bindText(1, s.id)
+                    stmt.bindText(2, s.category.name)
+                    stmt.bindText(3, s.title)
+                    stmt.bindText(4, s.detail)
+                    stmt.bindTextOrNull(5, s.timeHint)
+                    stmt.bindTextOrNull(6, s.locationHint)
+                    stmt.bindText(7, json.encodeToString(s.sourceItemIds))
+                    stmt.bindLong(8, s.createdAtEpochMs)
+                    stmt.bindLong(9, if (s.dismissed) 1L else 0L)
+                    stmt.step()
+                }
+            }
+
+            conn.prepare(
+                """
+                INSERT OR REPLACE INTO saved_chats (id, title, created_at_ms, updated_at_ms, turns_json)
+                VALUES (?, ?, ?, ?, ?)
+                """.trimIndent(),
+            ).use { stmt ->
+                for (chat in savedChats) {
+                    stmt.reset()
+                    stmt.clearBindings()
+                    stmt.bindText(1, chat.id)
+                    stmt.bindText(2, chat.title)
+                    stmt.bindLong(3, chat.createdAtEpochMs)
+                    stmt.bindLong(4, chat.updatedAtEpochMs)
+                    stmt.bindText(5, json.encodeToString(chat.turns))
+                    stmt.step()
+                }
+            }
+        }
+    }
+
     fun loadAllChunks(expectedModelSignature: String? = null): List<StoredChunkSummary> = withDb { conn ->
         val result = ArrayList<StoredChunkSummary>()
         val sql = if (expectedModelSignature != null) {
@@ -520,7 +636,7 @@ class TimelineDatabase private constructor(
             conn.prepare(
                 """
                 UPDATE timeline_items
-                SET content_text = NULL,
+                SET content_text = CASE WHEN type = 'TEXT_NOTE' THEN content_text ELSE NULL END,
                     summary = NULL,
                     tags_json = '[]',
                     signals_json = '{}',
@@ -536,21 +652,22 @@ class TimelineDatabase private constructor(
                 stmt.step()
             }
 
-            // Re-seed FTS5 with item titles so title search keeps working immediately
-            val titles = ArrayList<Pair<String, String>>()
-            conn.prepare("SELECT id, title FROM timeline_items").use { stmt ->
+            // Re-seed FTS5 with item titles (and original note text for TEXT_NOTE) so text search keeps working immediately
+            val seedRows = ArrayList<Triple<String, String, String>>()
+            conn.prepare("SELECT id, title, content_text FROM timeline_items").use { stmt ->
                 while (stmt.step()) {
-                    titles.add(stmt.getText(0) to stmt.getText(1))
+                    seedRows.add(Triple(stmt.getText(0), stmt.getText(1), stmt.getTextOrNull(2).orEmpty()))
                 }
             }
             conn.prepare(
-                "INSERT INTO timeline_fts (item_id, title, content_text, summary, tags_text) VALUES (?, ?, '', '', '')",
+                "INSERT INTO timeline_fts (item_id, title, content_text, summary, tags_text) VALUES (?, ?, ?, '', '')",
             ).use { stmt ->
-                for ((itemId, title) in titles) {
+                for ((itemId, title, body) in seedRows) {
                     stmt.reset()
                     stmt.clearBindings()
                     stmt.bindText(1, itemId)
                     stmt.bindText(2, title)
+                    stmt.bindText(3, body)
                     stmt.step()
                 }
             }
@@ -736,13 +853,13 @@ class TimelineDatabase private constructor(
         val audioMeta = audioMetaJson?.let {
             runCatching { json.decodeFromString<AudioMetadata>(it) }.getOrNull()
         }
-        val tagsJson = getText(16)
+        val tagsJson = getText(17)
         val tags = runCatching { json.decodeFromString<List<String>>(tagsJson) }.getOrDefault(emptyList())
-        val signalsJson = getText(17)
+        val signalsJson = getText(18)
         val signals = runCatching { json.decodeFromString<ExtractedSignals>(signalsJson) }
             .getOrDefault(ExtractedSignals())
         val status = runCatching {
-            ProcessingStatus.valueOf(getText(18))
+            ProcessingStatus.valueOf(getText(19))
         }.getOrDefault(ProcessingStatus.NONE)
 
         return TimelineItem(
@@ -757,17 +874,18 @@ class TimelineDatabase private constructor(
             fileSizeBytes = getLong(8),
             audioMeta = audioMeta,
             mediaUri = getTextOrNull(10),
-            thumbFileName = getTextOrNull(11),
-            imageWidth = getLong(12).toInt(),
-            imageHeight = getLong(13).toInt(),
-            contentText = getTextOrNull(14),
-            summary = getTextOrNull(15),
+            localImageFileName = getTextOrNull(11),
+            thumbFileName = getTextOrNull(12),
+            imageWidth = getLong(13).toInt(),
+            imageHeight = getLong(14).toInt(),
+            contentText = getTextOrNull(15),
+            summary = getTextOrNull(16),
             tags = tags,
             signals = signals,
             processingStatus = status,
-            processingError = getTextOrNull(19),
-            llmModelSignature = getTextOrNull(20),
-            embedModelSignature = getTextOrNull(21),
+            processingError = getTextOrNull(20),
+            llmModelSignature = getTextOrNull(21),
+            embedModelSignature = getTextOrNull(22),
         )
     }
 
@@ -780,13 +898,13 @@ class TimelineDatabase private constructor(
 
     companion object {
         private const val DB_NAME = "usysnap_timeline.db"
-        private const val DB_VERSION = 2
+        private const val DB_VERSION = 3
 
         private const val SELECT_ALL_ITEMS_SQL = """
             SELECT
                 id, type, title, is_default_title, created_at_ms, updated_at_ms,
                 audio_file_name, duration_ms, file_size_bytes, audio_meta_json,
-                media_uri, thumb_file_name, image_width, image_height,
+                media_uri, local_image_file_name, thumb_file_name, image_width, image_height,
                 content_text, summary, tags_json, signals_json,
                 processing_status, processing_error, llm_model_sig, embed_model_sig
             FROM timeline_items
@@ -796,10 +914,10 @@ class TimelineDatabase private constructor(
             INSERT OR REPLACE INTO timeline_items (
                 id, type, title, is_default_title, created_at_ms, updated_at_ms,
                 audio_file_name, duration_ms, file_size_bytes, audio_meta_json,
-                media_uri, thumb_file_name, image_width, image_height,
+                media_uri, local_image_file_name, thumb_file_name, image_width, image_height,
                 content_text, summary, tags_json, signals_json,
                 processing_status, processing_error, llm_model_sig, embed_model_sig
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """
 
         /**

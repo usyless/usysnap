@@ -80,7 +80,10 @@ class MindSpaceCoordinator(
     private var textFilterJob: Job? = null
     private var pendingTrashItemIds: List<String> = emptyList()
 
-    fun thumbFileFor(item: TimelineItem): File? = timelineRepository.thumbFileFor(item)
+    fun thumbFileFor(item: TimelineItem): File? =
+        timelineRepository.thumbFileFor(item) ?: timelineRepository.localImageFileFor(item)
+
+    fun localImageFileFor(item: TimelineItem): File? = timelineRepository.localImageFileFor(item)
 
     fun showMessage(text: String) {
         _messages.tryEmit(text)
@@ -474,10 +477,11 @@ class MindSpaceCoordinator(
                 deleteInternalAudio = item.isVoiceNote,
             )
             _messages.tryEmit(
-                if (item.isScreenshot) {
-                    "Removed from timeline (screenshot file kept)"
-                } else {
-                    "Deleted voice note"
+                when (item.type) {
+                    TimelineItemType.SCREENSHOT -> "Removed from timeline (screenshot file kept)"
+                    TimelineItemType.PHOTO -> "Removed photo from timeline (original gallery file kept)"
+                    TimelineItemType.TEXT_NOTE -> "Deleted note"
+                    TimelineItemType.VOICE_NOTE -> "Deleted voice note"
                 },
             )
         }
@@ -498,20 +502,23 @@ class MindSpaceCoordinator(
                 )
             }
             val shots = items.count { it.isScreenshot }
-            val notes = items.count { it.isVoiceNote }
-            val msg = when {
-                shots > 0 && notes > 0 -> "Removed $shots screenshot(s) (files kept) & deleted $notes voice note(s)"
-                shots > 0 -> "Removed $shots screenshot(s) from timeline (files kept)"
-                else -> "Deleted $notes voice note(s)"
+            val photos = items.count { it.isPhoto }
+            val textNotes = items.count { it.isTextNote }
+            val voiceNotes = items.count { it.isVoiceNote }
+            val parts = buildList {
+                if (shots > 0) add("$shots screenshot(s)")
+                if (photos > 0) add("$photos photo(s)")
+                if (voiceNotes > 0) add("$voiceNotes voice note(s)")
+                if (textNotes > 0) add("$textNotes note(s)")
             }
-            _messages.tryEmit(msg)
+            _messages.tryEmit("Removed ${parts.joinToString(", ")}")
         }
     }
 
     fun prepareTrashScreenshotsRequest(items: List<TimelineItem>): IntentSenderRequest? {
-        val voiceNotes = items.filter { it.isVoiceNote }
-        if (voiceNotes.isNotEmpty()) {
-            removeItemsFromTimeline(voiceNotes)
+        val nonScreenshots = items.filter { !it.isScreenshot }
+        if (nonScreenshots.isNotEmpty()) {
+            removeItemsFromTimeline(nonScreenshots)
         }
         val screenshots = items.filter { it.isScreenshot }
         if (screenshots.isEmpty()) return null
@@ -564,10 +571,20 @@ class MindSpaceCoordinator(
     }
 
     fun buildShareIntent(item: TimelineItem): Intent? {
+        if (item.isTextNote) {
+            val body = item.contentText?.takeIf { it.isNotBlank() } ?: item.summary.orEmpty()
+            val text = if (!item.isDefaultTitle && body.isNotBlank()) "${item.title}\n\n$body" else body.ifBlank { item.title }
+            return Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_SUBJECT, item.title)
+                putExtra(Intent.EXTRA_TEXT, text)
+            }
+        }
         val uri = timelineRepository.shareUriFor(item) ?: return null
         val mime = when (item.type) {
             TimelineItemType.VOICE_NOTE -> item.audioMeta?.encoding?.mimeType ?: "audio/*"
-            TimelineItemType.SCREENSHOT -> "image/*"
+            TimelineItemType.SCREENSHOT, TimelineItemType.PHOTO -> "image/*"
+            TimelineItemType.TEXT_NOTE -> "text/plain"
         }
         return Intent(Intent.ACTION_SEND).apply {
             type = mime
@@ -580,13 +597,23 @@ class MindSpaceCoordinator(
     fun buildMultiShareIntent(items: List<TimelineItem>): Intent? {
         if (items.isEmpty()) return null
         if (items.size == 1) return buildShareIntent(items.first())
+        if (items.all { it.isTextNote }) {
+            val combined = items.joinToString("\n\n---\n\n") { item ->
+                val body = item.contentText.orEmpty()
+                if (body.isNotBlank()) "${item.title}\n$body" else item.title
+            }
+            return Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_TEXT, combined)
+            }
+        }
         val uris = ArrayList<Uri>()
         items.forEach { item ->
             timelineRepository.shareUriFor(item)?.let { uris.add(it) }
         }
         if (uris.isEmpty()) return null
         val allAudio = items.all { it.isVoiceNote }
-        val allImages = items.all { it.isScreenshot }
+        val allImages = items.all { it.isVisualMedia }
         val mime = when {
             allAudio -> "audio/*"
             allImages -> "image/*"

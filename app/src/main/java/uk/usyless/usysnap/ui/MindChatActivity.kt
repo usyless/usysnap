@@ -198,6 +198,7 @@ class MindChatActivity : ComponentActivity() {
                         item = latest,
                         playbackState = playbackState,
                         thumbFile = coordinator.thumbFileFor(latest),
+                        localImageFile = coordinator.localImageFileFor(latest),
                         onDismiss = { selectedDetailItem = null },
                         onTogglePlay = { coordinator.togglePlay(latest) },
                         onSeek = { coordinator.seekPlay(latest, it) },
@@ -206,6 +207,7 @@ class MindChatActivity : ComponentActivity() {
                             cm?.setPrimaryClip(ClipData.newPlainText("UsySnap text", text))
                             coordinator.showMessage("Copied text")
                         },
+                        onScheduleFeedback = coordinator::showMessage,
                         onShare = {
                             coordinator.buildShareIntent(latest)?.let { share ->
                                 try {
@@ -296,12 +298,23 @@ class MindChatActivity : ComponentActivity() {
                             },
                         )
                     } else {
+                        val deleteTitle = when {
+                            target.isPhoto -> "Remove imported photo?"
+                            target.isTextNote -> "Delete text note?"
+                            else -> "Delete voice note?"
+                        }
+                        val deleteBody = when {
+                            target.isPhoto ->
+                                "This removes \"${target.title}\" and its AI index from UsySnap. Your original photo in Gallery is untouched."
+                            target.isTextNote ->
+                                "This permanently deletes \"${target.title}\" and its AI summary & embeddings."
+                            else ->
+                                "This permanently deletes \"${target.title}\" (${formatTimelineFileSize(target.fileSizeBytes)}) and its transcript & embeddings."
+                        }
                         AlertDialog(
                             onDismissRequest = { itemToDelete = null },
-                            title = { Text("Delete voice note?") },
-                            text = {
-                                Text("This permanently deletes \"${target.title}\" (${formatTimelineFileSize(target.fileSizeBytes)}) and its transcript & embeddings.")
-                            },
+                            title = { Text(deleteTitle) },
+                            text = { Text(deleteBody) },
                             confirmButton = {
                                 TextButton(
                                     onClick = {
@@ -309,7 +322,10 @@ class MindChatActivity : ComponentActivity() {
                                         itemToDelete = null
                                     },
                                 ) {
-                                    Text("Delete", color = MaterialTheme.colorScheme.error)
+                                    Text(
+                                        text = if (target.isPhoto) "Remove" else "Delete",
+                                        color = MaterialTheme.colorScheme.error,
+                                    )
                                 }
                             },
                             dismissButton = {
