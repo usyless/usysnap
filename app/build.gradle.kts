@@ -57,7 +57,7 @@ android {
     signingConfigs {
         if (releaseSigningAvailable) {
             create("release") {
-                storeFile = file(props["RELEASE_STORE_FILE"] as String)
+                storeFile = rootProject.file(props["RELEASE_STORE_FILE"] as String)
                 storePassword = props["RELEASE_STORE_PASSWORD"] as String
                 keyAlias = props["RELEASE_KEY_ALIAS"] as String
                 keyPassword = props["RELEASE_KEY_PASSWORD"] as String

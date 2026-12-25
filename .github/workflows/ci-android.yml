@@ -33,14 +33,18 @@ jobs:
         if: ${{ env.HAS_KEYSTORE == 'true' }}
         env:
           HAS_KEYSTORE: ${{ secrets.RELEASE_KEYSTORE_FILE != '' }}
+          RELEASE_KEYSTORE_FILE: ${{ secrets.RELEASE_KEYSTORE_FILE }}
+          RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
         run: |
-          echo "${{ secrets.RELEASE_KEYSTORE_FILE }}" | base64 --decode > release.keystore
-          cat <<EOF > local.properties
-          RELEASE_STORE_FILE=release.keystore
-          RELEASE_STORE_PASSWORD=${{ secrets.RELEASE_STORE_PASSWORD }}
-          RELEASE_KEY_ALIAS=${{ secrets.RELEASE_KEY_ALIAS }}
-          RELEASE_KEY_PASSWORD=${{ secrets.RELEASE_KEY_PASSWORD }}
-          EOF
+          printf '%s' "$RELEASE_KEYSTORE_FILE" | base64 --decode > release.keystore
+          {
+            printf 'RELEASE_STORE_FILE=release.keystore\n'
+            printf 'RELEASE_STORE_PASSWORD=%s\n' "$RELEASE_STORE_PASSWORD"
+            printf 'RELEASE_KEY_ALIAS=%s\n' "$RELEASE_KEY_ALIAS"
+            printf 'RELEASE_KEY_PASSWORD=%s\n' "$RELEASE_KEY_PASSWORD"
+          } > local.properties
 
       - name: Run Unit Tests
         run: ./gradlew testDebugUnitTest
