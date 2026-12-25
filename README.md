@@ -10,6 +10,21 @@ A dedicated, Android 17–only, Material 3 Expressive utility for the **OPPO Fin
 
 Inspired by the logcat mechanism in [snapkey-mapper](https://github.com/Damien-llado/snapkey-mapper), pared down to a "lite" PC-granted setup with **no `INTERNET` permission**, no wireless debugging stack, and a log reader tuned specifically for the OPPO Find X9 Pro.
 
+## Screenshots
+
+<table>
+  <tr>
+    <td align="center"><b>Snap Key</b></td>
+    <td align="center"><b>Mind Timeline</b></td>
+    <td align="center"><b>Settings</b></td>
+  </tr>
+  <tr>
+    <td align="center"><img src="assets/snap-key.jpg" alt="Snap Key screen" width="260" /></td>
+    <td align="center"><img src="assets/mind-timeline.jpg" alt="Mind Timeline screen" width="260" /></td>
+    <td align="center"><img src="assets/settings.jpg" alt="Settings screen" width="260" /></td>
+  </tr>
+</table>
+
 ---
 
 ## Key Features & Architecture
