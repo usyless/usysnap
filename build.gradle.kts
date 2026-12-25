@@ -4,12 +4,15 @@ plugins {
     alias(libs.plugins.kotlin.serialization) apply false
 }
 
-extra.set("appVersionName", "1.0.0")
-extra.set("appVersionCode", 1)
+val appVersionName = "1.0.0"
+val appVersionCode = 1
+
+extra.set("appVersionName", appVersionName)
+extra.set("appVersionCode", appVersionCode)
 
 tasks.register("printAppVersion") {
-    val vName = extra.get("appVersionName") as String
-    val vCode = extra.get("appVersionCode") as Int
+    val vName = appVersionName
+    val vCode = appVersionCode
     doLast {
         println("VERSION_NAME=$vName")
         println("VERSION_CODE=$vCode")

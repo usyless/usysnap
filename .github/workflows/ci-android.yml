@@ -26,6 +26,9 @@ jobs:
       - name: Accept Licenses
         run: yes | sdkmanager --licenses
 
+      - name: Install NDK
+        run: sdkmanager "ndk;30.0.16248370"
+
       - name: Decode keystore (if configured)
         if: ${{ env.HAS_KEYSTORE == 'true' }}
         env:
