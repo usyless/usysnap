@@ -1,7 +1,9 @@
 package uk.usyless.usysnap
 
+import android.app.Activity
 import android.app.Application
 import android.content.ComponentCallbacks2
+import android.os.Bundle
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -18,6 +20,7 @@ import uk.usyless.usysnap.data.TimelineRepository
 import uk.usyless.usysnap.data.VoiceNoteProcessor
 import uk.usyless.usysnap.snapkey.ScreenshotCaptureTracker
 import uk.usyless.usysnap.snapkey.SnapKeyListenerService
+import uk.usyless.usysnap.ui.MindSpaceCoordinator
 import uk.usyless.usysnap.ui.ThumbnailLoader
 
 /**
@@ -41,6 +44,14 @@ class AppContainer(application: Application) {
 
     val modelStorageManager = ModelStorageManager(application)
     val aiWorkerClient = AiWorkerClient(application, timelineRepository)
+
+    val mindSpaceCoordinator = MindSpaceCoordinator(
+        app = application,
+        settingsRepository = settingsRepository,
+        timelineRepository = timelineRepository,
+        audioPlayer = audioPlayer,
+        aiWorkerClient = aiWorkerClient,
+    )
 }
 
 class UsySnapApp : Application() {
@@ -48,6 +59,7 @@ class UsySnapApp : Application() {
         private set
 
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var startedActivityCount = 0
 
     override fun onCreate() {
         super.onCreate()
@@ -57,6 +69,31 @@ class UsySnapApp : Application() {
         }
         container = AppContainer(this)
         SnapKeyListenerService.ensureChannels(this)
+
+        // Track process-wide foreground state across MainActivity, MindChatActivity, and SavedChatsActivity
+        // so moving between in-app activities keeps warm models alive while true backgrounding reclaims 100% RAM.
+        registerActivityLifecycleCallbacks(
+            object : ActivityLifecycleCallbacks {
+                override fun onActivityStarted(activity: Activity) {
+                    startedActivityCount += 1
+                }
+
+                override fun onActivityStopped(activity: Activity) {
+                    startedActivityCount = (startedActivityCount - 1).coerceAtLeast(0)
+                    if (startedActivityCount == 0 && !activity.isChangingConfigurations) {
+                        ThumbnailLoader.clearAll()
+                        container.aiWorkerClient.notifyAppBackgrounded()
+                    }
+                }
+
+                override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) = Unit
+                override fun onActivityResumed(activity: Activity) = Unit
+                override fun onActivityPaused(activity: Activity) = Unit
+                override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
+                override fun onActivityDestroyed(activity: Activity) = Unit
+            },
+        )
+
         appScope.launch {
             container.timelineRepository.load(recoverInterrupted = true)
         }

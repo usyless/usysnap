@@ -3,27 +3,19 @@ package uk.usyless.usysnap.ui
 import android.app.Application
 import android.content.Intent
 import android.net.Uri
-import android.provider.MediaStore
 import androidx.activity.result.IntentSenderRequest
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.withContext
-import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import uk.usyless.usysnap.UsySnapApp
-import uk.usyless.usysnap.ai.ChatTurnContextWire
 import uk.usyless.usysnap.ai.IndexingState
 import uk.usyless.usysnap.ai.InspectedModelInfo
 import uk.usyless.usysnap.ai.ModelRuntimeStatus
@@ -40,11 +32,9 @@ import uk.usyless.usysnap.data.AppSettings
 import uk.usyless.usysnap.data.AudioEncodingOption
 import uk.usyless.usysnap.data.AudioSourceOption
 import uk.usyless.usysnap.data.ChannelModeOption
-import uk.usyless.usysnap.data.ChatTurn
 import uk.usyless.usysnap.data.SampleRateOption
 import uk.usyless.usysnap.data.SavedChat
 import uk.usyless.usysnap.data.TimelineItem
-import uk.usyless.usysnap.data.TimelineItemType
 import uk.usyless.usysnap.data.TimelineSuggestion
 import uk.usyless.usysnap.snapkey.ListenerStatus
 import uk.usyless.usysnap.snapkey.SnapKeyListenerService
@@ -52,7 +42,6 @@ import uk.usyless.usysnap.snapkey.SnapScreenshotService
 import uk.usyless.usysnap.system.SetupChecker
 import uk.usyless.usysnap.system.SetupStatus
 import java.io.File
-import java.util.UUID
 
 data class SearchUiState(
     val query: String = "",
@@ -80,18 +69,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val app = application as UsySnapApp
     private val container = app.container
+    private val coordinator = container.mindSpaceCoordinator
 
-    val settings: StateFlow<AppSettings> = container.settingsRepository.settingsFlow
-        .stateIn(viewModelScope, SharingStarted.Eagerly, AppSettings())
+    val settings: StateFlow<AppSettings> = coordinator.settings
 
     val listenerStatus: StateFlow<ListenerStatus> = SnapKeyListenerService.statusFlow
     val recordingState: StateFlow<LiveRecordingState> = container.audioRecorder.state
-    val timelineItems: StateFlow<List<TimelineItem>> = container.timelineRepository.items
+    val timelineItems: StateFlow<List<TimelineItem>> = coordinator.timelineItems
     val suggestions: StateFlow<List<TimelineSuggestion>> = container.timelineRepository.suggestions
-    val savedChats: StateFlow<List<SavedChat>> = container.timelineRepository.savedChats
-    val playbackState: StateFlow<PlaybackState> = container.audioPlayer.state
-    val indexingState: StateFlow<IndexingState> = container.aiWorkerClient.indexingState
-    val modelRuntimeStatus: StateFlow<ModelRuntimeStatus> = container.aiWorkerClient.runtimeStatus
+    val savedChats: StateFlow<List<SavedChat>> = coordinator.savedChats
+    val playbackState: StateFlow<PlaybackState> = coordinator.playbackState
+    val indexingState: StateFlow<IndexingState> = coordinator.indexingState
+    val modelRuntimeStatus: StateFlow<ModelRuntimeStatus> = coordinator.modelRuntimeStatus
+
+    val searchState: StateFlow<SearchUiState> = coordinator.searchState
+    val activeChat: StateFlow<ActiveChatSession?> = coordinator.activeChat
+    val messages: SharedFlow<String> = coordinator.messages
+    val openChatEvents: SharedFlow<Unit> = coordinator.openChatEvents
 
     private val refreshTick = MutableStateFlow(0)
 
@@ -110,12 +104,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _hardwareCapabilities = MutableStateFlow(AudioDeviceInspector.inspect(app))
     val hardwareCapabilities: StateFlow<AudioHardwareCapabilities> = _hardwareCapabilities.asStateFlow()
 
-    private val _searchState = MutableStateFlow(SearchUiState())
-    val searchState: StateFlow<SearchUiState> = _searchState.asStateFlow()
-
-    private val _activeChat = MutableStateFlow<ActiveChatSession?>(null)
-    val activeChat: StateFlow<ActiveChatSession?> = _activeChat.asStateFlow()
-
     private val _modelImportState = MutableStateFlow(ModelImportState())
     val modelImportState: StateFlow<ModelImportState> = _modelImportState.asStateFlow()
 
@@ -127,13 +115,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _availableModelFiles = MutableStateFlow<List<File>>(emptyList())
     val availableModelFiles: StateFlow<List<File>> = _availableModelFiles.asStateFlow()
-
-    private val _messages = MutableSharedFlow<String>(extraBufferCapacity = 6)
-    val messages: SharedFlow<String> = _messages.asSharedFlow()
-
-    private var activeSearchJob: Job? = null
-    private var textFilterJob: Job? = null
-    private var pendingTrashItemIds: List<String> = emptyList()
 
     private var lastInspectedGemmaPath: String? = null
     private var lastInspectedEmbedPath: String? = null
@@ -170,7 +151,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun modelsDirectoryHint(): String = container.modelStorageManager.externalModelsPathHint()
 
-    fun thumbFileFor(item: TimelineItem): File? = container.timelineRepository.thumbFileFor(item)
+    fun thumbFileFor(item: TimelineItem): File? = coordinator.thumbFileFor(item)
 
     fun refreshSystemState() {
         refreshTick.value += 1
@@ -192,7 +173,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun startListener() {
         val status = SetupChecker.check(app, settings.value)
         if (!status.hasReadLogs) {
-            _messages.tryEmit("Grant READ_LOGS via ADB first.")
+            coordinator.showMessage("Grant READ_LOGS via ADB first.")
             return
         }
         viewModelScope.launch {
@@ -211,7 +192,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun restartListener() {
         val status = SetupChecker.check(app, settings.value)
         if (!status.hasReadLogs) {
-            _messages.tryEmit("Grant READ_LOGS via ADB first.")
+            coordinator.showMessage("Grant READ_LOGS via ADB first.")
             return
         }
         viewModelScope.launch {
@@ -219,7 +200,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             delay(350L)
             container.settingsRepository.setListenerDesired(true)
             SnapKeyListenerService.start(app)
-            _messages.tryEmit("Listener restarted")
+            coordinator.showMessage("Listener restarted")
         }
     }
 
@@ -227,13 +208,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val now = System.currentTimeMillis()
         val ok = SnapScreenshotService.takeNativeScreenshot()
         if (!ok) {
-            _messages.tryEmit("Enable UsySnap Screenshot Trigger in Accessibility settings first.")
+            coordinator.showMessage("Enable UsySnap Screenshot Trigger in Accessibility settings first.")
             return
         }
         viewModelScope.launch {
             val captured = container.screenshotCaptureTracker.captureTriggeredScreenshot(now)
             if (captured != null) {
-                _messages.tryEmit("Screenshot added to Timeline")
+                coordinator.showMessage("Screenshot added to Timeline")
             }
         }
     }
@@ -243,7 +224,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             container.audioPlayer.stop()
             val ok = container.audioRecorder.start(settings.value)
             if (!ok) {
-                _messages.tryEmit(container.audioRecorder.state.value.lastError ?: "Could not start recording.")
+                coordinator.showMessage(container.audioRecorder.state.value.lastError ?: "Could not start recording.")
             }
         }
     }
@@ -253,7 +234,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val saved = container.audioRecorder.stopAndSave()
             if (saved != null) {
                 val secs = "%.1fs".format(saved.durationMs / 1000.0)
-                _messages.tryEmit("Saved voice note ($secs)")
+                coordinator.showMessage("Saved voice note ($secs)")
             }
         }
     }
@@ -268,170 +249,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     // --- Timeline Playback & Item Actions ---
 
-    fun togglePlay(item: TimelineItem) {
-        if (!item.isVoiceNote) return
-        val file = container.timelineRepository.audioFileFor(item) ?: return
-        viewModelScope.launch {
-            container.audioPlayer.togglePlay(item.id, file)
-        }
-    }
+    fun togglePlay(item: TimelineItem) = coordinator.togglePlay(item)
 
-    fun seekPlay(item: TimelineItem, fraction: Float) {
-        if (!item.isVoiceNote) return
-        val file = container.timelineRepository.audioFileFor(item) ?: return
-        viewModelScope.launch {
-            container.audioPlayer.seekTo(item.id, file, fraction)
-        }
-    }
+    fun seekPlay(item: TimelineItem, fraction: Float) = coordinator.seekPlay(item, fraction)
 
-    fun renameItem(item: TimelineItem, newTitle: String) {
-        viewModelScope.launch {
-            container.timelineRepository.renameItem(item.id, newTitle)
-        }
-    }
+    fun renameItem(item: TimelineItem, newTitle: String) = coordinator.renameItem(item, newTitle)
 
-    fun removeItemFromTimeline(item: TimelineItem) {
-        viewModelScope.launch {
-            if (playbackState.value.noteId == item.id) {
-                container.audioPlayer.stop()
-            }
-            ThumbnailLoader.evict(item.id)
-            container.timelineRepository.removeFromTimeline(
-                id = item.id,
-                deleteInternalAudio = item.isVoiceNote,
-            )
-            _messages.tryEmit(
-                if (item.isScreenshot) {
-                    "Removed from timeline (screenshot file kept)"
-                } else {
-                    "Deleted voice note"
-                },
-            )
-        }
-    }
+    fun removeItemFromTimeline(item: TimelineItem) = coordinator.removeItemFromTimeline(item)
 
-    fun removeItemsFromTimeline(items: List<TimelineItem>) {
-        if (items.isEmpty()) return
-        viewModelScope.launch {
-            val ids = items.map { it.id }.toSet()
-            if (playbackState.value.noteId in ids) {
-                container.audioPlayer.stop()
-            }
-            for (item in items) {
-                ThumbnailLoader.evict(item.id)
-                container.timelineRepository.removeFromTimeline(
-                    id = item.id,
-                    deleteInternalAudio = item.isVoiceNote,
-                )
-            }
-            val shots = items.count { it.isScreenshot }
-            val notes = items.count { it.isVoiceNote }
-            val msg = when {
-                shots > 0 && notes > 0 -> "Removed $shots screenshot(s) (files kept) & deleted $notes voice note(s)"
-                shots > 0 -> "Removed $shots screenshot(s) from timeline (files kept)"
-                else -> "Deleted $notes voice note(s)"
-            }
-            _messages.tryEmit(msg)
-        }
-    }
+    fun removeItemsFromTimeline(items: List<TimelineItem>) = coordinator.removeItemsFromTimeline(items)
 
-    /**
-     * Prepares Android's system Recycling Bin confirmation [IntentSenderRequest] for one or more screenshots.
-     * Any selected voice notes are deleted immediately; missing screenshot files are cleaned from timeline.
-     */
-    fun prepareTrashScreenshotsRequest(items: List<TimelineItem>): IntentSenderRequest? {
-        val voiceNotes = items.filter { it.isVoiceNote }
-        if (voiceNotes.isNotEmpty()) {
-            removeItemsFromTimeline(voiceNotes)
-        }
-        val screenshots = items.filter { it.isScreenshot }
-        if (screenshots.isEmpty()) return null
+    fun prepareTrashScreenshotsRequest(items: List<TimelineItem>): IntentSenderRequest? =
+        coordinator.prepareTrashScreenshotsRequest(items)
 
-        val validPairs = screenshots.mapNotNull { shot ->
-            val uriStr = shot.mediaUri ?: return@mapNotNull null
-            shot to Uri.parse(uriStr)
-        }
-        if (validPairs.isEmpty()) {
-            removeItemsFromTimeline(screenshots)
-            return null
-        }
+    fun onTrashRequestResult(approved: Boolean) = coordinator.onTrashRequestResult(approved)
 
-        return runCatching {
-            val pendingIntent = MediaStore.createTrashRequest(
-                app.contentResolver,
-                validPairs.map { it.second },
-                true,
-            )
-            pendingTrashItemIds = validPairs.map { it.first.id }
-            IntentSenderRequest.Builder(pendingIntent.intentSender).build()
-        }.getOrElse {
-            removeItemsFromTimeline(screenshots)
-            _messages.tryEmit("Original screenshot file(s) not found in Gallery — removed from timeline")
-            null
-        }
-    }
+    fun buildShareIntent(item: TimelineItem): Intent? = coordinator.buildShareIntent(item)
 
-    fun prepareTrashScreenshotRequest(item: TimelineItem): IntentSenderRequest? =
-        prepareTrashScreenshotsRequest(listOf(item))
-
-    fun onTrashRequestResult(approved: Boolean) {
-        val targets = pendingTrashItemIds
-        pendingTrashItemIds = emptyList()
-        if (targets.isEmpty()) return
-        if (approved) {
-            viewModelScope.launch {
-                for (id in targets) {
-                    ThumbnailLoader.evict(id)
-                    container.timelineRepository.removeFromTimeline(id, deleteInternalAudio = false)
-                }
-                _messages.tryEmit(
-                    if (targets.size == 1) {
-                        "Moved screenshot to Recycling Bin"
-                    } else {
-                        "Moved ${targets.size} screenshots to Recycling Bin"
-                    },
-                )
-            }
-        } else {
-            _messages.tryEmit("Move to Recycling Bin cancelled")
-        }
-    }
-
-    fun buildShareIntent(item: TimelineItem): Intent? {
-        val uri = container.timelineRepository.shareUriFor(item) ?: return null
-        val mime = when (item.type) {
-            TimelineItemType.VOICE_NOTE -> item.audioMeta?.encoding?.mimeType ?: "audio/*"
-            TimelineItemType.SCREENSHOT -> "image/*"
-        }
-        return Intent(Intent.ACTION_SEND).apply {
-            type = mime
-            putExtra(Intent.EXTRA_STREAM, uri)
-            putExtra(Intent.EXTRA_SUBJECT, item.title)
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }
-    }
-
-    fun buildMultiShareIntent(items: List<TimelineItem>): Intent? {
-        if (items.isEmpty()) return null
-        if (items.size == 1) return buildShareIntent(items.first())
-        val uris = ArrayList<Uri>()
-        items.forEach { item ->
-            container.timelineRepository.shareUriFor(item)?.let { uris.add(it) }
-        }
-        if (uris.isEmpty()) return null
-        val allAudio = items.all { it.isVoiceNote }
-        val allImages = items.all { it.isScreenshot }
-        val mime = when {
-            allAudio -> "audio/*"
-            allImages -> "image/*"
-            else -> "*/*"
-        }
-        return Intent(Intent.ACTION_SEND_MULTIPLE).apply {
-            type = mime
-            putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }
-    }
+    fun buildMultiShareIntent(items: List<TimelineItem>): Intent? = coordinator.buildMultiShareIntent(items)
 
     fun dismissSuggestion(suggestionId: String) {
         viewModelScope.launch {
@@ -448,372 +283,51 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             return
         }
-        if (_searchState.value.isSearching) {
-            _messages.tryEmit("Wait for the current search query to finish before indexing.")
+        if (searchState.value.isSearching) {
+            coordinator.showMessage("Wait for the current search query to finish before indexing.")
             return
         }
         val current = settings.value
         val hasGemma = current.gemmaModelPath?.let { File(it).exists() } == true
         val hasEmbed = current.embeddingModelPath?.let { File(it).exists() } == true
         if (!hasGemma && !hasEmbed) {
-            _messages.tryEmit("Select Gemma 4 E4B & EmbeddingGemma 2 models in Settings first.")
+            coordinator.showMessage("Select Gemma 4 E4B & EmbeddingGemma 2 models in Settings first.")
             return
         }
         if (forceSuggestionsRefresh && !hasGemma) {
-            _messages.tryEmit("Add Gemma 4 E4B in Settings to refresh Mind Space insights.")
+            coordinator.showMessage("Add Gemma 4 E4B in Settings to refresh Mind Space insights.")
             return
         }
         container.aiWorkerClient.startIndexing(current, forceSuggestionsRefresh = forceSuggestionsRefresh)
     }
 
-    // --- Time-Aware Smart Search, Instant Text Filter & Multi-Turn Mind Space Chat ---
+    // --- Search & Chat Delegations ---
 
-    fun updateSearchQuery(newQuery: String) {
-        val current = _searchState.value
-        _searchState.value = current.copy(query = newQuery)
-        if (current.modePreference == SearchModePreference.TEXT_ONLY) {
-            runInstantTextFilter(newQuery)
-        } else if (newQuery.isBlank() && !current.isSearching) {
-            _searchState.value = _searchState.value.copy(
-                result = null,
-                progressMessage = "",
-                textFilterMatchIds = null,
-            )
-        }
-    }
+    fun updateSearchQuery(newQuery: String) = coordinator.updateSearchQuery(newQuery)
 
-    fun setSearchModePreference(pref: SearchModePreference) {
-        if (_searchState.value.isSearching) return
-        if (indexingState.value.isRunning && pref != SearchModePreference.TEXT_ONLY) {
-            _messages.tryEmit("AI search & chat are paused while indexing runs.")
-            return
-        }
-        val query = _searchState.value.query
-        if (pref == SearchModePreference.TEXT_ONLY) {
-            _activeChat.value = null
-            _searchState.value = _searchState.value.copy(
-                modePreference = pref,
-                result = null,
-                progressMessage = "",
-            )
-            runInstantTextFilter(query)
-        } else {
-            textFilterJob?.cancel()
-            _searchState.value = _searchState.value.copy(
-                modePreference = pref,
-                textFilterMatchIds = null,
-            )
-        }
-    }
-
-    private fun runInstantTextFilter(rawQuery: String) {
-        textFilterJob?.cancel()
-        val trimmed = rawQuery.trim()
-        if (trimmed.isEmpty()) {
-            _searchState.value = _searchState.value.copy(textFilterMatchIds = null)
-            return
-        }
-        textFilterJob = viewModelScope.launch {
-            delay(75L)
-            val matchedIds = withContext(Dispatchers.IO) {
-                val ftsIds = container.timelineRepository.searchFts(trimmed, limit = 500).keys
-                val queryLower = trimmed.lowercase()
-                val terms = queryLower.split(Regex("\\s+")).filter { it.isNotEmpty() }
-                val out = HashSet<String>(ftsIds)
-                for (item in timelineItems.value) {
-                    if (item.id in out) continue
-                    val haystack = buildString {
-                        append(item.title).append(' ')
-                        append(item.summary.orEmpty()).append(' ')
-                        append(item.contentText.orEmpty()).append(' ')
-                        append(item.tags.joinToString(" ")).append(' ')
-                        append(item.signals.actionItems.joinToString(" ")).append(' ')
-                        append(item.signals.datesOrTimes.joinToString(" ")).append(' ')
-                        append(item.signals.locations.joinToString(" ")).append(' ')
-                        append(item.signals.ideas.joinToString(" "))
-                    }.lowercase()
-                    if (haystack.contains(queryLower) || terms.all { haystack.contains(it) }) {
-                        out.add(item.id)
-                    }
-                }
-                out
-            }
-            if (_searchState.value.modePreference == SearchModePreference.TEXT_ONLY &&
-                _searchState.value.query.trim() == trimmed
-            ) {
-                _searchState.value = _searchState.value.copy(textFilterMatchIds = matchedIds)
-            }
-        }
-    }
+    fun setSearchModePreference(pref: SearchModePreference) = coordinator.setSearchModePreference(pref)
 
     fun submitSearch(
         explicitQuery: String? = null,
         explicitMode: SearchModePreference? = null,
         continueActiveChat: Boolean = false,
-    ) {
-        val currentState = _searchState.value
-        val query = (explicitQuery ?: currentState.query).trim()
-        val mode = explicitMode ?: currentState.modePreference
+    ) = coordinator.submitSearch(explicitQuery, explicitMode, continueActiveChat)
 
-        if (mode == SearchModePreference.TEXT_ONLY) {
-            _searchState.value = currentState.copy(query = query, modePreference = mode)
-            runInstantTextFilter(query)
-            return
-        }
+    fun cancelSearch() = coordinator.cancelSearch()
 
-        if (query.isEmpty()) {
-            if (!continueActiveChat) clearSearch()
-            return
-        }
-        if (indexingState.value.isRunning) {
-            _messages.tryEmit("AI search & chat are paused while indexing runs. Switch to Text for instant search.")
-            return
-        }
-        if (currentState.isSearching) {
-            _messages.tryEmit("A query is already running. Cancel it or wait for it to finish.")
-            return
-        }
+    fun clearSearch() = coordinator.clearSearch()
 
-        val existingSession = if (continueActiveChat) _activeChat.value else null
-        if (existingSession?.isContextFull == true) {
-            _messages.tryEmit("This chat reached the context limit. Start a new chat to continue.")
-            return
-        }
-        val sessionId = existingSession?.id ?: UUID.randomUUID().toString()
-        val priorTurns = existingSession?.turns?.map { turn ->
-            ChatTurnContextWire(
-                userQuery = turn.userQuery,
-                answer = turn.answer,
-                citedItemIds = turn.citedItemIds,
-            )
-        }.orEmpty()
-
-        _searchState.value = currentState.copy(
-            query = if (continueActiveChat) "" else query,
-            modePreference = mode,
-            isSearching = true,
-            isCancelling = false,
-            progressMessage = if (continueActiveChat) "Preparing follow-up…" else "Preparing query…",
-            pendingUserQuery = if (continueActiveChat) query else null,
-            textFilterMatchIds = null,
-        )
-
-        activeSearchJob = viewModelScope.launch {
-            try {
-                val result = container.aiWorkerClient.search(
-                    query = query,
-                    settings = settings.value,
-                    modePreference = mode,
-                    chatSessionId = sessionId,
-                    priorTurns = priorTurns,
-                    onProgress = { msg ->
-                        if (!_searchState.value.isCancelling) {
-                            _searchState.value = _searchState.value.copy(progressMessage = msg)
-                        }
-                    },
-                )
-
-                val structured = result.structuredAnswer
-                if (result.contextLimitReached && structured == null && existingSession != null) {
-                    _activeChat.value = existingSession.copy(
-                        contextTokensUsed = result.contextTokensUsed.coerceAtLeast(existingSession.contextTokensUsed),
-                        contextMaxTokens = result.contextMaxTokens,
-                        isContextFull = true,
-                    )
-                    _searchState.value = _searchState.value.copy(
-                        isSearching = false,
-                        isCancelling = false,
-                        progressMessage = "",
-                        pendingUserQuery = null,
-                        result = result,
-                    )
-                    _messages.tryEmit(
-                        result.statusNote
-                            ?: "This chat reached the context limit. Start a new chat to continue.",
-                    )
-                } else if (structured != null) {
-                    val now = System.currentTimeMillis()
-                    val newTurn = ChatTurn(
-                        id = UUID.randomUUID().toString(),
-                        userQuery = query,
-                        timestampMs = now,
-                        answer = structured.answer,
-                        keyPoints = structured.keyPoints,
-                        datesOrTimes = structured.datesOrTimes,
-                        locations = structured.locations,
-                        citedItemIds = structured.citedItems.map { it.id },
-                        temporalLabel = result.temporalLabel,
-                        usedSemanticSearch = result.usedSemanticSearch,
-                        statusNote = result.statusNote,
-                    )
-                    val updatedSession = if (existingSession != null) {
-                        existingSession.copy(
-                            turns = existingSession.turns + newTurn,
-                            contextTokensUsed = result.contextTokensUsed,
-                            contextMaxTokens = result.contextMaxTokens,
-                            isContextFull = result.contextLimitReached,
-                        )
-                    } else {
-                        ActiveChatSession(
-                            id = sessionId,
-                            title = query.take(64),
-                            turns = listOf(newTurn),
-                            isSaved = false,
-                            createdAtEpochMs = now,
-                            contextTokensUsed = result.contextTokensUsed,
-                            contextMaxTokens = result.contextMaxTokens,
-                            isContextFull = result.contextLimitReached,
-                        )
-                    }
-                    _activeChat.value = updatedSession
-                    if (updatedSession.isSaved) {
-                        container.timelineRepository.saveChat(
-                            SavedChat(
-                                id = updatedSession.id,
-                                title = updatedSession.title,
-                                createdAtEpochMs = updatedSession.createdAtEpochMs,
-                                updatedAtEpochMs = now,
-                                turns = updatedSession.turns,
-                            ),
-                        )
-                    }
-                    _searchState.value = _searchState.value.copy(
-                        query = "",
-                        isSearching = false,
-                        isCancelling = false,
-                        progressMessage = "",
-                        pendingUserQuery = null,
-                        result = result,
-                    )
-                } else {
-                    if (!continueActiveChat) {
-                        _activeChat.value = null
-                    }
-                    _searchState.value = _searchState.value.copy(
-                        isSearching = false,
-                        isCancelling = false,
-                        progressMessage = "",
-                        pendingUserQuery = null,
-                        result = result,
-                    )
-                }
-            } catch (_: CancellationException) {
-                _searchState.value = _searchState.value.copy(
-                    isSearching = false,
-                    isCancelling = false,
-                    progressMessage = "",
-                    pendingUserQuery = null,
-                )
-                _messages.tryEmit("Query cancelled. Models unloaded.")
-            } catch (t: Throwable) {
-                val wasCancelling = _searchState.value.isCancelling
-                _searchState.value = _searchState.value.copy(
-                    isSearching = false,
-                    isCancelling = false,
-                    progressMessage = "",
-                    pendingUserQuery = null,
-                )
-                if (wasCancelling) {
-                    _messages.tryEmit("Query cancelled. Models unloaded.")
-                } else {
-                    _messages.tryEmit("Search failed: ${t.message ?: t.javaClass.simpleName}")
-                }
-            } finally {
-                activeSearchJob = null
-            }
-        }
-    }
-
-    fun cancelSearch() {
-        val current = _searchState.value
-        if (!current.isSearching || current.isCancelling) return
-        _searchState.value = current.copy(
-            isCancelling = true,
-            progressMessage = "Stopping active model & freeing memory…",
-        )
-        container.aiWorkerClient.cancelActiveSearch()
-    }
-
-    fun clearSearch() {
-        if (_searchState.value.isSearching) return
-        textFilterJob?.cancel()
-        _activeChat.value = null
-        _searchState.value = SearchUiState(modePreference = _searchState.value.modePreference)
-    }
-
-    fun toggleSaveActiveChat() {
-        val session = _activeChat.value ?: return
-        if (session.turns.isEmpty()) return
-        viewModelScope.launch {
-            if (session.isSaved) {
-                container.timelineRepository.deleteSavedChat(session.id)
-                _activeChat.value = session.copy(isSaved = false)
-                _messages.tryEmit("Removed chat from history")
-            } else {
-                val now = System.currentTimeMillis()
-                container.timelineRepository.saveChat(
-                    SavedChat(
-                        id = session.id,
-                        title = session.title,
-                        createdAtEpochMs = session.createdAtEpochMs,
-                        updatedAtEpochMs = now,
-                        turns = session.turns,
-                    ),
-                )
-                _activeChat.value = session.copy(isSaved = true)
-                _messages.tryEmit("Chat saved to history")
-            }
-        }
-    }
-
-    fun openSavedChat(chat: SavedChat) {
-        if (_searchState.value.isSearching) return
-        textFilterJob?.cancel()
-        _activeChat.value = ActiveChatSession(
-            id = chat.id,
-            title = chat.title,
-            turns = chat.turns,
-            isSaved = true,
-            createdAtEpochMs = chat.createdAtEpochMs,
-        )
-        _searchState.value = _searchState.value.copy(
-            query = "",
-            modePreference = SearchModePreference.ASK_LLM,
-            result = null,
-            textFilterMatchIds = null,
-        )
-    }
-
-    fun deleteSavedChat(chatId: String) {
-        viewModelScope.launch {
-            container.timelineRepository.deleteSavedChat(chatId)
-            val current = _activeChat.value
-            if (current != null && current.id == chatId) {
-                _activeChat.value = current.copy(isSaved = false)
-            }
-            _messages.tryEmit("Saved chat deleted")
-        }
-    }
-
-    fun unloadWarmModels() {
-        if (indexingState.value.isRunning || _searchState.value.isSearching) return
-        container.aiWorkerClient.shutdownWorkerNow()
-        _messages.tryEmit("Unloaded AI model from memory")
-    }
-
-    fun onAppBackgrounded() {
-        container.aiWorkerClient.notifyAppBackgrounded()
-    }
+    fun unloadWarmModels() = coordinator.unloadWarmModels()
 
     // --- Model Selection & Purge-on-Change ---
 
     fun importModelFromUri(uri: Uri, slot: ModelSlot) {
         if (_modelImportState.value.isImporting) {
-            _messages.tryEmit("Another model import is already in progress.")
+            coordinator.showMessage("Another model import is already in progress.")
             return
         }
-        if (indexingState.value.isRunning || _searchState.value.isSearching) {
-            _messages.tryEmit("Stop indexing or wait for search before changing models.")
+        if (indexingState.value.isRunning || searchState.value.isSearching) {
+            coordinator.showMessage("Stop indexing or wait for search before changing models.")
             return
         }
         viewModelScope.launch {
@@ -830,7 +344,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             val (stagedFile, displayName) = stagedResult.getOrElse { err ->
                 _modelImportState.value = ModelImportState()
-                _messages.tryEmit(err.message ?: "Failed to copy model file")
+                coordinator.showMessage(err.message ?: "Failed to copy model file")
                 return@launch
             }
 
@@ -842,13 +356,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }.getOrElse { err ->
                 stagedFile.delete()
                 _modelImportState.value = ModelImportState()
-                _messages.tryEmit("Validation failed: ${err.message ?: err.javaClass.simpleName}")
+                coordinator.showMessage("Validation failed: ${err.message ?: err.javaClass.simpleName}")
                 return@launch
             }
             if (inspected == null) {
                 stagedFile.delete()
                 _modelImportState.value = ModelImportState()
-                _messages.tryEmit("Could not read .litertlm model metadata.")
+                coordinator.showMessage("Could not read .litertlm model metadata.")
                 return@launch
             }
 
@@ -871,14 +385,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     extraSuffix = if (deletedOriginal) " Original download removed." else "",
                 )
             }.onFailure { err ->
-                _messages.tryEmit(err.message ?: "Failed to import model")
+                coordinator.showMessage(err.message ?: "Failed to import model")
             }
         }
     }
 
     fun selectScannedModel(file: File, slot: ModelSlot) {
-        if (indexingState.value.isRunning || _searchState.value.isSearching) {
-            _messages.tryEmit("Stop indexing or wait for search before changing models.")
+        if (indexingState.value.isRunning || searchState.value.isSearching) {
+            coordinator.showMessage("Stop indexing or wait for search before changing models.")
             return
         }
         viewModelScope.launch {
@@ -886,15 +400,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val inspected = runCatching {
                 container.aiWorkerClient.inspectModelInWorker(file.absolutePath, displayName)
             }.getOrElse { err ->
-                _messages.tryEmit("Validation failed: ${err.message ?: err.javaClass.simpleName}")
+                coordinator.showMessage("Validation failed: ${err.message ?: err.javaClass.simpleName}")
                 return@launch
             }
             if (inspected == null) {
-                _messages.tryEmit("Could not inspect model file.")
+                coordinator.showMessage("Could not inspect model file.")
                 return@launch
             }
             container.modelStorageManager.validateForSlot(slot, inspected)?.let { validationError ->
-                _messages.tryEmit(validationError)
+                coordinator.showMessage(validationError)
                 return@launch
             }
             applyNewModelAndPurge(slot, inspected)
@@ -938,17 +452,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         // Purge entire index whenever a model changes so everything is recreated cleanly
         if (previousSig != info.signature) {
             container.timelineRepository.purgeAllAiIndex()
-            _searchState.value = SearchUiState(modePreference = _searchState.value.modePreference)
-            _messages.tryEmit("${slot.label} updated — AI index purged and ready to recreate.$extraSuffix")
+            coordinator.resetSearchForModelChange()
+            coordinator.showMessage("${slot.label} updated — AI index purged and ready to recreate.$extraSuffix")
         } else {
-            _messages.tryEmit("${slot.label} ready (${info.displayName}).$extraSuffix")
+            coordinator.showMessage("${slot.label} ready (${info.displayName}).$extraSuffix")
         }
         scanModelsDirectory()
     }
 
     fun clearModel(slot: ModelSlot) {
-        if (indexingState.value.isRunning || _searchState.value.isSearching) {
-            _messages.tryEmit("Stop active AI work first.")
+        if (indexingState.value.isRunning || searchState.value.isSearching) {
+            coordinator.showMessage("Stop active AI work first.")
             return
         }
         viewModelScope.launch {
@@ -958,21 +472,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 ModelSlot.EMBEDDING -> container.settingsRepository.setEmbeddingModel(null, null, null)
             }
             container.timelineRepository.purgeAllAiIndex()
-            _searchState.value = SearchUiState(modePreference = _searchState.value.modePreference)
-            _messages.tryEmit("${slot.label} cleared and AI index purged.")
+            coordinator.resetSearchForModelChange()
+            coordinator.showMessage("${slot.label} cleared and AI index purged.")
         }
     }
 
     fun purgeAiIndexManually() {
-        if (indexingState.value.isRunning || _searchState.value.isSearching) {
-            _messages.tryEmit("Stop active AI work first.")
+        if (indexingState.value.isRunning || searchState.value.isSearching) {
+            coordinator.showMessage("Stop active AI work first.")
             return
         }
         viewModelScope.launch {
             container.aiWorkerClient.shutdownWorkerNow()
             container.timelineRepository.purgeAllAiIndex()
-            _searchState.value = SearchUiState(modePreference = _searchState.value.modePreference)
-            _messages.tryEmit("AI index, embeddings, and suggestions purged.")
+            coordinator.resetSearchForModelChange()
+            coordinator.showMessage("AI index, embeddings, and suggestions purged.")
         }
     }
 
@@ -1044,7 +558,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun previewRecordingPopup(offsetDp: Int = settings.value.popupVerticalOffsetDp) {
         val ok = SnapScreenshotService.showOverlayPreview(offsetDp)
         if (!ok) {
-            _messages.tryEmit("Enable UsySnap Accessibility Service first to preview the edge popup.")
+            coordinator.showMessage("Enable UsySnap Accessibility Service first to preview the edge popup.")
         }
     }
 
@@ -1056,9 +570,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch { container.settingsRepository.setBatteryStepSkipped(skipped) }
     }
 
-    fun showMessage(text: String) {
-        _messages.tryEmit(text)
-    }
+    fun showMessage(text: String) = coordinator.showMessage(text)
 
     override fun onCleared() {
         viewModelScope.launch {

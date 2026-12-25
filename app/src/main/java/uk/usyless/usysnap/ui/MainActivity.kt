@@ -9,6 +9,10 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
+import kotlinx.coroutines.launch
 import uk.usyless.usysnap.ai.ModelSlot
 import uk.usyless.usysnap.ui.theme.UsySnapTheme
 
@@ -49,6 +53,18 @@ class MainActivity : ComponentActivity() {
 
         handleLaunchIntent(intent)
 
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                viewModel.openChatEvents.collect {
+                    startActivity(
+                        Intent(this@MainActivity, MindChatActivity::class.java).apply {
+                            addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                        },
+                    )
+                }
+            }
+        }
+
         setContent {
             UsySnapTheme {
                 UsySnapRoot(
@@ -72,6 +88,9 @@ class MainActivity : ComponentActivity() {
                             trashScreenshotLauncher.launch(request)
                         }
                     },
+                    onOpenSavedChats = {
+                        startActivity(Intent(this@MainActivity, SavedChatsActivity::class.java))
+                    },
                 )
             }
         }
@@ -86,14 +105,6 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         viewModel.refreshSystemState()
-    }
-
-    override fun onStop() {
-        super.onStop()
-        if (!isChangingConfigurations) {
-            ThumbnailLoader.clearAll()
-            viewModel.onAppBackgrounded()
-        }
     }
 
     private fun handleLaunchIntent(intent: Intent?) {

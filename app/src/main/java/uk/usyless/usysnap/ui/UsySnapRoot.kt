@@ -22,7 +22,10 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.painterResource
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
 import uk.usyless.usysnap.R
 import uk.usyless.usysnap.ai.ModelSlot
 import uk.usyless.usysnap.data.TimelineItem
@@ -44,9 +47,11 @@ fun UsySnapRoot(
     onRequestNotificationPermission: () -> Unit,
     onPickModelFile: (ModelSlot) -> Unit,
     onRequestTrashScreenshots: (List<TimelineItem>) -> Unit,
+    onOpenSavedChats: () -> Unit,
 ) {
     var activeTab by rememberSaveable { mutableStateOf(AppTab.TIMELINE) }
     val snackbarHostState = remember { SnackbarHostState() }
+    val lifecycleOwner = LocalLifecycleOwner.current
 
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val setupStatus by viewModel.setupStatus.collectAsStateWithLifecycle()
@@ -58,7 +63,6 @@ fun UsySnapRoot(
     val indexingState by viewModel.indexingState.collectAsStateWithLifecycle()
     val runtimeStatus by viewModel.modelRuntimeStatus.collectAsStateWithLifecycle()
     val searchState by viewModel.searchState.collectAsStateWithLifecycle()
-    val activeChat by viewModel.activeChat.collectAsStateWithLifecycle()
     val savedChats by viewModel.savedChats.collectAsStateWithLifecycle()
     val modelImportState by viewModel.modelImportState.collectAsStateWithLifecycle()
     val gemmaModelInfo by viewModel.gemmaModelInfo.collectAsStateWithLifecycle()
@@ -72,9 +76,11 @@ fun UsySnapRoot(
         }
     }
 
-    LaunchedEffect(Unit) {
-        viewModel.messages.collect { message ->
-            snackbarHostState.showSnackbar(message)
+    LaunchedEffect(lifecycleOwner) {
+        lifecycleOwner.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            viewModel.messages.collect { message ->
+                snackbarHostState.showSnackbar(message)
+            }
         }
     }
 
@@ -149,24 +155,14 @@ fun UsySnapRoot(
                     indexingState = indexingState,
                     runtimeStatus = runtimeStatus,
                     searchState = searchState,
-                    activeChat = activeChat,
-                    savedChats = savedChats,
+                    savedChatsCount = savedChats.size,
                     thumbFileFor = viewModel::thumbFileFor,
                     onUpdateSearchQuery = viewModel::updateSearchQuery,
                     onSelectSearchMode = viewModel::setSearchModePreference,
                     onSubmitSearch = { q, mode -> viewModel.submitSearch(q, mode) },
-                    onSubmitFollowUp = { q ->
-                        viewModel.submitSearch(
-                            explicitQuery = q,
-                            explicitMode = uk.usyless.usysnap.ai.SearchModePreference.ASK_LLM,
-                            continueActiveChat = true,
-                        )
-                    },
                     onCancelSearch = viewModel::cancelSearch,
                     onClearSearch = viewModel::clearSearch,
-                    onToggleSaveChat = viewModel::toggleSaveActiveChat,
-                    onOpenSavedChat = viewModel::openSavedChat,
-                    onDeleteSavedChat = viewModel::deleteSavedChat,
+                    onOpenChatHistory = onOpenSavedChats,
                     onUnloadWarmModels = viewModel::unloadWarmModels,
                     onToggleIndexing = viewModel::toggleIndexing,
                     onDismissSuggestion = viewModel::dismissSuggestion,

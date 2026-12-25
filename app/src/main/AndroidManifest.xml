@@ -70,6 +70,17 @@
             </intent-filter>
         </activity>
 
+        <activity
+            android:name=".ui.MindChatActivity"
+            android:exported="false"
+            android:launchMode="singleTop"
+            android:windowSoftInputMode="adjustResize" />
+
+        <activity
+            android:name=".ui.SavedChatsActivity"
+            android:exported="false"
+            android:windowSoftInputMode="adjustResize" />
+
         <!-- Minimal Accessibility Service solely for triggering native OPPO screenshots -->
         <service
             android:name=".snapkey.SnapScreenshotService"
