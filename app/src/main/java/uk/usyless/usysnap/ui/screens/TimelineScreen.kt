@@ -3,7 +3,7 @@ package uk.usyless.usysnap.ui.screens
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
-import androidx.activity.compose.BackHandler
+import androidx.activity.compose.PredictiveBackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
@@ -89,6 +89,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import uk.usyless.usysnap.R
@@ -113,6 +114,7 @@ import uk.usyless.usysnap.data.TimelineItemType
 import uk.usyless.usysnap.data.TimelineSuggestion
 import uk.usyless.usysnap.ui.SearchUiState
 import uk.usyless.usysnap.ui.ThumbnailLoader
+import uk.usyless.usysnap.ui.components.PredictiveBackOverlay
 import uk.usyless.usysnap.ui.components.TimelineFastScrollbar
 import java.io.File
 import java.time.Instant
@@ -354,44 +356,23 @@ fun TimelineScreen(
         idx
     }
 
-    Box(modifier = Modifier.fillMaxSize()) {
-        if (showSavedChatsPage) {
-            BackHandler { showSavedChatsPage = false }
-            SavedChatsFullPage(
-                savedChats = savedChats,
-                onBack = { showSavedChatsPage = false },
-                onOpenChat = { chat ->
-                    showSavedChatsPage = false
-                    onOpenSavedChat(chat)
-                },
-                onDeleteChat = onDeleteSavedChat,
-            )
-        } else if (hasActiveChat) {
-            val chatSession = activeChat
-            BackHandler(enabled = !searchState.isSearching) {
+    // Predictive back to exit multi-selection or direct AI search results on the Timeline
+    PredictiveBackHandler(enabled = !showSavedChatsPage && !hasActiveChat && (isSelectionMode || isShowingAiSearchResults)) { progressFlow ->
+        try {
+            progressFlow.collect {}
+            if (isSelectionMode) {
+                selectedIds = emptySet()
+            } else if (isShowingAiSearchResults && !searchState.isSearching) {
                 onClearSearch()
             }
-            ActiveChatFullPage(
-                session = chatSession,
-                itemsById = itemsById,
-                runtimeStatus = runtimeStatus,
-                indexingRunning = indexingState.isRunning,
-                isSearching = searchState.isSearching,
-                isCancelling = searchState.isCancelling,
-                progressMessage = searchState.progressMessage,
-                pendingUserQuery = searchState.pendingUserQuery,
-                onToggleSave = onToggleSaveChat,
-                onOpenHistory = { showSavedChatsPage = true },
-                onCloseChat = onClearSearch,
-                onUnloadWarmModels = onUnloadWarmModels,
-                onSendFollowUp = { followUp ->
-                    focusManager.clearFocus()
-                    onSubmitFollowUp(followUp)
-                },
-                onCancelSearch = onCancelSearch,
-                onOpenItem = { selectedDetailItem = it },
-            )
-        } else {
+        } catch (_: CancellationException) {
+            // User released the back gesture without completing it
+        }
+    }
+
+    Box(modifier = Modifier.fillMaxSize()) {
+        // Keep the Timeline composed underneath full-page overlays so predictive back gestures
+        // smoothly reveal the live Timeline (and preserve exact scroll position).
         LazyColumn(
             state = listState,
             modifier = Modifier.fillMaxSize(),
@@ -914,7 +895,7 @@ fun TimelineScreen(
         }
 
         // Draggable Date Fast Scrollbar (active when viewing timeline list/grid or text-filtered timeline)
-        if (!isShowingAiSearchResults && rowDateLabels.isNotEmpty()) {
+        if (!hasActiveChat && !showSavedChatsPage && !isShowingAiSearchResults && rowDateLabels.isNotEmpty()) {
             TimelineFastScrollbar(
                 listState = listState,
                 timelineStartIndex = timelineStartIndex,
@@ -922,6 +903,53 @@ fun TimelineScreen(
                 layoutResetKey = Triple(activeFilter, galleryGridMode, isTextFilterActive),
             )
         }
+
+        // Full-page Mind Space Chat overlay with Material 3 predictive back reveal
+        if (hasActiveChat) {
+            val chatSession = activeChat
+            PredictiveBackOverlay(
+                enabled = !showSavedChatsPage && !searchState.isSearching,
+                onBack = onClearSearch,
+            ) {
+                ActiveChatFullPage(
+                    session = chatSession,
+                    itemsById = itemsById,
+                    runtimeStatus = runtimeStatus,
+                    indexingRunning = indexingState.isRunning,
+                    isSearching = searchState.isSearching,
+                    isCancelling = searchState.isCancelling,
+                    progressMessage = searchState.progressMessage,
+                    pendingUserQuery = searchState.pendingUserQuery,
+                    onToggleSave = onToggleSaveChat,
+                    onOpenHistory = { showSavedChatsPage = true },
+                    onCloseChat = onClearSearch,
+                    onUnloadWarmModels = onUnloadWarmModels,
+                    onSendFollowUp = { followUp ->
+                        focusManager.clearFocus()
+                        onSubmitFollowUp(followUp)
+                    },
+                    onCancelSearch = onCancelSearch,
+                    onOpenItem = { selectedDetailItem = it },
+                )
+            }
+        }
+
+        // Full-page searchable Saved Chats overlay with Material 3 predictive back reveal
+        if (showSavedChatsPage) {
+            PredictiveBackOverlay(
+                enabled = true,
+                onBack = { showSavedChatsPage = false },
+            ) {
+                SavedChatsFullPage(
+                    savedChats = savedChats,
+                    onBack = { showSavedChatsPage = false },
+                    onOpenChat = { chat ->
+                        showSavedChatsPage = false
+                        onOpenSavedChat(chat)
+                    },
+                    onDeleteChat = onDeleteSavedChat,
+                )
+            }
         }
     }
 
@@ -1887,10 +1915,13 @@ private fun ChatTurnBlock(
             }
         }
 
+        val visibleNote = turn.statusNote?.takeUnless {
+            it.equals("Follow-up answered via warm KV cache", ignoreCase = true)
+        }
         StructuredAnswerCard(
             answer = structured,
             temporalLabel = turn.temporalLabel,
-            statusNote = turn.statusNote,
+            statusNote = visibleNote,
             onOpenItem = onOpenItem,
         )
     }

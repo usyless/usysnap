@@ -482,7 +482,7 @@ class TimelineSearchEngine(
             usedSemanticSearch = usedSemantic,
             hits = scoredHits.take(20),
             structuredAnswer = structured,
-            statusNote = if (genResult.usedWarmKv) "Follow-up answered via warm KV cache" else null,
+            statusNote = null,
             contextTokensUsed = genResult.tokenCount,
             contextMaxTokens = genResult.maxNumTokens,
             contextLimitReached = genResult.contextLimitReached,
