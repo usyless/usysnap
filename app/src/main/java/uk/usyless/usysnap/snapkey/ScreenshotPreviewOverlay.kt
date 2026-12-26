@@ -70,6 +70,7 @@ class ScreenshotPreviewOverlay(private val context: Context) {
     private var interactiveRoot: SwipeDismissPreviewContainer? = null
     private var interactiveContent: View? = null
     private var activeBitmap: Bitmap? = null
+    private var activeOnDismissed: (() -> Unit)? = null
     private var autoDismissRunnable: Runnable? = null
     private var isDismissing = false
 
@@ -80,12 +81,14 @@ class ScreenshotPreviewOverlay(private val context: Context) {
         onTapPreview: () -> Unit,
         onTapStoreInTimeline: (onResult: (Boolean) -> Unit) -> Unit,
         onTapShare: () -> Unit,
+        onDismissed: () -> Unit = {},
     ) {
         mainHandler.post {
             cleanupNow()
 
             val wm = windowManager ?: run {
                 previewBitmap.recycle()
+                onDismissed()
                 return@post
             }
             val metrics = wm.currentWindowMetrics
@@ -106,6 +109,7 @@ class ScreenshotPreviewOverlay(private val context: Context) {
             )
 
             activeBitmap = previewBitmap
+            activeOnDismissed = onDismissed
             isDismissing = false
 
             // Stage 1 + Stage 2: Full-screen non-touchable animation window
@@ -451,6 +455,8 @@ class ScreenshotPreviewOverlay(private val context: Context) {
     private fun cleanupNow() {
         cancelAutoDismissTimer()
         isDismissing = false
+        val dismissedCallback = activeOnDismissed
+        activeOnDismissed = null
         transitionView?.let {
             it.cancelAnimation()
             removeViewSafely(it)
@@ -466,6 +472,7 @@ class ScreenshotPreviewOverlay(private val context: Context) {
             if (!bmp.isRecycled) bmp.recycle()
         }
         activeBitmap = null
+        dismissedCallback?.invoke()
     }
 
     private fun removeViewSafely(view: View) {

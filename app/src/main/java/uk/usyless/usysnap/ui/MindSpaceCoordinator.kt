@@ -478,7 +478,12 @@ class MindSpaceCoordinator(
             )
             _messages.tryEmit(
                 when (item.type) {
-                    TimelineItemType.SCREENSHOT -> "Removed from timeline (screenshot file kept)"
+                    TimelineItemType.SCREENSHOT ->
+                        if (item.hasExternalMediaUri) {
+                            "Removed from timeline (screenshot file kept)"
+                        } else {
+                            "Deleted screenshot"
+                        }
                     TimelineItemType.PHOTO -> "Removed photo from timeline (original gallery file kept)"
                     TimelineItemType.TEXT_NOTE -> "Deleted note"
                     TimelineItemType.VOICE_NOTE -> "Deleted voice note"
@@ -516,19 +521,19 @@ class MindSpaceCoordinator(
     }
 
     fun prepareTrashScreenshotsRequest(items: List<TimelineItem>): IntentSenderRequest? {
-        val nonScreenshots = items.filter { !it.isScreenshot }
-        if (nonScreenshots.isNotEmpty()) {
-            removeItemsFromTimeline(nonScreenshots)
+        val nonExternal = items.filter { !it.hasExternalMediaUri }
+        if (nonExternal.isNotEmpty()) {
+            removeItemsFromTimeline(nonExternal)
         }
-        val screenshots = items.filter { it.isScreenshot }
-        if (screenshots.isEmpty()) return null
+        val externalShots = items.filter { it.hasExternalMediaUri }
+        if (externalShots.isEmpty()) return null
 
-        val validPairs = screenshots.mapNotNull { shot ->
+        val validPairs = externalShots.mapNotNull { shot ->
             val uriStr = shot.mediaUri ?: return@mapNotNull null
             shot to Uri.parse(uriStr)
         }
         if (validPairs.isEmpty()) {
-            removeItemsFromTimeline(screenshots)
+            removeItemsFromTimeline(externalShots)
             return null
         }
 
@@ -541,7 +546,7 @@ class MindSpaceCoordinator(
             pendingTrashItemIds = validPairs.map { it.first.id }
             IntentSenderRequest.Builder(pendingIntent.intentSender).build()
         }.getOrElse {
-            removeItemsFromTimeline(screenshots)
+            removeItemsFromTimeline(externalShots)
             _messages.tryEmit("Original screenshot file(s) not found in Gallery — removed from timeline")
             null
         }

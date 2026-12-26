@@ -71,7 +71,7 @@ class TimelineRepository(
             val removedIds = ArrayList<String>()
             val surviving = ArrayList<TimelineItem>(loaded.size)
 
-            // 1. Prune voice notes or imported photos whose internal files were removed
+            // 1. Prune voice notes, imported photos, or internal-only screenshots whose files were removed
             for (item in loaded) {
                 if (item.isVoiceNote) {
                     val fileName = item.audioFileName
@@ -79,7 +79,7 @@ class TimelineRepository(
                         removedIds.add(item.id)
                         continue
                     }
-                } else if (item.isPhoto) {
+                } else if (item.isPhoto || (item.isScreenshot && !item.localImageFileName.isNullOrBlank() && item.mediaUri.isNullOrBlank())) {
                     val fileName = item.localImageFileName
                     if (fileName == null || !File(photosDir, fileName).exists()) {
                         item.thumbFileName?.let { File(thumbsDir, it).delete() }
@@ -312,6 +312,65 @@ class TimelineRepository(
             insertItemInMemoryLocked(item)
             item
         }
+    }
+
+    /**
+     * Stores a lossless PNG screenshot privately inside UsySnap's internal Timeline storage
+     * (`files/photos/`) without writing a copy to shared system `Pictures/Screenshots/`.
+     */
+    suspend fun addInternalScreenshot(
+        pngBytes: ByteArray,
+        takenAtEpochMs: Long,
+        width: Int,
+        height: Int,
+        thumbnailBytes: ByteArray?,
+    ): TimelineItem? = withContext(Dispatchers.IO) {
+        if (pngBytes.isEmpty()) return@withContext null
+        val id = UUID.randomUUID().toString()
+        val shotFileName = "shot_${id.take(12)}.png"
+        val shotFile = File(photosDir, shotFileName)
+        val writtenOk = runCatching {
+            shotFile.writeBytes(pngBytes)
+            shotFile.exists() && shotFile.length() > 0L
+        }.getOrDefault(false)
+        if (!writtenOk) {
+            shotFile.delete()
+            return@withContext null
+        }
+
+        var thumbName: String? = null
+        if (thumbnailBytes != null && thumbnailBytes.isNotEmpty()) {
+            val fileName = "thumb_${id.take(12)}.webp"
+            val outFile = File(thumbsDir, fileName)
+            try {
+                outFile.writeBytes(thumbnailBytes)
+                thumbName = fileName
+            } catch (_: Exception) {}
+        }
+
+        val stamp = TITLE_STAMP_FORMAT.format(
+            Instant.ofEpochMilli(takenAtEpochMs).atZone(ZoneId.systemDefault()),
+        )
+        val item = TimelineItem(
+            id = id,
+            type = TimelineItemType.SCREENSHOT,
+            title = "Screenshot · $stamp",
+            isDefaultTitle = true,
+            createdAtEpochMs = takenAtEpochMs,
+            updatedAtEpochMs = takenAtEpochMs,
+            fileSizeBytes = pngBytes.size.toLong(),
+            mediaUri = null,
+            localImageFileName = shotFileName,
+            thumbFileName = thumbName,
+            imageWidth = width,
+            imageHeight = height,
+            processingStatus = ProcessingStatus.NONE,
+        )
+        mutex.withLock {
+            database.upsertItem(item)
+            insertItemInMemoryLocked(item)
+        }
+        item
     }
 
     /**

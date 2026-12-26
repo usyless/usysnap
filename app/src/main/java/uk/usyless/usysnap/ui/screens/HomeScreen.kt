@@ -734,7 +734,7 @@ private fun SinglePressActionCard(
                         fontWeight = FontWeight.SemiBold,
                     )
                     Text(
-                        text = "Fires when unlocked. Saves full-res PNG to Pictures/Screenshots with a floating preview (Store in Timeline, Share, or tap to edit in ColorOS Photos).",
+                        text = "Fires when unlocked. Tap Store in Timeline to save privately inside UsySnap only; otherwise it saves as a lossless PNG to Pictures/Screenshots (with Share and ColorOS Photos editing).",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )

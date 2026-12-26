@@ -669,6 +669,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch { container.settingsRepository.setPopupVerticalOffsetDp(offsetDp) }
     }
 
+    fun setAlsoSaveTimelineScreenshotsToGallery(enabled: Boolean) {
+        viewModelScope.launch { container.settingsRepository.setAlsoSaveTimelineScreenshotsToGallery(enabled) }
+    }
+
     fun previewRecordingPopup(offsetDp: Int = settings.value.popupVerticalOffsetDp) {
         val ok = SnapScreenshotService.showOverlayPreview(offsetDp)
         if (!ok) {

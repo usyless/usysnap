@@ -113,6 +113,7 @@ fun SettingsScreen(
     onToggleRecordingPopup: (Boolean) -> Unit,
     onChangePopupOffset: (Int) -> Unit,
     onPreviewPopup: (Int) -> Unit,
+    onToggleAlsoSaveTimelineScreenshotsToGallery: (Boolean) -> Unit,
     onRefreshDevices: () -> Unit,
     onCopyFeedback: (String) -> Unit,
 ) {
@@ -874,6 +875,40 @@ fun SettingsScreen(
                             onValueChangeFinished = {
                                 onChangeMultiPressWindow(((multiSlider.value / 10f).roundToLong() * 10L))
                             },
+                        )
+                    }
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                onToggleAlsoSaveTimelineScreenshotsToGallery(
+                                    !settings.alsoSaveTimelineScreenshotsToGallery,
+                                )
+                            },
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 12.dp),
+                        ) {
+                            Text(
+                                "Also Save Timeline Screenshots to Gallery",
+                                style = MaterialTheme.typography.titleSmall,
+                            )
+                            Text(
+                                "Off by default (Store in Timeline saves privately inside UsySnap only). Turn on to also save a lossless PNG copy to system Pictures/Screenshots/.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Switch(
+                            checked = settings.alsoSaveTimelineScreenshotsToGallery,
+                            onCheckedChange = onToggleAlsoSaveTimelineScreenshotsToGallery,
                         )
                     }
 

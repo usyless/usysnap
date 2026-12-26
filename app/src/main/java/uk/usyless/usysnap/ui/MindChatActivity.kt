@@ -257,7 +257,7 @@ class MindChatActivity : ComponentActivity() {
 
                 // Delete / Remove dialog
                 itemToDelete?.let { target ->
-                    if (target.isScreenshot) {
+                    if (target.hasExternalMediaUri) {
                         AlertDialog(
                             onDismissRequest = { itemToDelete = null },
                             title = { Text("Remove screenshot?") },
@@ -299,11 +299,14 @@ class MindChatActivity : ComponentActivity() {
                         )
                     } else {
                         val deleteTitle = when {
+                            target.isScreenshot -> "Delete screenshot?"
                             target.isPhoto -> "Remove imported photo?"
                             target.isTextNote -> "Delete text note?"
                             else -> "Delete voice note?"
                         }
                         val deleteBody = when {
+                            target.isScreenshot ->
+                                "This permanently deletes \"${target.title}\" (${formatTimelineFileSize(target.fileSizeBytes)}) and its AI summary & embeddings from UsySnap."
                             target.isPhoto ->
                                 "This removes \"${target.title}\" and its AI index from UsySnap. Your original photo in Gallery is untouched."
                             target.isTextNote ->

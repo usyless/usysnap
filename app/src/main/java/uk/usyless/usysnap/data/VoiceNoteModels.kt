@@ -215,6 +215,7 @@ data class AppSettings(
     val hapticsEnabled: Boolean = true,
     val recordingPopupEnabled: Boolean = true,
     val popupVerticalOffsetDp: Int = 0,
+    val alsoSaveTimelineScreenshotsToGallery: Boolean = false,
     val listenerDesired: Boolean = false,
     val nativeKeyOffConfirmed: Boolean = false,
     val batteryStepSkipped: Boolean = false,

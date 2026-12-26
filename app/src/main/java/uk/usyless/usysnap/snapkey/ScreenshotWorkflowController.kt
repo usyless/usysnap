@@ -21,13 +21,18 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import uk.usyless.usysnap.data.SettingsRepository
+import uk.usyless.usysnap.data.TimelineItem
 import uk.usyless.usysnap.data.TimelineRepository
 import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.roundToInt
 
 data class SavedScreenshot(
@@ -38,15 +43,28 @@ data class SavedScreenshot(
     val height: Int,
 )
 
+private class EncodedScreenshot(
+    val pngBytes: ByteArray,
+    val takenAtEpochMs: Long,
+    val width: Int,
+    val height: Int,
+)
+
 /**
  * End-to-end lossless PNG screenshot workflow powered by [SnapScreenshotService.captureLosslessScreenshot]:
  * 1. Captures a full-resolution screen bitmap via `AccessibilityService.takeScreenshot()` (zero
  *    event subscriptions, zero window-content scraping, zero focus steal).
- * 2. Immediately animates a ColorOS-style flash + bottom-left floating preview via
- *    `TYPE_ACCESSIBILITY_OVERLAY` (zero `SYSTEM_ALERT_WINDOW` permission required).
- * 3. Encodes & writes a lossless PNG into `Pictures/Screenshots/` via MediaStore.
- * 4. Keeps Timeline ingestion opt-in ("Store in Timeline"), supports Share, and launches
- *    ColorOS Photo Editor (`ACTION_EDIT`, with `ACTION_VIEW` fallback) when tapping the thumbnail.
+ * 2. Immediately animates a ColorOS 17–matched flash + bottom-left floating preview via
+ *    `TYPE_ACCESSIBILITY_OVERLAY` (zero `SYSTEM_ALERT_WINDOW` permission required) while encoding
+ *    the lossless PNG in the background.
+ * 3. Destination routing:
+ *    - If the user taps **Store in Timeline**, the lossless PNG is saved privately inside UsySnap's
+ *      internal Timeline storage (`files/photos/`) ONLY by default (nothing written to
+ *      `Pictures/Screenshots/`), or also saved to `Pictures/Screenshots/` when the Settings toggle
+ *      `alsoSaveTimelineScreenshotsToGallery` is enabled.
+ *    - Otherwise (preview auto-dismisses, user taps outside/swipes left, takes another screenshot,
+ *      or taps **Share** / preview to edit without storing in Timeline), the lossless PNG is saved
+ *      to system `Pictures/Screenshots/` via MediaStore.
  */
 class ScreenshotWorkflowController(
     private val context: Context,
@@ -132,7 +150,7 @@ class ScreenshotWorkflowController(
 
         // Create a compact preview copy immediately for smooth 120Hz animation (~4x smaller RAM).
         val previewBitmap = createPreviewBitmap(bitmap)
-        val savedDeferred = CompletableDeferred<SavedScreenshot?>()
+        val encodedDeferred = CompletableDeferred<EncodedScreenshot?>()
 
         // Subtle tactile confirmation if haptics are enabled.
         scope.launch {
@@ -141,19 +159,45 @@ class ScreenshotWorkflowController(
             }
         }
 
-        // Start PNG encoding + MediaStore insertion in parallel while the flash/shrink animation runs.
+        // Encode lossless PNG bytes in the background while the preview animation runs.
+        // We intentionally defer committing to MediaStore until we know whether the user chose
+        // "Store in Timeline" (private Timeline-only storage) vs letting it save to Pictures/Screenshots/.
         scope.launch {
-            val saved = try {
-                savePngToScreenshots(bitmap, takenAtEpochMs)
+            val encoded = try {
+                encodePngBytes(bitmap, takenAtEpochMs)
             } finally {
                 bitmap.recycle()
             }
-            savedDeferred.complete(saved)
+            encodedDeferred.complete(encoded)
+        }
+
+        val destinationMutex = Mutex()
+        val storeRequested = AtomicBoolean(false)
+        var committed = false
+        var storedTimelineItem: TimelineItem? = null
+        var savedSystemUri: Uri? = null
+
+        suspend fun commitToSystemScreenshotsIfUnclaimed(): Uri? = destinationMutex.withLock {
+            savedSystemUri?.let { return@withLock it }
+            storedTimelineItem?.let { item ->
+                return@withLock timelineRepository.shareUriFor(item)
+            }
+            committed = true
+            val encoded = encodedDeferred.await()
+            if (encoded == null) {
+                statusCallback?.invoke("Failed to encode PNG screenshot")
+                showToast("Failed to save screenshot")
+                return@withLock null
+            }
+            val saved = savePngBytesToScreenshots(encoded)
             if (saved != null) {
+                savedSystemUri = saved.uri
                 statusCallback?.invoke("Saved lossless PNG screenshot")
+                saved.uri
             } else {
                 statusCallback?.invoke("Failed to save PNG screenshot")
                 showToast("Failed to save screenshot")
+                null
             }
         }
 
@@ -165,42 +209,80 @@ class ScreenshotWorkflowController(
                 fullScreenHeight = height,
                 onTapPreview = {
                     scope.launch {
-                        val saved = savedDeferred.await() ?: return@launch
-                        openInEditorOrGallery(saved.uri)
+                        val uri = commitToSystemScreenshotsIfUnclaimed() ?: return@launch
+                        openInEditorOrGallery(uri)
                     }
                 },
                 onTapStoreInTimeline = { onResult ->
+                    // Mark synchronously on the main thread so an immediate dismiss can never race
+                    // ahead and write a duplicate copy to Pictures/Screenshots/.
+                    storeRequested.set(true)
                     scope.launch {
-                        val saved = savedDeferred.await()
-                        if (saved == null) {
-                            mainHandler.post { onResult(false) }
-                            return@launch
+                        val ok = destinationMutex.withLock {
+                            if (storedTimelineItem != null) return@withLock true
+                            if (committed) return@withLock false
+                            val encoded = encodedDeferred.await() ?: return@withLock false
+                            val thumbBytes = createThumbnailWebp(encoded.pngBytes)
+                            val added = timelineRepository.addInternalScreenshot(
+                                pngBytes = encoded.pngBytes,
+                                takenAtEpochMs = encoded.takenAtEpochMs,
+                                width = encoded.width,
+                                height = encoded.height,
+                                thumbnailBytes = thumbBytes,
+                            ) ?: return@withLock false
+                            storedTimelineItem = added
+                            committed = true
+                            val alsoSaveToGallery =
+                                settingsRepository.current().alsoSaveTimelineScreenshotsToGallery
+                            if (alsoSaveToGallery) {
+                                val saved = savePngBytesToScreenshots(encoded)
+                                if (saved != null) {
+                                    savedSystemUri = saved.uri
+                                    statusCallback?.invoke("Saved screenshot to Timeline & Gallery")
+                                } else {
+                                    statusCallback?.invoke("Stored in Timeline (Gallery save failed)")
+                                }
+                            } else {
+                                statusCallback?.invoke("Stored screenshot in Timeline only")
+                            }
+                            true
                         }
-                        val thumbBytes = createThumbnailWebp(saved.uri)
-                        val added = timelineRepository.addScreenshot(
-                            mediaUri = saved.uri,
-                            takenAtEpochMs = saved.takenAtEpochMs,
-                            fileSizeBytes = saved.fileSizeBytes,
-                            width = saved.width,
-                            height = saved.height,
-                            thumbnailBytes = thumbBytes,
-                        )
-                        val ok = added != null
-                        if (ok) {
-                            statusCallback?.invoke("Screenshot stored in Timeline")
+                        if (!ok) {
+                            storeRequested.set(false)
                         }
                         mainHandler.post { onResult(ok) }
                     }
                 },
                 onTapShare = {
                     scope.launch {
-                        val saved = savedDeferred.await() ?: return@launch
-                        shareScreenshot(saved.uri)
+                        val uri = commitToSystemScreenshotsIfUnclaimed() ?: return@launch
+                        shareScreenshot(uri)
+                    }
+                },
+                onDismissed = {
+                    scope.launch {
+                        if (storeRequested.get()) return@launch
+                        destinationMutex.withLock {
+                            if (committed || storeRequested.get()) return@withLock
+                            committed = true
+                            val encoded = encodedDeferred.await() ?: return@withLock
+                            val saved = savePngBytesToScreenshots(encoded)
+                            if (saved != null) {
+                                savedSystemUri = saved.uri
+                                statusCallback?.invoke("Saved lossless PNG screenshot")
+                            } else {
+                                statusCallback?.invoke("Failed to save PNG screenshot")
+                                showToast("Failed to save screenshot")
+                            }
+                        }
                     }
                 },
             )
         } else {
             previewBitmap.recycle()
+            scope.launch {
+                commitToSystemScreenshotsIfUnclaimed()
+            }
         }
     }
 
@@ -215,9 +297,27 @@ class ScreenshotWorkflowController(
         return Bitmap.createScaledBitmap(source, dstW, dstH, true)
     }
 
-    private fun savePngToScreenshots(bitmap: Bitmap, takenAtEpochMs: Long): SavedScreenshot? {
+    private fun encodePngBytes(bitmap: Bitmap, takenAtEpochMs: Long): EncodedScreenshot? {
+        return runCatching {
+            val outBytes = ByteArrayOutputStream(512 * 1024)
+            val compressed = bitmap.compress(Bitmap.CompressFormat.PNG, 100, outBytes)
+            if (!compressed) {
+                throw IllegalStateException("Bitmap.compress(PNG) returned false")
+            }
+            EncodedScreenshot(
+                pngBytes = outBytes.toByteArray(),
+                takenAtEpochMs = takenAtEpochMs,
+                width = bitmap.width,
+                height = bitmap.height,
+            )
+        }.onFailure { err ->
+            Log.e(TAG, "Failed encoding PNG screenshot", err)
+        }.getOrNull()
+    }
+
+    private fun savePngBytesToScreenshots(encoded: EncodedScreenshot): SavedScreenshot? {
         val stamp = FILE_STAMP_FORMAT.format(
-            Instant.ofEpochMilli(takenAtEpochMs).atZone(ZoneId.systemDefault()),
+            Instant.ofEpochMilli(encoded.takenAtEpochMs).atZone(ZoneId.systemDefault()),
         )
         val displayName = "Screenshot_$stamp.png"
         val relativePath = "${Environment.DIRECTORY_PICTURES}/Screenshots"
@@ -227,9 +327,9 @@ class ScreenshotWorkflowController(
             put(MediaStore.Images.Media.DISPLAY_NAME, displayName)
             put(MediaStore.Images.Media.MIME_TYPE, MIME_PNG)
             put(MediaStore.Images.Media.RELATIVE_PATH, relativePath)
-            put(MediaStore.Images.Media.DATE_TAKEN, takenAtEpochMs)
-            put(MediaStore.Images.Media.WIDTH, bitmap.width)
-            put(MediaStore.Images.Media.HEIGHT, bitmap.height)
+            put(MediaStore.Images.Media.DATE_TAKEN, encoded.takenAtEpochMs)
+            put(MediaStore.Images.Media.WIDTH, encoded.width)
+            put(MediaStore.Images.Media.HEIGHT, encoded.height)
             put(MediaStore.Images.Media.IS_PENDING, 1)
         }
 
@@ -240,17 +340,11 @@ class ScreenshotWorkflowController(
         }.getOrNull() ?: return null
 
         val writtenSize = runCatching {
-            val outBytes = ByteArrayOutputStream(512 * 1024)
-            val compressed = bitmap.compress(Bitmap.CompressFormat.PNG, 100, outBytes)
-            if (!compressed) {
-                throw IllegalStateException("Bitmap.compress(PNG) returned false")
-            }
-            val pngBytes = outBytes.toByteArray()
             resolver.openOutputStream(uri)?.use { stream ->
-                stream.write(pngBytes)
+                stream.write(encoded.pngBytes)
                 stream.flush()
             } ?: throw IllegalStateException("openOutputStream returned null for $uri")
-            pngBytes.size.toLong()
+            encoded.pngBytes.size.toLong()
         }.onFailure { err ->
             Log.e(TAG, "Failed writing PNG screenshot to $uri", err)
             try {
@@ -268,10 +362,10 @@ class ScreenshotWorkflowController(
 
         return SavedScreenshot(
             uri = uri,
-            takenAtEpochMs = takenAtEpochMs,
+            takenAtEpochMs = encoded.takenAtEpochMs,
             fileSizeBytes = writtenSize,
-            width = bitmap.width,
-            height = bitmap.height,
+            width = encoded.width,
+            height = encoded.height,
         )
     }
 
@@ -336,9 +430,9 @@ class ScreenshotWorkflowController(
         }
     }
 
-    private fun createThumbnailWebp(uri: Uri): ByteArray? {
+    private fun createThumbnailWebp(pngBytes: ByteArray): ByteArray? {
         return runCatching {
-            val source = ImageDecoder.createSource(context.contentResolver, uri)
+            val source = ImageDecoder.createSource(ByteBuffer.wrap(pngBytes))
             val bitmap = ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
                 decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
                 val w = info.size.width
@@ -361,7 +455,7 @@ class ScreenshotWorkflowController(
                 bitmap.recycle()
             }
         }.onFailure {
-            Log.w(TAG, "Failed creating screenshot thumbnail for $uri", it)
+            Log.w(TAG, "Failed creating screenshot thumbnail", it)
         }.getOrNull()
     }
 

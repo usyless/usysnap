@@ -239,6 +239,7 @@ fun UsySnapRoot(
                     onToggleRecordingPopup = viewModel::setRecordingPopupEnabled,
                     onChangePopupOffset = viewModel::setPopupVerticalOffsetDp,
                     onPreviewPopup = viewModel::previewRecordingPopup,
+                    onToggleAlsoSaveTimelineScreenshotsToGallery = viewModel::setAlsoSaveTimelineScreenshotsToGallery,
                     onRefreshDevices = viewModel::refreshSystemState,
                     onCopyFeedback = viewModel::showMessage,
                 )

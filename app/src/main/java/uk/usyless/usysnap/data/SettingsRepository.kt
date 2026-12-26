@@ -28,6 +28,7 @@ class SettingsRepository(private val context: Context) {
         val HAPTICS_ENABLED = booleanPreferencesKey("haptics_enabled")
         val RECORDING_POPUP_ENABLED = booleanPreferencesKey("recording_popup_enabled")
         val POPUP_VERTICAL_OFFSET_DP = intPreferencesKey("popup_vertical_offset_dp")
+        val ALSO_SAVE_TIMELINE_SCREENSHOTS_TO_GALLERY = booleanPreferencesKey("also_save_timeline_screenshots_to_gallery")
         val LISTENER_DESIRED = booleanPreferencesKey("listener_desired")
         val NATIVE_KEY_OFF_CONFIRMED = booleanPreferencesKey("native_key_off_confirmed")
         val BATTERY_STEP_SKIPPED = booleanPreferencesKey("battery_step_skipped")
@@ -67,6 +68,7 @@ class SettingsRepository(private val context: Context) {
             hapticsEnabled = prefs[Keys.HAPTICS_ENABLED] ?: true,
             recordingPopupEnabled = prefs[Keys.RECORDING_POPUP_ENABLED] ?: true,
             popupVerticalOffsetDp = (prefs[Keys.POPUP_VERTICAL_OFFSET_DP] ?: 0).coerceIn(-48, 48),
+            alsoSaveTimelineScreenshotsToGallery = prefs[Keys.ALSO_SAVE_TIMELINE_SCREENSHOTS_TO_GALLERY] ?: false,
             listenerDesired = prefs[Keys.LISTENER_DESIRED] ?: false,
             nativeKeyOffConfirmed = prefs[Keys.NATIVE_KEY_OFF_CONFIRMED] ?: false,
             batteryStepSkipped = prefs[Keys.BATTERY_STEP_SKIPPED] ?: false,
@@ -137,6 +139,10 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setPopupVerticalOffsetDp(offsetDp: Int) {
         context.settingsDataStore.edit { it[Keys.POPUP_VERTICAL_OFFSET_DP] = offsetDp.coerceIn(-48, 48) }
+    }
+
+    suspend fun setAlsoSaveTimelineScreenshotsToGallery(enabled: Boolean) {
+        context.settingsDataStore.edit { it[Keys.ALSO_SAVE_TIMELINE_SCREENSHOTS_TO_GALLERY] = enabled }
     }
 
     suspend fun setListenerDesired(desired: Boolean) {
@@ -227,6 +233,7 @@ class SettingsRepository(private val context: Context) {
             prefs[Keys.HAPTICS_ENABLED] = restored.hapticsEnabled
             prefs[Keys.RECORDING_POPUP_ENABLED] = restored.recordingPopupEnabled
             prefs[Keys.POPUP_VERTICAL_OFFSET_DP] = restored.popupVerticalOffsetDp.coerceIn(-48, 48)
+            prefs[Keys.ALSO_SAVE_TIMELINE_SCREENSHOTS_TO_GALLERY] = restored.alsoSaveTimelineScreenshotsToGallery
             prefs[Keys.NATIVE_KEY_OFF_CONFIRMED] = restored.nativeKeyOffConfirmed
             prefs[Keys.BATTERY_STEP_SKIPPED] = restored.batteryStepSkipped
             prefs[Keys.GEMMA_BACKEND] = restored.gemmaBackend.name

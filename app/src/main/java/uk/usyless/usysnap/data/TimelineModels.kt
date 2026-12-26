@@ -73,6 +73,8 @@ data class TimelineItem(
     val isPhoto: Boolean get() = type == TimelineItemType.PHOTO
     val isTextNote: Boolean get() = type == TimelineItemType.TEXT_NOTE
     val isVisualMedia: Boolean get() = type == TimelineItemType.SCREENSHOT || type == TimelineItemType.PHOTO
+    val hasExternalMediaUri: Boolean
+        get() = isScreenshot && !mediaUri.isNullOrBlank() && localImageFileName.isNullOrBlank()
 
     val isIndexed: Boolean
         get() = processingStatus == ProcessingStatus.COMPLETED && !contentText.isNullOrBlank()

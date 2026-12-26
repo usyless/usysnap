@@ -1017,9 +1017,9 @@ fun TimelineScreen(
         )
     }
 
-    // Delete / Remove dialog (screenshots get BOTH "Remove from timeline" AND "Move to Recycling Bin")
+    // Delete / Remove dialog (Gallery-backed screenshots get BOTH "Remove from timeline" AND "Move to Recycling Bin")
     itemToDelete?.let { target ->
-        if (target.isScreenshot) {
+        if (target.hasExternalMediaUri) {
             AlertDialog(
                 onDismissRequest = { itemToDelete = null },
                 title = { Text("Remove screenshot?") },
@@ -1058,11 +1058,14 @@ fun TimelineScreen(
             )
         } else {
             val deleteTitle = when {
+                target.isScreenshot -> "Delete screenshot?"
                 target.isPhoto -> "Remove imported photo?"
                 target.isTextNote -> "Delete text note?"
                 else -> "Delete voice note?"
             }
             val deleteBody = when {
+                target.isScreenshot ->
+                    "This permanently deletes \"${target.title}\" (${formatTimelineFileSize(target.fileSizeBytes)}) and its AI summary & embeddings from UsySnap."
                 target.isPhoto ->
                     "This removes \"${target.title}\" and its AI index from UsySnap. Your original photo in Gallery is untouched."
                 target.isTextNote ->
@@ -1097,8 +1100,8 @@ fun TimelineScreen(
     // Batch Delete / Remove Dialog for Multi-Selection
     if (showBatchDeleteDialog && selectedIds.isNotEmpty()) {
         val selectedItems = items.filter { it.id in selectedIds }
-        val selectedShots = selectedItems.filter { it.isScreenshot }
-        val selectedOthers = selectedItems.filter { !it.isScreenshot }
+        val selectedExternalShots = selectedItems.filter { it.hasExternalMediaUri }
+        val selectedOthers = selectedItems.filter { !it.hasExternalMediaUri }
 
         AlertDialog(
             onDismissRequest = { showBatchDeleteDialog = false },
@@ -1106,19 +1109,19 @@ fun TimelineScreen(
             text = {
                 Text(
                     buildString {
-                        if (selectedShots.isNotEmpty() && selectedOthers.isNotEmpty()) {
-                            append("Includes ${selectedShots.size} screenshot(s) and ${selectedOthers.size} other item(s). ")
-                            append("Voice notes, text notes, and imported photo copies will be removed from UsySnap (original gallery photos stay untouched). Choose whether to keep the screenshot files in Gallery or move them to the Recycling Bin.")
-                        } else if (selectedShots.isNotEmpty()) {
-                            append("Remove ${selectedShots.size} screenshot(s) from UsySnap's timeline while keeping the files in Gallery, or move the files to the system Recycling Bin.")
+                        if (selectedExternalShots.isNotEmpty() && selectedOthers.isNotEmpty()) {
+                            append("Includes ${selectedExternalShots.size} Gallery screenshot(s) and ${selectedOthers.size} other item(s). ")
+                            append("Timeline-only items (voice notes, text notes, private screenshots, and imported photo copies) will be deleted from UsySnap (original gallery photos stay untouched). Choose whether to keep the Gallery screenshot files or move them to the Recycling Bin.")
+                        } else if (selectedExternalShots.isNotEmpty()) {
+                            append("Remove ${selectedExternalShots.size} screenshot(s) from UsySnap's timeline while keeping the files in Gallery, or move the files to the system Recycling Bin.")
                         } else {
-                            append("Remove ${selectedOthers.size} selected item(s) along with their AI summaries and embeddings? (Original gallery photos stay untouched.)")
+                            append("Delete ${selectedOthers.size} selected item(s) along with their AI summaries and embeddings? (Original gallery photos stay untouched.)")
                         }
                     },
                 )
             },
             confirmButton = {
-                if (selectedShots.isNotEmpty()) {
+                if (selectedExternalShots.isNotEmpty()) {
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         FilledTonalButton(
                             onClick = {
@@ -1153,7 +1156,7 @@ fun TimelineScreen(
                             showBatchDeleteDialog = false
                         },
                     ) {
-                        Text("Remove ${selectedOthers.size}", color = MaterialTheme.colorScheme.error)
+                        Text("Delete ${selectedOthers.size}", color = MaterialTheme.colorScheme.error)
                     }
                 }
             },
@@ -2291,7 +2294,7 @@ private fun TimelineEntryCard(
                     )
                     Spacer(modifier = Modifier.width(4.dp))
                     Text(
-                        text = if (item.isScreenshot || item.isPhoto) "Remove" else "Delete",
+                        text = if (item.hasExternalMediaUri || item.isPhoto) "Remove" else "Delete",
                         color = MaterialTheme.colorScheme.error,
                     )
                 }
@@ -2758,7 +2761,7 @@ internal fun TimelineDetailDialog(
                     TextButton(onClick = onDelete) {
                         Text(
                             text = when {
-                                item.isScreenshot -> "Remove…"
+                                item.hasExternalMediaUri -> "Remove…"
                                 item.isPhoto -> "Remove"
                                 else -> "Delete"
                             },
