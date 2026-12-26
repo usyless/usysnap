@@ -8,11 +8,14 @@ import android.content.res.ColorStateList
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ColorMatrixColorFilter
+import android.graphics.LinearGradient
 import android.graphics.Outline
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PixelFormat
 import android.graphics.RectF
+import android.graphics.Shader
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
@@ -624,6 +627,9 @@ private class ScreenshotTransitionView(
     private val innerRect = RectF()
     private val pillRect = RectF()
     private val clipPath = Path()
+    private val contrastMatrixValues = FloatArray(20)
+    private val pillHPadPx = dp(10f)
+    private val pillFadeLenPx = dp(10f)
 
     private val endInnerLeft = geom.thumbLeftPx + geom.thumbBorderPx
     private val endInnerTop = geom.thumbTopPx + geom.thumbBorderPx
@@ -725,7 +731,8 @@ private class ScreenshotTransitionView(
                     geom.pillWidthPx.toFloat(),
                     geom.pillHeightPx.toFloat(),
                     pillR,
-                    "Store in…",
+                    "Store in Timeline",
+                    textAlpha,
                 )
                 drawPillPlaceholder(
                     canvas,
@@ -735,7 +742,23 @@ private class ScreenshotTransitionView(
                     geom.pillHeightPx.toFloat(),
                     pillR,
                     "Share",
+                    textAlpha,
                 )
+            }
+
+            // Ramp contrast from soft low-contrast (0.45) up to normal (1.0) as it settles into the corner
+            val contrast = lerp(MIN_SHRINK_CONTRAST, 1f, t)
+            if (contrast < 0.995f) {
+                val translate = 128f * (1f - contrast)
+                val m = contrastMatrixValues
+                m.fill(0f)
+                m[0] = contrast; m[4] = translate
+                m[6] = contrast; m[9] = translate
+                m[12] = contrast; m[14] = translate
+                m[18] = 1f
+                bitmapPaint.colorFilter = ColorMatrixColorFilter(m)
+            } else {
+                bitmapPaint.colorFilter = null
             }
 
             // Draw rounded matte dark border frame + clipped screenshot bitmap
@@ -764,13 +787,44 @@ private class ScreenshotTransitionView(
         height: Float,
         radius: Float,
         label: String,
+        textAlpha: Int,
     ) {
         pillRect.set(left, top, left + width, top + height)
         canvas.drawRoundRect(pillRect, radius, radius, pillFillPaint)
         canvas.drawRoundRect(pillRect, radius, radius, pillStrokePaint)
+
         val fm = pillTextPaint.fontMetrics
         val textY = pillRect.centerY() - (fm.ascent + fm.descent) / 2f
-        canvas.drawText(label, pillRect.centerX(), textY, pillTextPaint)
+        val contentLeft = left + pillHPadPx
+        val contentRight = left + width - pillHPadPx
+        val availableWidth = (contentRight - contentLeft).coerceAtLeast(1f)
+        val measuredWidth = pillTextPaint.measureText(label)
+
+        if (measuredWidth > availableWidth) {
+            val fadeStart = (contentRight - pillFadeLenPx).coerceAtLeast(contentLeft)
+            val solidColor = Color.argb(textAlpha, 255, 255, 255)
+            val clearColor = Color.argb(0, 255, 255, 255)
+            pillTextPaint.textAlign = Paint.Align.LEFT
+            pillTextPaint.shader = LinearGradient(
+                fadeStart,
+                0f,
+                contentRight,
+                0f,
+                solidColor,
+                clearColor,
+                Shader.TileMode.CLAMP,
+            )
+            canvas.save()
+            canvas.clipRect(contentLeft, top, contentRight, top + height)
+            canvas.drawText(label, contentLeft, textY, pillTextPaint)
+            canvas.restore()
+            pillTextPaint.shader = null
+        } else {
+            pillTextPaint.shader = null
+            pillTextPaint.textAlign = Paint.Align.CENTER
+            pillTextPaint.alpha = textAlpha
+            canvas.drawText(label, pillRect.centerX(), textY, pillTextPaint)
+        }
     }
 
     private fun lerp(a: Float, b: Float, t: Float): Float = a + (b - a) * t
@@ -783,6 +837,7 @@ private class ScreenshotTransitionView(
         private const val FLASH_END_MS = 145f
         private const val SHRINK_START_MS = 75f
         private const val TOTAL_DURATION_MS = 420f
+        private const val MIN_SHRINK_CONTRAST = 0.45f
     }
 }
 

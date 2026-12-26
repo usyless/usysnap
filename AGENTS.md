@@ -111,7 +111,7 @@ When modifying or extending this codebase, strictly follow these principles:
 ### ADB Device Commands
 ```bash
 # Install release APK preserving data and permissions
-adb install -r release/UsySnap-v1.0.0-1-release.apk
+adb install -r release/UsySnap-v1.1.0-2-release.apk
 
 # Grant READ_LOGS once (requires ColorOS "Disable permission monitoring" / "Disable system optimisation")
 adb shell pm grant uk.usyless.usysnap android.permission.READ_LOGS

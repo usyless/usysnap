@@ -131,7 +131,7 @@ The app detects missing permissions automatically on the **Snap Key** tab:
 # Run unit tests
 ./gradlew testDebugUnitTest
 
-# Build release APK into release/UsySnap-v1.0.0-1-release.apk
+# Build release APK into release/UsySnap-v1.1.0-2-release.apk
 ./gradlew collectReleaseArtifacts
 ```
 
