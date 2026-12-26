@@ -1,5 +1,8 @@
 # UsySnap
 
+> [!IMPORTANT]
+> **Notice: This entire application, architecture, and codebase is 100% AI-generated.**
+
 A dedicated, Android 17–only, Material 3 Expressive utility for the **OPPO Find X9 Pro** that remaps the hardware **Snap Key** and turns your voice notes, screenshots, imported gallery photos, and written text notes into a **100% offline, on-device Mind Timeline** powered by **LiteRT-LM**, **Gemma 4 E4B**, and **EmbeddingGemma 2** — with zero `INTERNET` permission and zero idle battery drain.
 
 ### Snap Key Actions
