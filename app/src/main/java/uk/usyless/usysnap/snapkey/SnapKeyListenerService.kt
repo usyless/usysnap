@@ -1,7 +1,6 @@
 package uk.usyless.usysnap.snapkey
 
 import android.Manifest
-import android.app.KeyguardManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -232,13 +231,6 @@ class SnapKeyListenerService : Service() {
         if (powerManager?.isInteractive != true) {
             _statusFlow.value = _statusFlow.value.copy(
                 lastEventMessage = "Ignored screenshot (screen off)",
-            )
-            return
-        }
-        val keyguardManager = getSystemService(KeyguardManager::class.java)
-        if (keyguardManager?.isKeyguardLocked == true) {
-            _statusFlow.value = _statusFlow.value.copy(
-                lastEventMessage = "Ignored screenshot (lock screen)",
             )
             return
         }
