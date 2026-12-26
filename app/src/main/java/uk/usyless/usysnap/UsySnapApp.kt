@@ -22,7 +22,7 @@ import uk.usyless.usysnap.data.TimelineDatabase
 import uk.usyless.usysnap.data.TimelineRepository
 import uk.usyless.usysnap.data.VoiceNoteProcessor
 import uk.usyless.usysnap.data.countUnindexedItems
-import uk.usyless.usysnap.snapkey.ScreenshotCaptureTracker
+import uk.usyless.usysnap.snapkey.ScreenshotWorkflowController
 import uk.usyless.usysnap.snapkey.SnapKeyListenerService
 import uk.usyless.usysnap.system.IndexingReminderScheduler
 import uk.usyless.usysnap.ui.MindSpaceCoordinator
@@ -39,7 +39,11 @@ class AppContainer(application: Application) {
     val settingsRepository = SettingsRepository(application)
     val timelineDatabase = TimelineDatabase(application)
     val timelineRepository = TimelineRepository(application, timelineDatabase)
-    val screenshotCaptureTracker = ScreenshotCaptureTracker(application, timelineRepository)
+    val screenshotWorkflowController = ScreenshotWorkflowController(
+        context = application,
+        timelineRepository = timelineRepository,
+        settingsRepository = settingsRepository,
+    )
 
     val voiceNoteProcessor: VoiceNoteProcessor = NoOpCapturePostProcessor
     val screenshotProcessor: ScreenshotProcessor = NoOpCapturePostProcessor

@@ -1,6 +1,7 @@
 package uk.usyless.usysnap.snapkey
 
 import android.Manifest
+import android.app.KeyguardManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -86,6 +87,9 @@ class SnapKeyListenerService : Service() {
             appContainer.settingsRepository.settingsFlow.collect { settings ->
                 latestSettings = settings
             }
+        }
+        appContainer.screenshotWorkflowController.setStatusCallback { message ->
+            _statusFlow.value = _statusFlow.value.copy(lastEventMessage = message)
         }
     }
 
@@ -231,8 +235,15 @@ class SnapKeyListenerService : Service() {
             )
             return
         }
+        val keyguardManager = getSystemService(KeyguardManager::class.java)
+        if (keyguardManager?.isKeyguardLocked == true) {
+            _statusFlow.value = _statusFlow.value.copy(
+                lastEventMessage = "Ignored screenshot (lock screen)",
+            )
+            return
+        }
 
-        val ok = SnapScreenshotService.takeNativeScreenshot()
+        val ok = appContainer.screenshotWorkflowController.triggerScreenshot()
         val now = System.currentTimeMillis()
         appContainer.screenshotProcessor.onScreenshotTriggered(
             ScreenshotRecord(
@@ -245,17 +256,8 @@ class SnapKeyListenerService : Service() {
             val count = _statusFlow.value.screenshotsTaken + 1
             _statusFlow.value = _statusFlow.value.copy(
                 screenshotsTaken = count,
-                lastEventMessage = "Native OPPO screenshot triggered",
+                lastEventMessage = "Capturing lossless PNG screenshot…",
             )
-            // Bounded one-shot lookup to attach the newly saved screenshot into the Timeline
-            serviceScope.launch {
-                val captured = appContainer.screenshotCaptureTracker.captureTriggeredScreenshot(now)
-                if (captured != null) {
-                    _statusFlow.value = _statusFlow.value.copy(
-                        lastEventMessage = "Screenshot added to Timeline",
-                    )
-                }
-            }
         } else {
             _statusFlow.value = _statusFlow.value.copy(
                 lastEventMessage = "Screenshot failed — enable Accessibility Service",
@@ -390,6 +392,7 @@ class SnapKeyListenerService : Service() {
     override fun onDestroy() {
         stopRequested = true
         isHandsFreeRecording = false
+        appContainer.screenshotWorkflowController.setStatusCallback(null)
         torchController?.unregister()
         torchController = null
         gestureController?.cancelAll()

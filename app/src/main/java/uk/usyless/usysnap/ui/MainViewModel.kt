@@ -325,16 +325,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun testScreenshot() {
-        val now = System.currentTimeMillis()
-        val ok = SnapScreenshotService.takeNativeScreenshot()
-        if (!ok) {
-            coordinator.showMessage("Enable UsySnap Screenshot Trigger in Accessibility settings first.")
-            return
-        }
         viewModelScope.launch {
-            val captured = container.screenshotCaptureTracker.captureTriggeredScreenshot(now)
-            if (captured != null) {
-                coordinator.showMessage("Screenshot added to Timeline")
+            val ok = container.screenshotWorkflowController.triggerScreenshot()
+            if (!ok) {
+                coordinator.showMessage("Enable UsySnap Screenshot & Edge Pill in Accessibility settings first.")
             }
         }
     }

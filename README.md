@@ -6,7 +6,7 @@
 A dedicated, Android 17–only, Material 3 Expressive utility for the **OPPO Find X9 Pro** that remaps the hardware **Snap Key** and turns your voice notes, screenshots, imported gallery photos, and written text notes into a **100% offline, on-device Mind Timeline** powered by **LiteRT-LM**, **Gemma 4 E4B**, and **EmbeddingGemma 2** — with zero `INTERNET` permission and zero idle battery drain.
 
 ### Snap Key Actions
-- **Single press** (screen on only) → Triggers the **native OPPO ColorOS screenshot** (complete with OPPO's native animation, preview thumbnail, and scroll-screenshot toolbar) and attaches it to your **Mind Timeline**.
+- **Single press** (unlocked screen only) → Captures a **lossless full-resolution PNG screenshot** via `AccessibilityService.takeScreenshot()`, saves it to `Pictures/Screenshots/`, and displays a ColorOS-style floating bottom-left preview (tap to open **ColorOS Photo Editor**, **Store in Timeline** opt-in pill, **Share** pill; 4.5 s timeout, tap outside or swipe left to dismiss).
 - **Double press** → Toggles the **rear flashlight** (works with the screen off, zero extra permissions).
 - **Triple press** → Toggles **hands-free voice recording** (press once to stop & save immediately).
 - **Press & hold** → Records a high-quality voice note (**AAC M4A** or lossless **WAV**) using Android's `AudioRecord` API while the button is held, displays a live animated recording pill physically next to the left-edge Snap Key, and saves automatically when you release.
@@ -85,8 +85,8 @@ logcat -v brief -v uid -T 1 -b main,system --uid=1000 -e KEYCODE_ACTION_BUTTON_C
 ### 4. Minimal Permissions (No Internet, No Overlay, No Screen Reading)
 - **`READ_LOGS`**: Granted once via ADB from your PC.
 - **`RECORD_AUDIO`** & **`FOREGROUND_SERVICE_MICROPHONE`**: `AudioRecord` is only opened while actively recording, so the green microphone indicator only appears during recording.
-- **`READ_MEDIA_IMAGES`**: Used exclusively to attach newly triggered Snap Key screenshots from `DCIM/Screenshots` into the Timeline (via a short bounded lookup only right after a Snap Key tap) and to move screenshots to the system Recycling Bin on request.
-- **`AccessibilityService` (`SnapScreenshotService`)**: Configured with `canRetrieveWindowContent="false"` and zero subscribed event types. Used strictly for `GLOBAL_ACTION_TAKE_SCREENSHOT` and the hardware-aligned recording edge pill via `TYPE_ACCESSIBILITY_OVERLAY`.
+- **`READ_MEDIA_IMAGES`** (optional): Only needed for pruning/trashing older ColorOS screenshots already stored in the Timeline; new UsySnap PNG screenshots are written directly to `MediaStore` and owned by UsySnap.
+- **`AccessibilityService` (`SnapScreenshotService`)**: Configured with `canTakeScreenshot="true"`, `canRetrieveWindowContent="false"`, and zero subscribed event types (`0.0%` idle CPU). Used strictly for lossless PNG capture (`takeScreenshot()`), the ColorOS-style floating screenshot preview, and the hardware-aligned recording edge pill via `TYPE_ACCESSIBILITY_OVERLAY`.
 - **No `INTERNET`**, no `SYSTEM_ALERT_WINDOW`, no `QUERY_ALL_PACKAGES`.
 
 ### 5. Studio-Grade `AudioRecord` Capture
@@ -111,8 +111,8 @@ The app detects missing permissions automatically on the **Snap Key** tab:
      ```bash
      adb shell pm grant uk.usyless.usysnap android.permission.READ_LOGS
      ```
-3. **Enable Native Screenshot Service** in **Accessibility → Downloaded apps → UsySnap Screenshot & Edge Pill**.
-4. **Allow Microphone & Photos** when prompted in UsySnap (Notifications are optional).
+3. **Enable Screenshot & Overlay Service** in **Accessibility → Downloaded apps → UsySnap Screenshot & Edge Pill**.
+4. **Allow Microphone** when prompted in UsySnap (Photos for legacy ColorOS screenshots and Notifications are optional).
 5. **Disable ColorOS's Native Snap Key Action** (*Settings → search "Snap Key" → None / No action*).
 6. **Keep Alive on ColorOS**: Exempt UsySnap from battery optimization, allow background activity, and lock UsySnap in Recent Apps.
 7. **Add AI Models (Optional, for Mind Timeline)**: In **Settings → On-Device AI Models**, download `gemma-4-E4B-it.litertlm` and an `embeddinggemma-2` `.litertlm` bundle from Hugging Face, then pick them or push them into `Android/data/uk.usyless.usysnap/files/models/`.

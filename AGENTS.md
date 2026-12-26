@@ -22,15 +22,16 @@ When modifying or extending this codebase, strictly follow these principles:
      ```
    - **Verified Find X9 Pro ColorOS 17 quirks**:
      - `ACTION_DOWN` is emitted under tag `D/KEYLOG_Notify` while `ACTION_UP` is emitted under `D/KEYLOG_PhoneWindowManagerExtImpl` (both `uid=1000`). Do **not** restrict `logcat` with `-s KEYLOG_PhoneWindowManagerExtImpl:V` or `ACTION_DOWN` will be missed.
-     - ColorOS 17 saves native screenshots to `/sdcard/DCIM/Screenshots/` (not `/sdcard/Pictures/Screenshots/`). `ScreenshotCaptureTracker` checks both via MediaStore using a short bounded retry loop ONLY right after a Snap Key tap.
+     - ColorOS 17 saves native screenshots to `/sdcard/Pictures/Screenshots/` (and legacy screenshots in `/sdcard/DCIM/Screenshots/`). UsySnap writes its own lossless PNG screenshots directly to `Pictures/Screenshots/` via `MediaStore` (`ScreenshotWorkflowController`), so no MediaStore polling loop is needed and UsySnap owns the resulting URIs.
+     - Android 17 enforces a `Self-trigger check` in `VoiceInteractionManagerService` (`VIS self trigger not allowed`) that blocks background `VoiceInteractionService.showSession(..., SHOW_WITH_SCREENSHOT)` calls, so `AccessibilityService.takeScreenshot()` (`canTakeScreenshot="true"`, `canRetrieveWindowContent="false"`, `eventTypes` unset) is the clean, zero-focus-steal, zero-idle-CPU path for hardware-button lossless PNG screenshots.
      - Android's platform SQLite on Find X9 Pro does **not** include the `fts5` module (`SQLiteException: no such module: fts5`). UsySnap uses standalone **`androidx.sqlite:sqlite-bundled`** (`BundledSQLiteDriver`, no Room/KSP overhead, `arm64-v8a` only) to ship the latest SQLite with native **`fts5`** (`tokenize='porter unicode61 remove_diacritics 2'`, `prefix='2 3'`, weighted `bm25()`).
      - ColorOS 17's `SideGestureDetector` does **not** stream live `onBackProgressed` updates for in-app `TYPE_CALLBACK` (`PredictiveBackHandler` / `OnBackAnimationCallback`), whereas real Activity transitions (`TYPE_CROSS_ACTIVITY`) natively animate live finger-tracked predictive back progress via `CrossActivityBackAnimation` / `CrossBackAnimationExt`. Mind Space Chat (`ui/MindChatActivity.kt`) and Saved Chats (`ui/SavedChatsActivity.kt`) are therefore dedicated `ComponentActivity` screens backed by the process-scoped `ui/MindSpaceCoordinator.kt` in `AppContainer`.
 
 3. **Minimal Permissions & No Network**
    - Never add `INTERNET`, wireless debugging / in-app ADB libraries, `SYSTEM_ALERT_WINDOW`, or `QUERY_ALL_PACKAGES`.
    - `READ_LOGS` is granted once via USB ADB from a PC ("lite" model).
-   - `READ_MEDIA_IMAGES` is used strictly to attach newly taken Snap Key screenshots to the Timeline and to invoke `MediaStore.createTrashRequest` for the Recycling Bin.
-   - `SnapScreenshotService` (`AccessibilityService`) must keep `canRetrieveWindowContent="false"` and zero subscribed accessibility event types (`accessibilityEventTypes` unset).
+   - `READ_MEDIA_IMAGES` is optional for new UsySnap-owned PNG screenshots and kept for pruning/trashing older ColorOS screenshots already in the Timeline (`MediaStore.createTrashRequest`).
+   - `SnapScreenshotService` (`AccessibilityService`) must keep `canRetrieveWindowContent="false"`, `canPerformGestures="false"`, and zero subscribed accessibility event types (`accessibilityEventTypes` unset), with only `canTakeScreenshot="true"` enabled.
    - Verify permissions with `aapt2 dump permissions` after manifest or dependency changes.
 
 4. **Strict On-Device AI Memory & Process Isolation**
@@ -45,7 +46,7 @@ When modifying or extending this codebase, strictly follow these principles:
 ## Hardware & Android 17 Architecture Notes
 
 - **Snap Key Action Mapping** (`snapkey/SnapKeyGestureController.kt`, `snapkey/SnapKeyListenerService.kt`):
-  - **Single press** (screen on only, guarded by `PowerManager.isInteractive`): triggers native OPPO screenshot via `AccessibilityService.GLOBAL_ACTION_TAKE_SCREENSHOT` and attaches the captured file to the Timeline via `ScreenshotCaptureTracker`.
+  - **Single press** (unlocked screen only, guarded by `PowerManager.isInteractive` and `!KeyguardManager.isKeyguardLocked`): captures a full-resolution lossless PNG via `AccessibilityService.takeScreenshot()` (`snapkey/SnapScreenshotService.kt`, `snapkey/ScreenshotWorkflowController.kt`), saves it to `Pictures/Screenshots/` via `MediaStore`, and displays a ColorOS-style floating preview (`snapkey/ScreenshotPreviewOverlay.kt`, `TYPE_ACCESSIBILITY_OVERLAY`) with opt-in **Store in Timeline**, **Share**, tap-to-open **ColorOS Photo Editor** (`com.coloros.gallery3d` `ACTION_EDIT`, fallback `ACTION_VIEW`), 4.5 s auto-dismiss, tap-outside dismiss (`FLAG_WATCH_OUTSIDE_TOUCH`), and flush-left swipe dismissal.
   - **Double press**: toggles rear flashlight via `TorchController` (`CameraManager.setTorchMode`, zero extra permissions, works screen-off).
   - **Triple press**: toggles hands-free voice recording (any single press immediately stops & saves with 0 ms delay).
   - **Press & hold**: starts recording at `holdThresholdMs` (default `280 ms`) and stops/saves on `ACTION_UP`.

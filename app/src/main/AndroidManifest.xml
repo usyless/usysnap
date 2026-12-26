@@ -10,7 +10,7 @@
     <!-- High-quality press-and-hold voice recording -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
 
-    <!-- Read newly taken Snap Key screenshots from DCIM/Screenshots & support MediaStore recycling bin -->
+    <!-- Read legacy ColorOS screenshots in Timeline & support MediaStore recycling bin -->
     <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
 
     <!-- Foreground service for Find X9 Pro Snap Key log listener and press-and-hold microphone capture -->
@@ -30,16 +30,25 @@
     <!-- Show a one-tap resume notification after reboot or app update -->
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
-    <!-- Package visibility strictly for Google Calendar & Google Tasks scheduling intents -->
+    <!-- Package visibility strictly for Google Calendar, Google Tasks, and ColorOS Photos editor -->
     <queries>
         <package android:name="com.google.android.calendar" />
         <package android:name="com.google.android.apps.tasks" />
+        <package android:name="com.coloros.gallery3d" />
         <intent>
             <action android:name="android.intent.action.INSERT" />
             <data android:mimeType="vnd.android.cursor.dir/event" />
         </intent>
         <intent>
             <action android:name="android.intent.action.CREATE_REMINDER" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.EDIT" />
+            <data android:mimeType="image/*" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:mimeType="image/*" />
         </intent>
     </queries>
 
@@ -94,7 +103,7 @@
             android:exported="false"
             android:windowSoftInputMode="adjustResize" />
 
-        <!-- Minimal Accessibility Service solely for triggering native OPPO screenshots -->
+        <!-- Minimal Accessibility Service solely for lossless PNG screenshots & edge overlays -->
         <service
             android:name=".snapkey.SnapScreenshotService"
             android:exported="false"

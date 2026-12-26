@@ -3,5 +3,5 @@
     <string name="app_name">UsySnap</string>
     <string name="tile_label">UsySnap</string>
     <string name="accessibility_service_label">UsySnap Screenshot &amp; Edge Pill</string>
-    <string name="accessibility_service_description">Triggers the native OPPO system screenshot on single-press and shows a compact recording animation next to the Snap Key while holding to record. Does not read screen content, inputs, or window events.</string>
+    <string name="accessibility_service_description">Captures lossless PNG screenshots on single-press with a floating preview and shows a compact recording animation next to the Snap Key while recording. Subscribes to zero accessibility events and reads zero window hierarchies.</string>
 </resources>

@@ -1,6 +1,10 @@
 package uk.usyless.usysnap.snapkey
 
 import android.accessibilityservice.AccessibilityService
+import android.content.Context
+import android.graphics.Bitmap
+import android.util.Log
+import android.view.Display
 import android.view.accessibility.AccessibilityEvent
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -12,29 +16,46 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 import uk.usyless.usysnap.UsySnapApp
+import java.util.concurrent.Executor
+import java.util.concurrent.Executors
 
 /**
  * Minimal Accessibility Service for:
- * 1. Invoking the native OPPO system screenshot via [GLOBAL_ACTION_TAKE_SCREENSHOT].
- * 2. Displaying the hardware-aligned recording animation pill next to the physical Snap Key
- *    using [android.view.WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY] (zero extra permissions).
+ * 1. Capturing full-resolution screen bitmaps via [takeScreenshot] (`canTakeScreenshot="true"`)
+ *    for lossless PNG saving and the ColorOS-style floating preview.
+ * 2. Rendering the floating screenshot preview and hardware-aligned Snap Key recording pill
+ *    via [android.view.WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY] (zero extra
+ *    permissions — no `SYSTEM_ALERT_WINDOW` needed, works over the lock screen).
  *
- * Requests zero window content and no accessibility event subscriptions.
+ * Requests zero window content (`canRetrieveWindowContent="false"`) and zero accessibility
+ * event subscriptions (`accessibilityEventTypes` unset -> `0.0%` idle CPU).
  */
 class SnapScreenshotService : AccessibilityService() {
 
     private var serviceScope: CoroutineScope? = null
     private var recordingOverlay: SnapRecordingOverlay? = null
+    private var screenshotPreviewOverlay: ScreenshotPreviewOverlay? = null
+    private val screenshotExecutor: Executor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "usysnap-screenshot").apply { isDaemon = true }
+    }
 
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
         _connectedFlow.value = true
 
-        val overlay = SnapRecordingOverlay(this)
-        recordingOverlay = overlay
+        val recOverlay = SnapRecordingOverlay(this)
+        recordingOverlay = recOverlay
+
+        val previewOverlay = ScreenshotPreviewOverlay(this)
+        screenshotPreviewOverlay = previewOverlay
 
         val app = application as? UsySnapApp ?: return
+        app.container.screenshotWorkflowController.attachPreviewOverlay(
+            overlay = previewOverlay,
+            launcherContext = this,
+        )
+
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
         serviceScope = scope
 
@@ -46,13 +67,13 @@ class SnapScreenshotService : AccessibilityService() {
                 recState to settings
             }.collect { (recState, settings) ->
                 if (recState.isRecording && settings.recordingPopupEnabled) {
-                    overlay.showOrUpdateRecording(
+                    recOverlay.showOrUpdateRecording(
                         elapsedMs = recState.elapsedMs,
                         amplitude = recState.amplitude,
                         verticalOffsetDp = settings.popupVerticalOffsetDp,
                     )
                 } else {
-                    overlay.hideRecording()
+                    recOverlay.hideRecording()
                 }
             }
         }
@@ -69,6 +90,9 @@ class SnapScreenshotService : AccessibilityService() {
         serviceScope = null
         recordingOverlay?.destroy()
         recordingOverlay = null
+        screenshotPreviewOverlay?.dismissImmediately()
+        screenshotPreviewOverlay = null
+        (application as? UsySnapApp)?.container?.screenshotWorkflowController?.detachPreviewOverlay()
         if (instance === this) {
             instance = null
         }
@@ -76,7 +100,52 @@ class SnapScreenshotService : AccessibilityService() {
         super.onDestroy()
     }
 
+    private fun captureDisplayInternal(
+        onResult: (bitmap: Bitmap?, errorCode: Int?) -> Unit,
+    ) {
+        try {
+            takeScreenshot(
+                Display.DEFAULT_DISPLAY,
+                screenshotExecutor,
+                object : TakeScreenshotCallback {
+                    override fun onSuccess(screenshot: ScreenshotResult) {
+                        val buffer = screenshot.hardwareBuffer
+                        val colorSpace = screenshot.colorSpace
+                        var softwareBitmap: Bitmap? = null
+                        try {
+                            val hwBitmap = Bitmap.wrapHardwareBuffer(buffer, colorSpace)
+                            if (hwBitmap != null) {
+                                try {
+                                    softwareBitmap = hwBitmap.copy(Bitmap.Config.ARGB_8888, false)
+                                } finally {
+                                    hwBitmap.recycle()
+                                }
+                            }
+                        } catch (e: Exception) {
+                            Log.e(TAG, "Failed converting HardwareBuffer screenshot to Bitmap", e)
+                        } finally {
+                            try {
+                                buffer.close()
+                            } catch (_: Exception) {}
+                        }
+                        onResult(softwareBitmap, null)
+                    }
+
+                    override fun onFailure(errorCode: Int) {
+                        Log.w(TAG, "AccessibilityService.takeScreenshot failed with errorCode=$errorCode")
+                        onResult(null, errorCode)
+                    }
+                },
+            )
+        } catch (e: Exception) {
+            Log.e(TAG, "takeScreenshot threw exception", e)
+            onResult(null, ERROR_TAKE_SCREENSHOT_INTERNAL_ERROR)
+        }
+    }
+
     companion object {
+        private const val TAG = "SnapScreenshotService"
+
         @Volatile
         private var instance: SnapScreenshotService? = null
 
@@ -86,13 +155,18 @@ class SnapScreenshotService : AccessibilityService() {
         val isConnected: Boolean
             get() = instance != null
 
+        fun serviceContextOrNull(): Context? = instance
+
         /**
-         * Triggers the native Android / ColorOS screenshot pipeline (complete with OPPO's
-         * native screenshot sound, animation, floating preview, and scroll-capture toolbar).
+         * Captures a lossless full-resolution `ARGB_8888` screenshot bitmap of the default display.
+         * Returns false immediately if the Accessibility Service is not connected.
          */
-        fun takeNativeScreenshot(): Boolean {
+        fun captureLosslessScreenshot(
+            onResult: (bitmap: Bitmap?, errorCode: Int?) -> Unit,
+        ): Boolean {
             val service = instance ?: return false
-            return service.performGlobalAction(GLOBAL_ACTION_TAKE_SCREENSHOT)
+            service.captureDisplayInternal(onResult)
+            return true
         }
 
         /**

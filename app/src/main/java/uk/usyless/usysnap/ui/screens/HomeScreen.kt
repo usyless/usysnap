@@ -551,13 +551,13 @@ private fun SetupGuideCard(
 
             HorizontalDivider()
 
-            // Step 2: Accessibility service for native OPPO screenshot
+            // Step 2: Accessibility service for lossless PNG screenshots & overlays
             SetupStepBlock(
                 number = 2,
-                title = "Native OPPO Screenshot Service",
+                title = "Lossless PNG Screenshot & Overlay Service",
                 done = setupStatus.hasAccessibility,
                 summary = if (setupStatus.hasAccessibility) {
-                    "Enabled. Single-press triggers ColorOS native screenshot (reads zero screen content)."
+                    "Enabled. Single-press saves lossless PNGs with a floating preview; subscribes to zero accessibility events and reads zero window content."
                 } else {
                     "Enable \"UsySnap Screenshot & Edge Pill\" in Downloaded apps under Accessibility. If greyed out for a sideloaded APK, open App Info → ⋮ → Allow restricted settings first."
                 },
@@ -582,7 +582,7 @@ private fun SetupGuideCard(
                 title = "Microphone Access",
                 done = setupStatus.hasRecordAudio,
                 summary = if (setupStatus.hasRecordAudio) {
-                    "Granted. Ready for press-and-hold raw AudioRecord capture."
+                    "Granted. Ready for press-and-hold raw AudioRecord capture (works on lock screen too)."
                 } else {
                     "Required for press-and-hold high-quality voice recording. The green mic dot only lights up while you hold the Snap Key."
                 },
@@ -596,29 +596,9 @@ private fun SetupGuideCard(
 
             HorizontalDivider()
 
-            // Step 4: Photos / Screenshots access for Timeline capture & Recycling Bin
+            // Step 4: Battery unrestricted on ColorOS
             SetupStepBlock(
                 number = 4,
-                title = "Screenshot Timeline Access",
-                done = setupStatus.hasReadMediaImages,
-                summary = if (setupStatus.hasReadMediaImages) {
-                    "Granted. Snap Key screenshots are added to your Timeline automatically."
-                } else {
-                    "Required so UsySnap can attach Snap Key screenshots from DCIM/Screenshots to your Timeline and move them to the Recycling Bin on request."
-                },
-            ) {
-                if (!setupStatus.hasReadMediaImages) {
-                    FilledTonalButton(onClick = onRequestPhotosPermission) {
-                        Text("Allow Photos")
-                    }
-                }
-            }
-
-            HorizontalDivider()
-
-            // Step 5: Battery unrestricted on ColorOS
-            SetupStepBlock(
-                number = 5,
                 title = "Keep Alive on ColorOS",
                 done = setupStatus.isBatteryUnrestricted,
                 summary = if (setupStatus.isBatteryUnrestricted) {
@@ -641,20 +621,23 @@ private fun SetupGuideCard(
 
             HorizontalDivider()
 
-            // Optional: Notifications (not required for the listener to stay alive on Android 17)
+            // Optional: Legacy Photos access & Notifications
             SetupStepBlock(
-                number = 6,
-                title = "Notifications (Optional)",
-                done = setupStatus.hasNotifications,
-                summary = if (setupStatus.hasNotifications) {
-                    "Enabled. To hide the ongoing listener notification while keeping post-reboot reminders, turn off the \"Snap Key Listener\" channel in Notification Settings."
-                } else {
-                    "Optional: UsySnap works silently without notifications. Enable only if you want a tap-to-resume reminder after rebooting."
-                },
+                number = 5,
+                title = "Optional Permissions",
+                done = setupStatus.hasReadMediaImages && setupStatus.hasNotifications,
+                summary = "New UsySnap PNG screenshots work without Photos permission. Allow Photos only for older ColorOS screenshots in Timeline, and Notifications only if you want reboot resume prompts.",
             ) {
-                if (!setupStatus.hasNotifications) {
-                    OutlinedButton(onClick = onRequestNotificationPermission) {
-                        Text("Allow (Optional)")
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (!setupStatus.hasReadMediaImages) {
+                        OutlinedButton(onClick = onRequestPhotosPermission) {
+                            Text("Photos (Optional)")
+                        }
+                    }
+                    if (!setupStatus.hasNotifications) {
+                        OutlinedButton(onClick = onRequestNotificationPermission) {
+                            Text("Notifications")
+                        }
                     }
                 }
             }
@@ -746,12 +729,12 @@ private fun SinglePressActionCard(
                         color = MaterialTheme.colorScheme.primary,
                     )
                     Text(
-                        text = "Native OPPO Screenshot",
+                        text = "Lossless PNG Screenshot",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold,
                     )
                     Text(
-                        text = "Only fires when screen is on. Triggers ColorOS native screenshot with preview & scroll capture.",
+                        text = "Fires when unlocked. Saves full-res PNG to Pictures/Screenshots with a floating preview (Store in Timeline, Share, or tap to edit in ColorOS Photos).",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )

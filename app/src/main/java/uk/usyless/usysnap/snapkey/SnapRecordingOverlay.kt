@@ -28,7 +28,7 @@ import kotlin.math.sin
 /**
  * Hardware-aligned recording indicator pill displayed flush against the OPPO Find X9 Pro's
  * physical left-edge Snap Key using [WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY]
- * (zero extra permissions — no SYSTEM_ALERT_WINDOW needed).
+ * (zero extra permissions — no SYSTEM_ALERT_WINDOW needed, works over lock screen).
  *
  * Physical calibration for OPPO Find X9 Pro (verified by close-up hardware measurement at 476 dpi):
  * - At 0.223f + 1.0 dp offset with a 40 dp visible pill (447 photo-px), the physical Snap Key

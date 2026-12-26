@@ -32,7 +32,7 @@ data class SetupStatus(
         get() = hasReadLogs && hasAccessibility && hasRecordAudio
 
     val allRecommendedDone: Boolean
-        get() = isCoreReady && hasReadMediaImages && isBatteryUnrestricted &&
+        get() = isCoreReady && isBatteryUnrestricted &&
             (!colorOsNativeKeyActive || nativeKeyOffConfirmed)
 
     val completedStepsCount: Int
@@ -40,12 +40,11 @@ data class SetupStatus(
             hasReadLogs,
             hasAccessibility,
             hasRecordAudio,
-            hasReadMediaImages,
             isBatteryUnrestricted,
         ).count { it }
 
     val totalStepsCount: Int
-        get() = 5
+        get() = 4
 }
 
 object SetupChecker {
