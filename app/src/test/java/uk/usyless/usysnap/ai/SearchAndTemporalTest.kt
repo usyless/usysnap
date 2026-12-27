@@ -34,6 +34,14 @@ class SearchAndTemporalTest {
             ResolvedSearchMode.LLM_ANSWER,
             SearchIntentRouter.route("wifi", SearchModePreference.ASK_LLM),
         )
+        assertEquals(
+            ResolvedSearchMode.STANDALONE_CHAT,
+            SearchIntentRouter.route("hello", SearchModePreference.STANDALONE_CHAT),
+        )
+        assertEquals(
+            ResolvedSearchMode.STANDALONE_CHAT,
+            SearchIntentRouter.route("what did I say yesterday?", SearchModePreference.STANDALONE_CHAT),
+        )
     }
 
     @Test

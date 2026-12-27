@@ -163,10 +163,23 @@ class TimelineDatabase private constructor(
                 title TEXT NOT NULL,
                 created_at_ms INTEGER NOT NULL,
                 updated_at_ms INTEGER NOT NULL,
-                turns_json TEXT NOT NULL DEFAULT '[]'
+                turns_json TEXT NOT NULL DEFAULT '[]',
+                is_standalone INTEGER NOT NULL DEFAULT 0
             )
             """.trimIndent(),
         )
+        var hasStandaloneCol = false
+        conn.prepare("PRAGMA table_info(saved_chats)").use { stmt ->
+            while (stmt.step()) {
+                if (stmt.getText(1) == "is_standalone") {
+                    hasStandaloneCol = true
+                    break
+                }
+            }
+        }
+        if (!hasStandaloneCol) {
+            conn.execSQL("ALTER TABLE saved_chats ADD COLUMN is_standalone INTEGER NOT NULL DEFAULT 0")
+        }
         conn.execSQL("CREATE INDEX IF NOT EXISTS idx_saved_chats_updated ON saved_chats(updated_at_ms DESC)")
     }
 
@@ -521,8 +534,8 @@ class TimelineDatabase private constructor(
 
             conn.prepare(
                 """
-                INSERT OR REPLACE INTO saved_chats (id, title, created_at_ms, updated_at_ms, turns_json)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT OR REPLACE INTO saved_chats (id, title, created_at_ms, updated_at_ms, turns_json, is_standalone)
+                VALUES (?, ?, ?, ?, ?, ?)
                 """.trimIndent(),
             ).use { stmt ->
                 for (chat in savedChats) {
@@ -533,6 +546,7 @@ class TimelineDatabase private constructor(
                     stmt.bindLong(3, chat.createdAtEpochMs)
                     stmt.bindLong(4, chat.updatedAtEpochMs)
                     stmt.bindText(5, json.encodeToString(chat.turns))
+                    stmt.bindLong(6, if (chat.isStandalone) 1L else 0L)
                     stmt.step()
                 }
             }
@@ -774,7 +788,7 @@ class TimelineDatabase private constructor(
         val result = ArrayList<SavedChat>()
         conn.prepare(
             """
-            SELECT id, title, created_at_ms, updated_at_ms, turns_json
+            SELECT id, title, created_at_ms, updated_at_ms, turns_json, is_standalone
             FROM saved_chats
             ORDER BY updated_at_ms DESC
             """.trimIndent(),
@@ -790,6 +804,7 @@ class TimelineDatabase private constructor(
                         createdAtEpochMs = stmt.getLong(2),
                         updatedAtEpochMs = stmt.getLong(3),
                         turns = turns,
+                        isStandalone = stmt.getLong(5) != 0L,
                     ),
                 )
             }
@@ -801,8 +816,8 @@ class TimelineDatabase private constructor(
         inWriteTransactionLocked(conn) {
             conn.prepare(
                 """
-                INSERT OR REPLACE INTO saved_chats (id, title, created_at_ms, updated_at_ms, turns_json)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT OR REPLACE INTO saved_chats (id, title, created_at_ms, updated_at_ms, turns_json, is_standalone)
+                VALUES (?, ?, ?, ?, ?, ?)
                 """.trimIndent(),
             ).use { stmt ->
                 stmt.bindText(1, chat.id)
@@ -810,6 +825,7 @@ class TimelineDatabase private constructor(
                 stmt.bindLong(3, chat.createdAtEpochMs)
                 stmt.bindLong(4, chat.updatedAtEpochMs)
                 stmt.bindText(5, json.encodeToString(chat.turns))
+                stmt.bindLong(6, if (chat.isStandalone) 1L else 0L)
                 stmt.step()
             }
         }

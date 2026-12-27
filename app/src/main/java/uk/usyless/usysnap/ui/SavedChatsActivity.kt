@@ -327,7 +327,8 @@ private fun SavedChatsScreenContent(
                                     )
                                 }
                                 Text(
-                                    text = "$dateText · ${chat.turns.size} turn${if (chat.turns.size == 1) "" else "s"}",
+                                    text = "$dateText · ${chat.turns.size} turn${if (chat.turns.size == 1) "" else "s"}" +
+                                        if (chat.isStandalone) " · Standalone" else "",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.primary,
                                 )

@@ -84,16 +84,26 @@ class TimelineSearchEngine(
     ): TimelineSearchResult = withContext(Dispatchers.IO) {
         val query = rawQuery.trim()
         val isFollowUp = priorTurns.isNotEmpty()
-        val resolvedMode = if (isFollowUp) {
-            ResolvedSearchMode.LLM_ANSWER
-        } else {
-            SearchIntentRouter.route(query, modePreference)
+        val resolvedMode = when {
+            modePreference == SearchModePreference.STANDALONE_CHAT -> ResolvedSearchMode.STANDALONE_CHAT
+            isFollowUp -> ResolvedSearchMode.LLM_ANSWER
+            else -> SearchIntentRouter.route(query, modePreference)
         }
         if (query.isEmpty()) {
             return@withContext TimelineSearchResult(
                 query = "",
                 mode = ResolvedSearchMode.DIRECT_RESULTS,
                 hits = emptyList(),
+            )
+        }
+
+        if (resolvedMode == ResolvedSearchMode.STANDALONE_CHAT) {
+            return@withContext runStandaloneChat(
+                query = query,
+                settings = settings,
+                chatSessionId = chatSessionId,
+                priorTurns = priorTurns,
+                onProgress = onProgress,
             )
         }
 
@@ -489,6 +499,105 @@ class TimelineSearchEngine(
         )
     }
 
+    private suspend fun runStandaloneChat(
+        query: String,
+        settings: AppSettings,
+        chatSessionId: String?,
+        priorTurns: List<ChatTurnContextWire>,
+        onProgress: (String) -> Unit,
+    ): TimelineSearchResult {
+        val gemmaPath = settings.gemmaModelPath?.takeIf { File(it).exists() }
+        if (gemmaPath == null) {
+            return TimelineSearchResult(
+                query = query,
+                mode = ResolvedSearchMode.STANDALONE_CHAT,
+                statusNote = "Add Gemma 4 E4B in Settings to use Standalone chat.",
+            )
+        }
+
+        currentCoroutineContext().ensureActive()
+
+        val isFollowUp = priorTurns.isNotEmpty()
+        val effectiveSessionId = chatSessionId ?: UUID.randomUUID().toString()
+        val canUseWarmKvFollowUp = isFollowUp && modelManager.hasWarmChatSession(effectiveSessionId)
+
+        val llmPrompt = if (canUseWarmKvFollowUp || priorTurns.isEmpty()) {
+            query
+        } else {
+            buildString {
+                append("Previous conversation:\n")
+                priorTurns.takeLast(6).forEach { turn ->
+                    append("User: ").append(turn.userQuery.take(300)).append('\n')
+                    append("Assistant: ").append(turn.answer.take(500)).append('\n')
+                }
+                append("\nUser: ").append(query)
+            }
+        }
+
+        onProgress(
+            if (canUseWarmKvFollowUp) {
+                "Continuing with warm Gemma 4 E4B…"
+            } else {
+                "Chatting with Gemma 4 E4B (${settings.gemmaBackend.label})…"
+            },
+        )
+
+        val genResult = try {
+            modelManager.withGemmaLlm(
+                modelPath = gemmaPath,
+                preferredBackend = settings.gemmaBackend,
+                reason = "Standalone Gemma 4 chat",
+                requireVision = false,
+                requireAudio = false,
+                maxNumTokens = LiteRtModelManager.CHAT_MAX_TOKENS,
+                // Keep Gemma 4 + KV cache temporarily warm for follow-up turns
+                unloadAfter = false,
+            ) { gemma ->
+                currentCoroutineContext().ensureActive()
+                gemma.generateInChatSession(
+                    sessionId = effectiveSessionId,
+                    prompt = llmPrompt,
+                    systemInstruction = STANDALONE_SYSTEM_INSTRUCTION,
+                    maxOutputTokens = 512,
+                    temperature = 0.6,
+                    forceReset = !canUseWarmKvFollowUp,
+                )
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: Throwable) {
+            Log.e(TAG, "Standalone Gemma 4 chat failed", err)
+            return TimelineSearchResult(
+                query = query,
+                mode = ResolvedSearchMode.STANDALONE_CHAT,
+                statusNote = "Gemma 4 error: ${err.message ?: err.javaClass.simpleName}",
+            )
+        }
+
+        if (genResult.abortedBeforeSend && genResult.contextLimitReached) {
+            return TimelineSearchResult(
+                query = query,
+                mode = ResolvedSearchMode.STANDALONE_CHAT,
+                structuredAnswer = null,
+                statusNote = "This chat reached the ${genResult.maxNumTokens}-token context limit. Start a new chat to continue.",
+                contextTokensUsed = genResult.tokenCount,
+                contextMaxTokens = genResult.maxNumTokens,
+                contextLimitReached = true,
+            )
+        }
+
+        val answerText = genResult.text.ifBlank { "No response generated." }
+        return TimelineSearchResult(
+            query = query,
+            mode = ResolvedSearchMode.STANDALONE_CHAT,
+            structuredAnswer = StructuredMindAnswer(answer = answerText),
+            statusNote = null,
+            contextTokensUsed = genResult.tokenCount,
+            contextMaxTokens = genResult.maxNumTokens,
+            contextLimitReached = genResult.contextLimitReached,
+        )
+    }
+
     private fun formatCaptureEntry(num: Int, item: TimelineItem, fallbackSnippet: String?): String {
         val stamp = FULL_TIME_FORMAT.format(
             Instant.ofEpochMilli(item.createdAtEpochMs).atZone(ZoneId.systemDefault()),
@@ -511,6 +620,8 @@ class TimelineSearchEngine(
         private const val TAG = "TimelineSearchEngine"
         private const val CHAT_SYSTEM_INSTRUCTION =
             "You are UsySnap Mind Space, a private offline assistant. Output compact valid JSON only with integer entry numbers in cited."
+        private const val STANDALONE_SYSTEM_INSTRUCTION =
+            "You are Gemma, a helpful, concise offline AI assistant. Answer naturally and clearly in plain text."
         private const val JSON_SCHEMA_HINT =
             """{"answer":"1-3 sentences","keyPoints":["short facts"],"datesOrTimes":[],"locations":[],"cited":[1]}"""
         private val FULL_TIME_FORMAT: DateTimeFormatter =

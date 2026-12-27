@@ -25,6 +25,7 @@ import uk.usyless.usysnap.ai.AiWorkerClient
 import uk.usyless.usysnap.ai.ChatTurnContextWire
 import uk.usyless.usysnap.ai.IndexingState
 import uk.usyless.usysnap.ai.ModelRuntimeStatus
+import uk.usyless.usysnap.ai.ResolvedSearchMode
 import uk.usyless.usysnap.ai.SearchModePreference
 import uk.usyless.usysnap.audio.PlaybackState
 import uk.usyless.usysnap.audio.WavAudioPlayer
@@ -196,6 +197,13 @@ class MindSpaceCoordinator(
             _messages.tryEmit("A query is already running. Cancel it or wait for it to finish.")
             return
         }
+        if (mode == SearchModePreference.STANDALONE_CHAT) {
+            val hasGemma = settings.value.gemmaModelPath?.let { File(it).exists() } == true
+            if (!hasGemma) {
+                _messages.tryEmit("Add Gemma 4 E4B in Settings to use Standalone chat.")
+                return
+            }
+        }
 
         val existingSession = if (continueActiveChat) _activeChat.value else null
         if (existingSession?.isContextFull == true) {
@@ -270,6 +278,8 @@ class MindSpaceCoordinator(
                         statusNote = result.statusNote,
                     )
                     val isNewChat = existingSession == null
+                    val isStandaloneSession = existingSession?.isStandalone
+                        ?: (result.mode == ResolvedSearchMode.STANDALONE_CHAT)
                     val updatedSession = if (existingSession != null) {
                         existingSession.copy(
                             turns = existingSession.turns + newTurn,
@@ -283,6 +293,7 @@ class MindSpaceCoordinator(
                             title = query.take(64),
                             turns = listOf(newTurn),
                             isSaved = false,
+                            isStandalone = isStandaloneSession,
                             createdAtEpochMs = now,
                             contextTokensUsed = result.contextTokensUsed,
                             contextMaxTokens = result.contextMaxTokens,
@@ -298,6 +309,7 @@ class MindSpaceCoordinator(
                                 createdAtEpochMs = updatedSession.createdAtEpochMs,
                                 updatedAtEpochMs = now,
                                 turns = updatedSession.turns,
+                                isStandalone = updatedSession.isStandalone,
                             ),
                         )
                     }
@@ -316,13 +328,17 @@ class MindSpaceCoordinator(
                     if (!continueActiveChat) {
                         _activeChat.value = null
                     }
+                    val isStandaloneError = result.mode == ResolvedSearchMode.STANDALONE_CHAT
                     _searchState.value = _searchState.value.copy(
                         isSearching = false,
                         isCancelling = false,
                         progressMessage = "",
                         pendingUserQuery = null,
-                        result = result,
+                        result = if (isStandaloneError) null else result,
                     )
+                    if (isStandaloneError && !result.statusNote.isNullOrBlank()) {
+                        _messages.tryEmit(result.statusNote)
+                    }
                 }
             } catch (_: CancellationException) {
                 _searchState.value = _searchState.value.copy(
@@ -399,6 +415,7 @@ class MindSpaceCoordinator(
                         createdAtEpochMs = session.createdAtEpochMs,
                         updatedAtEpochMs = now,
                         turns = session.turns,
+                        isStandalone = session.isStandalone,
                     ),
                 )
                 _activeChat.value = session.copy(isSaved = true)
@@ -415,11 +432,16 @@ class MindSpaceCoordinator(
             title = chat.title,
             turns = chat.turns,
             isSaved = true,
+            isStandalone = chat.isStandalone,
             createdAtEpochMs = chat.createdAtEpochMs,
         )
         _searchState.value = _searchState.value.copy(
             query = "",
-            modePreference = SearchModePreference.ASK_LLM,
+            modePreference = if (chat.isStandalone) {
+                SearchModePreference.STANDALONE_CHAT
+            } else {
+                SearchModePreference.ASK_LLM
+            },
             result = null,
             textFilterMatchIds = null,
         )

@@ -57,7 +57,7 @@ Inspired by the logcat mechanism in [snapkey-mapper](https://github.com/Damien-l
   - **Settings → Global Data Export & Import** packages all timeline entries, voice recordings, imported photos, screenshots, thumbnails, AI transcripts/summaries/signals, binary embeddings, suggestions, saved chats, and app preferences into a single portable `.zip` archive (excluding multi-GB `.litertlm` model weights) and restores cleanly via Android's Storage Access Framework.
 - **Instant text search, time-aware smart search & multi-turn Mind Space chat**:
   - **Basic `Text` mode**: instant, zero-AI, zero-model local filtering across titles, summaries, transcripts/OCR, tags, and extracted signals (powered by SQLite FTS5 + substring match, works even during indexing).
-  - **Smart AI search (`Auto` / `Semantic` / `Ask Gemma`)**: automatically decides between **ranked hybrid results** (EmbeddingGemma 2 semantic similarity + bundled SQLite **FTS5** weighted `bm25()` + temporal window & recency weighting) and **multi-turn Gemma 4 Mind Space chats** (structured answers, key points, dates/times, locations, and clickable source captures — never calling into external apps).
+  - **Smart AI search (`Auto` / `Semantic` / `Ask Gemma` / `Standalone`)**: automatically decides between **ranked hybrid results** (EmbeddingGemma 2 semantic similarity + bundled SQLite **FTS5** weighted `bm25()` + temporal window & recency weighting) and **multi-turn Gemma 4 Mind Space chats** (structured answers, key points, dates/times, locations, and clickable source captures — never calling into external apps), plus a **Standalone** option for direct multi-turn Gemma 4 chat with zero timeline context in the same chat activity.
   - **Multi-turn follow-ups & opt-in Saved Chats**: Mind Space chats and the searchable **Saved Chats** history run as dedicated full-screen Android 17 activities (`MindChatActivity` & `SavedChatsActivity`) for native, finger-tracked ColorOS 17 predictive back gesture progress, with a keyboard-docked follow-up bar and automatic bottom snapping. Follow-up turns reuse Gemma 4's warm KV-cached `Conversation` (augmented with instant FTS5 matches, avoiding model swaps), and when a chat reaches the 3,072-token context ceiling it cleanly prompts you to start a new chat instead of silently dropping earlier turns. Chats are **temporary/unsaved by default** with a 1-tap **Save** button.
   - **Instant query cancellation**: every running AI search or chat turn can be cancelled immediately with a **Stop → Cancelling query…** state backed by `Conversation.cancelProcess()`.
 - **Scalable Timeline & Gallery UX**:
@@ -131,7 +131,7 @@ The app detects missing permissions automatically on the **Snap Key** tab:
 # Run unit tests
 ./gradlew testDebugUnitTest
 
-# Build release APK into release/UsySnap-v1.1.0-2-release.apk
+# Build release APK into release/UsySnap-v1.2.0-3-release.apk
 ./gradlew collectReleaseArtifacts
 ```
 

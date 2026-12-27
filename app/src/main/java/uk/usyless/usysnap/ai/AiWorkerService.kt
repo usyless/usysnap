@@ -228,7 +228,9 @@ class AiWorkerService : Service() {
         activeSearchJob = serviceScope.launch {
             try {
                 val req = json.decodeFromString<RunSearchPayload>(payloadJson)
-                repository.load(pruneDeletedMedia = false)
+                if (req.modePreference != SearchModePreference.STANDALONE_CHAT) {
+                    repository.load(pruneDeletedMedia = false)
+                }
                 val result = searchEngine.search(
                     rawQuery = req.query,
                     settings = req.settings.toAppSettings(),

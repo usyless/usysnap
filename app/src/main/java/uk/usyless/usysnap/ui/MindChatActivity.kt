@@ -180,7 +180,11 @@ class MindChatActivity : ComponentActivity() {
                                     focusManager.clearFocus()
                                     coordinator.submitSearch(
                                         explicitQuery = followUp,
-                                        explicitMode = SearchModePreference.ASK_LLM,
+                                        explicitMode = if (session.isStandalone) {
+                                            SearchModePreference.STANDALONE_CHAT
+                                        } else {
+                                            SearchModePreference.ASK_LLM
+                                        },
                                         continueActiveChat = true,
                                     )
                                 },
@@ -418,7 +422,7 @@ private fun MindChatScreenContent(
                         }
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "Mind Space Chat",
+                                text = if (session.isStandalone) "Gemma Chat" else "Mind Space Chat",
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.Bold,
                                 maxLines = 1,
@@ -431,6 +435,9 @@ private fun MindChatScreenContent(
                             }
                             Text(
                                 text = buildString {
+                                    if (session.isStandalone) {
+                                        append("Standalone · ")
+                                    }
                                     append("${session.turns.size} turn${if (session.turns.size == 1) "" else "s"}")
                                     append(if (session.isSaved) " · Saved" else " · Not saved")
                                     if (session.isContextFull) {
@@ -532,6 +539,7 @@ private fun MindChatScreenContent(
             items(session.turns, key = { "turn_${it.id}" }, contentType = { "chat_turn" }) { turn ->
                 ChatTurnBlock(
                     turn = turn,
+                    isStandalone = session.isStandalone,
                     itemsById = itemsById,
                     onOpenItem = onOpenItem,
                 )
@@ -644,6 +652,7 @@ private fun MindChatScreenContent(
                     }
                 } else {
                     ChatFollowUpComposer(
+                        isStandalone = session.isStandalone,
                         isSearching = isSearching,
                         indexingRunning = indexingRunning,
                         onSendFollowUp = onSendFollowUp,
@@ -657,6 +666,7 @@ private fun MindChatScreenContent(
 @Composable
 private fun ChatTurnBlock(
     turn: ChatTurn,
+    isStandalone: Boolean,
     itemsById: Map<String, TimelineItem>,
     onOpenItem: (TimelineItem) -> Unit,
 ) {
@@ -700,6 +710,7 @@ private fun ChatTurnBlock(
             answer = structured,
             temporalLabel = turn.temporalLabel,
             statusNote = turn.statusNote,
+            headerTitle = if (isStandalone) "Gemma 4" else "Mind Space Answer",
             onOpenItem = onOpenItem,
         )
     }
@@ -707,6 +718,7 @@ private fun ChatTurnBlock(
 
 @Composable
 private fun ChatFollowUpComposer(
+    isStandalone: Boolean,
     isSearching: Boolean,
     indexingRunning: Boolean,
     onSendFollowUp: (String) -> Unit,
@@ -731,6 +743,7 @@ private fun ChatFollowUpComposer(
                     when {
                         indexingRunning -> "Follow-ups paused while indexing…"
                         isSearching -> "Waiting for Gemma 4…"
+                        isStandalone -> "Message Gemma 4…"
                         else -> "Ask a follow-up question…"
                     },
                 )
@@ -758,7 +771,7 @@ private fun ChatFollowUpComposer(
             },
             enabled = enabled && followUpText.isNotBlank(),
         ) {
-            Text("Ask")
+            Text(if (isStandalone) "Send" else "Ask")
         }
     }
 }

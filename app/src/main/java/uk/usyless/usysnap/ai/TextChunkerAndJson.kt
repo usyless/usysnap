@@ -98,11 +98,13 @@ enum class SearchModePreference(val label: String) {
     AUTO("Auto"),
     SEARCH_ONLY("Semantic"),
     ASK_LLM("Ask Gemma"),
+    STANDALONE_CHAT("Standalone"),
 }
 
 enum class ResolvedSearchMode {
     DIRECT_RESULTS,
     LLM_ANSWER,
+    STANDALONE_CHAT,
 }
 
 /**
@@ -133,6 +135,7 @@ object SearchIntentRouter {
             SearchModePreference.TEXT_ONLY,
             SearchModePreference.SEARCH_ONLY -> ResolvedSearchMode.DIRECT_RESULTS
             SearchModePreference.ASK_LLM -> ResolvedSearchMode.LLM_ANSWER
+            SearchModePreference.STANDALONE_CHAT -> ResolvedSearchMode.STANDALONE_CHAT
             SearchModePreference.AUTO -> autoRoute(query)
         }
     }

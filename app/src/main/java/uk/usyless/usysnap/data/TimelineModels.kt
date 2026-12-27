@@ -202,6 +202,7 @@ data class SavedChat(
     val createdAtEpochMs: Long,
     val updatedAtEpochMs: Long,
     val turns: List<ChatTurn> = emptyList(),
+    val isStandalone: Boolean = false,
 )
 
 data class ActiveChatSession(
@@ -209,6 +210,7 @@ data class ActiveChatSession(
     val title: String,
     val turns: List<ChatTurn> = emptyList(),
     val isSaved: Boolean = false,
+    val isStandalone: Boolean = false,
     val createdAtEpochMs: Long = System.currentTimeMillis(),
     val contextTokensUsed: Int = 0,
     val contextMaxTokens: Int = 3072,

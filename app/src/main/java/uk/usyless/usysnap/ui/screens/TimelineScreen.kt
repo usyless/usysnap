@@ -1366,12 +1366,15 @@ private fun MindSpaceSearchBar(
     onOpenChatHistory: () -> Unit,
 ) {
     val isTextMode = searchState.modePreference == SearchModePreference.TEXT_ONLY
+    val isStandaloneMode = searchState.modePreference == SearchModePreference.STANDALONE_CHAT
     val aiBlockedByIndex = indexingRunning && !isTextMode
     val inputEnabled = !searchState.isSearching && !aiBlockedByIndex
 
     val predictedMode = remember(searchState.query, searchState.modePreference) {
         SearchIntentRouter.route(searchState.query, searchState.modePreference)
     }
+    val isLlmMode = !isTextMode &&
+        (predictedMode == ResolvedSearchMode.LLM_ANSWER || predictedMode == ResolvedSearchMode.STANDALONE_CHAT)
 
     Card(
         shape = RoundedCornerShape(24.dp),
@@ -1398,6 +1401,7 @@ private fun MindSpaceSearchBar(
                         when {
                             aiBlockedByIndex -> "AI search & chat paused while indexing…"
                             isTextMode -> "Filter timeline text (instant, no AI)…"
+                            isStandaloneMode -> "Chat directly with Gemma 4 (no timeline context)…"
                             else -> "Search captures or ask Mind Space…"
                         },
                     )
@@ -1405,17 +1409,12 @@ private fun MindSpaceSearchBar(
                 leadingIcon = {
                     Icon(
                         painter = painterResource(
-                            if (!isTextMode && predictedMode == ResolvedSearchMode.LLM_ANSWER) {
-                                R.drawable.ic_sparkle
-                            } else {
-                                R.drawable.ic_search
-                            },
+                            if (isLlmMode) R.drawable.ic_sparkle else R.drawable.ic_search,
                         ),
                         contentDescription = null,
                         tint = when {
                             aiBlockedByIndex -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f)
-                            !isTextMode && predictedMode == ResolvedSearchMode.LLM_ANSWER ->
-                                MaterialTheme.colorScheme.primary
+                            isLlmMode -> MaterialTheme.colorScheme.primary
                             else -> MaterialTheme.colorScheme.onSurfaceVariant
                         },
                     )
@@ -1626,6 +1625,7 @@ internal fun StructuredAnswerCard(
     answer: StructuredMindAnswer,
     temporalLabel: String?,
     statusNote: String? = null,
+    headerTitle: String = "Mind Space Answer",
     onOpenItem: (TimelineItem) -> Unit,
 ) {
     ElevatedCard(
@@ -1650,7 +1650,7 @@ internal fun StructuredAnswerCard(
                     modifier = Modifier.size(20.dp),
                 )
                 Text(
-                    text = "Mind Space Answer",
+                    text = headerTitle,
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.Bold,
                 )
