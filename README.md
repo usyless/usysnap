@@ -131,8 +131,11 @@ The app detects missing permissions automatically on the **Snap Key** tab:
 # Run unit tests
 ./gradlew testDebugUnitTest
 
-# Build release APK into release/UsySnap-v1.2.0-3-release.apk
+# Build release APK into release/UsySnap-v1.2.1-4-release.apk
 ./gradlew collectReleaseArtifacts
+
+# Check gradle/libs.versions.toml against latest Maven releases (Python 3.11+)
+python3 scripts/check_dependencies.py
 ```
 
 ### GitHub Actions
