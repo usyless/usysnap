@@ -112,7 +112,7 @@ fun SettingsScreen(
     onToggleHaptics: (Boolean) -> Unit,
     onToggleRecordingPopup: (Boolean) -> Unit,
     onChangePopupOffset: (Int) -> Unit,
-    onPreviewPopup: (Int) -> Unit,
+    onPreviewPopup: (Int, Boolean) -> Unit,
     onToggleAlsoSaveTimelineScreenshotsToGallery: (Boolean) -> Unit,
     onRefreshDevices: () -> Unit,
     onCopyFeedback: (String) -> Unit,
@@ -977,15 +977,19 @@ fun SettingsScreen(
                             Slider(
                                 state = offsetSlider,
                                 onValueChange = {
+                                    val prevRounded = offsetSlider.value.roundToInt()
                                     offsetSlider.value = it
-                                    onPreviewPopup(it.roundToInt())
+                                    val nextRounded = it.roundToInt()
+                                    if (setupStatus.hasAccessibility && nextRounded != prevRounded) {
+                                        onPreviewPopup(nextRounded, false)
+                                    }
                                 },
                                 onValueChangeFinished = {
                                     onChangePopupOffset(offsetSlider.value.roundToInt())
                                 },
                             )
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                FilledTonalButton(onClick = { onPreviewPopup(liveOffset) }) {
+                                FilledTonalButton(onClick = { onPreviewPopup(liveOffset, true) }) {
                                     Text("Preview")
                                 }
                                 if (settings.popupVerticalOffsetDp != 0) {
@@ -993,7 +997,9 @@ fun SettingsScreen(
                                         onClick = {
                                             offsetSlider.value = 0f
                                             onChangePopupOffset(0)
-                                            onPreviewPopup(0)
+                                            if (setupStatus.hasAccessibility) {
+                                                onPreviewPopup(0, false)
+                                            }
                                         },
                                     ) {
                                         Text("Reset")

@@ -858,9 +858,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch { container.settingsRepository.setAlsoSaveTimelineScreenshotsToGallery(enabled) }
     }
 
-    fun previewRecordingPopup(offsetDp: Int = settings.value.popupVerticalOffsetDp) {
+    fun previewRecordingPopup(
+        offsetDp: Int = settings.value.popupVerticalOffsetDp,
+        notifyIfUnavailable: Boolean = true,
+    ) {
         val ok = SnapScreenshotService.showOverlayPreview(offsetDp)
-        if (!ok) {
+        if (!ok && notifyIfUnavailable) {
             coordinator.showMessage("Enable UsySnap Accessibility Service first to preview the edge popup.")
         }
     }

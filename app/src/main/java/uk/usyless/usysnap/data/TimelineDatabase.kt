@@ -46,11 +46,24 @@ class TimelineDatabase private constructor(
             val currentVersion = conn.prepare("PRAGMA user_version").use { stmt ->
                 if (stmt.step()) stmt.getLong(0).toInt() else 0
             }
-            if (currentVersion < DB_VERSION) {
-                recreateSchemaLocked(conn)
-            } else {
-                ensureSavedChatsTableLocked(conn)
-                ensureSuggestionsSchemaLocked(conn)
+            when {
+                currentVersion < BUNDLED_FTS5_MIN_VERSION -> {
+                    // Fresh install (0) or legacy pre-release platform-SQLite FTS4 schema (1..2).
+                    recreateSchemaLocked(conn)
+                }
+
+                currentVersion < DB_VERSION -> {
+                    migrateSchemaLocked(conn, fromVersion = currentVersion)
+                }
+
+                currentVersion > DB_VERSION -> {
+                    error("Cannot downgrade TimelineDatabase from v$currentVersion to v$DB_VERSION")
+                }
+
+                else -> {
+                    ensureSavedChatsTableLocked(conn)
+                    ensureSuggestionsSchemaLocked(conn)
+                }
             }
             connection = conn
             return conn
@@ -154,6 +167,34 @@ class TimelineDatabase private constructor(
             conn.execSQL("CREATE INDEX idx_suggestions_created ON timeline_suggestions(created_at_ms DESC)")
             conn.execSQL("CREATE INDEX idx_suggestions_dismissed ON timeline_suggestions(dismissed, dismissed_at_ms DESC, created_at_ms DESC)")
             ensureSavedChatsTableLocked(conn)
+            conn.execSQL("PRAGMA user_version = $DB_VERSION")
+        }
+    }
+
+    /**
+     * Incremental, non-destructive schema migrations for bundled FTS5 databases (v3+).
+     *
+     * Whenever [DB_VERSION] is incremented above [BUNDLED_FTS5_MIN_VERSION], add a corresponding
+     * `if (version == N)` migration block here (using `ALTER TABLE` / `CREATE TABLE IF NOT EXISTS`)
+     * rather than dropping tables. An unhandled version bump fails loudly instead of wiping user data.
+     */
+    private fun migrateSchemaLocked(conn: SQLiteConnection, fromVersion: Int) {
+        inWriteTransactionLocked(conn) {
+            ensureSavedChatsTableLocked(conn)
+            ensureSuggestionsSchemaLocked(conn)
+
+            val version = fromVersion
+            // Add future non-destructive migrations here as DB_VERSION increases, e.g.:
+            // var version = fromVersion
+            // if (version == 3) {
+            //     conn.execSQL("ALTER TABLE timeline_items ADD COLUMN ...")
+            //     version = 4
+            // }
+
+            check(version == DB_VERSION) {
+                "Missing incremental migration path in TimelineDatabase from v$version to v$DB_VERSION. " +
+                    "Add non-destructive ALTER TABLE migrations in migrateSchemaLocked()."
+            }
             conn.execSQL("PRAGMA user_version = $DB_VERSION")
         }
     }
@@ -749,30 +790,6 @@ class TimelineDatabase private constructor(
         }
     }
 
-    /**
-     * Purges only vector embeddings when only the embedding model changes, preserving
-     * expensive Gemma 4 transcriptions & screenshot analyses.
-     */
-    fun purgeEmbeddingsOnly() = withDb { conn ->
-        inWriteTransactionLocked(conn) {
-            conn.execSQL("DELETE FROM timeline_chunks")
-            conn.prepare(
-                """
-                UPDATE timeline_items
-                SET embed_model_sig = NULL,
-                    processing_status = ?,
-                    processing_error = NULL,
-                    updated_at_ms = ?
-                WHERE content_text IS NOT NULL AND content_text != ''
-                """.trimIndent(),
-            ).use { stmt ->
-                stmt.bindText(1, ProcessingStatus.QUEUED.name)
-                stmt.bindLong(2, System.currentTimeMillis())
-                stmt.step()
-            }
-        }
-    }
-
     fun getActiveSuggestions(): List<TimelineSuggestion> = withDb { conn ->
         querySuggestionsLocked(
             conn,
@@ -1096,6 +1113,7 @@ class TimelineDatabase private constructor(
 
     companion object {
         private const val DB_NAME = "usysnap_timeline.db"
+        private const val BUNDLED_FTS5_MIN_VERSION = 3
         private const val DB_VERSION = 3
         const val SUGGESTION_RETENTION_DAYS = 30
         const val SUGGESTION_RETENTION_MS = SUGGESTION_RETENTION_DAYS * 86_400_000L

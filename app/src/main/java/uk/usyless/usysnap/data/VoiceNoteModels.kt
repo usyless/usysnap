@@ -194,16 +194,6 @@ data class VoiceNote(
     val tags: List<String> = emptyList(),
 )
 
-@Serializable
-data class ScreenshotRecord(
-    val id: String,
-    val triggeredAtEpochMs: Long,
-    val succeeded: Boolean,
-    // Extensible fields designed for future screenshot OCR / analysis
-    val extractedText: String? = null,
-    val processingStatus: ProcessingStatus = ProcessingStatus.NONE,
-)
-
 data class AppSettings(
     val audioSource: AudioSourceOption = AudioSourceOption.UNPROCESSED,
     val sampleRate: SampleRateOption = SampleRateOption.HZ_48000,

@@ -15,12 +15,9 @@ import uk.usyless.usysnap.ai.ModelStorageManager
 import uk.usyless.usysnap.audio.HighQualityAudioRecorder
 import uk.usyless.usysnap.audio.WavAudioPlayer
 import uk.usyless.usysnap.data.DataBackupManager
-import uk.usyless.usysnap.data.NoOpCapturePostProcessor
-import uk.usyless.usysnap.data.ScreenshotProcessor
 import uk.usyless.usysnap.data.SettingsRepository
 import uk.usyless.usysnap.data.TimelineDatabase
 import uk.usyless.usysnap.data.TimelineRepository
-import uk.usyless.usysnap.data.VoiceNoteProcessor
 import uk.usyless.usysnap.data.countUnindexedItems
 import uk.usyless.usysnap.snapkey.ScreenshotWorkflowController
 import uk.usyless.usysnap.snapkey.SnapKeyListenerService
@@ -44,9 +41,6 @@ class AppContainer(application: Application) {
         timelineRepository = timelineRepository,
         settingsRepository = settingsRepository,
     )
-
-    val voiceNoteProcessor: VoiceNoteProcessor = NoOpCapturePostProcessor
-    val screenshotProcessor: ScreenshotProcessor = NoOpCapturePostProcessor
 
     val audioRecorder = HighQualityAudioRecorder(application, timelineRepository)
     val audioPlayer = WavAudioPlayer()

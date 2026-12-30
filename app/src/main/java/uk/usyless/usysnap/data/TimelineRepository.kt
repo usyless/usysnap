@@ -690,13 +690,6 @@ class TimelineRepository(
         }
     }
 
-    suspend fun purgeEmbeddingsOnly() = withContext(Dispatchers.IO) {
-        mutex.withLock {
-            database.purgeEmbeddingsOnly()
-            _items.value = database.getAllItems()
-        }
-    }
-
     suspend fun addSuggestions(suggestions: List<TimelineSuggestion>) = withContext(Dispatchers.IO) {
         if (suggestions.isEmpty()) return@withContext
         mutex.withLock {

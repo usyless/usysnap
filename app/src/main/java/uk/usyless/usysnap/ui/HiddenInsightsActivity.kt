@@ -56,7 +56,7 @@ import uk.usyless.usysnap.ui.theme.UsySnapTheme
  * Full-screen Hidden Insights Activity.
  *
  * Displays insights the user dismissed from [InsightsActivity]. Keeping them here prevents
- * Gemma 4 from re-suggesting them on subsequent Insights runs for 30 days (capped at 50 items),
+ * Gemma 4 from re-suggesting them on subsequent Insights runs for 30 days (capped at 100 items),
  * while allowing one-tap restore or permanent deletion.
  *
  * Hosted as a dedicated [ComponentActivity] with zero custom back interception so ColorOS 17 and

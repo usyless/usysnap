@@ -133,18 +133,12 @@ class ModelStorageManager(private val context: Context) {
                 error(validationError)
             }
 
-            val targetFile = File(modelsDir, "${slot.prefix}__$finalDisplayName")
-            modelsDir.listFiles()?.forEach { existing ->
-                if (existing.isFile &&
-                    existing != stagedFile &&
-                    existing.name.startsWith("${slot.prefix}__")
-                ) {
-                    existing.delete()
-                }
-            }
-
-            if (targetFile.exists()) targetFile.delete()
-            check(stagedFile.renameTo(targetFile)) { "Failed to finalize model file." }
+            val targetFile = swapStagedModelIntoSlot(
+                modelsDir = modelsDir,
+                stagedFile = stagedFile,
+                slot = slot,
+                finalDisplayName = finalDisplayName,
+            )
 
             inspected.copy(
                 file = targetFile,
@@ -336,6 +330,59 @@ class ModelStorageManager(private val context: Context) {
                 repoUrl = "https://huggingface.co/litert-community/embeddinggemma-2-740m-litert-lm",
             ),
         )
+
+        /**
+         * Moves [stagedFile] into its permanent slot path inside [modelsDir] without deleting the
+         * previous model until the replacement succeeds. If a model with the exact same target name
+         * already exists, it is temporarily backed up and restored on rename failure.
+         */
+        internal fun swapStagedModelIntoSlot(
+            modelsDir: File,
+            stagedFile: File,
+            slot: ModelSlot,
+            finalDisplayName: String,
+            renameFile: (File, File) -> Boolean = { src, dst -> src.renameTo(dst) },
+        ): File {
+            val targetFile = File(modelsDir, "${slot.prefix}__$finalDisplayName")
+            val backupFile = if (targetFile.exists()) {
+                File(modelsDir, "${slot.prefix}__previous.bak").also { bak ->
+                    if (bak.exists()) bak.delete()
+                    if (!renameFile(targetFile, bak)) {
+                        stagedFile.delete()
+                        error("Failed to back up existing model file before replacement.")
+                    }
+                }
+            } else {
+                null
+            }
+
+            if (!renameFile(stagedFile, targetFile)) {
+                val restored = if (backupFile != null && backupFile.exists() && !targetFile.exists()) {
+                    renameFile(backupFile, targetFile)
+                } else {
+                    true
+                }
+                stagedFile.delete()
+                error(
+                    if (restored) {
+                        "Failed to finalize model file."
+                    } else {
+                        "Failed to finalize model file and restore previous backup."
+                    },
+                )
+            }
+
+            backupFile?.delete()
+            modelsDir.listFiles()?.forEach { existing ->
+                if (existing.isFile &&
+                    existing != targetFile &&
+                    existing.name.startsWith("${slot.prefix}__")
+                ) {
+                    existing.delete()
+                }
+            }
+            return targetFile
+        }
 
         /**
          * Returns true when an EmbeddingGemma 2 bundle is compiled for the Find X9 Pro's

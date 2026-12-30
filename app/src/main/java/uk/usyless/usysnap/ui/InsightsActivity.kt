@@ -781,7 +781,6 @@ internal fun InsightSourceDialogsHost(
         localImageFileFor = coordinator::localImageFileFor,
         onDismiss = onDismissDetail,
         onTogglePlay = coordinator::togglePlay,
-        onSeek = coordinator::seekPlay,
         onCopyText = { text ->
             val cm = context.getSystemService(ClipboardManager::class.java)
             cm?.setPrimaryClip(ClipData.newPlainText("UsySnap text", text))

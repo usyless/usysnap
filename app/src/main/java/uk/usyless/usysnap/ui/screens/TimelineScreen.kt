@@ -2229,7 +2229,6 @@ internal fun TimelineDetailDialog(
     localImageFileFor: (TimelineItem) -> File? = { null },
     onDismiss: () -> Unit,
     onTogglePlay: (TimelineItem) -> Unit,
-    onSeek: (TimelineItem, Float) -> Unit,
     onCopyText: (String) -> Unit,
     onScheduleFeedback: (String) -> Unit = {},
     onShare: (TimelineItem) -> Unit,

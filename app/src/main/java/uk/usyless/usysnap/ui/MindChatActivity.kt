@@ -214,7 +214,6 @@ class MindChatActivity : ComponentActivity() {
                         localImageFileFor = coordinator::localImageFileFor,
                         onDismiss = { selectedDetailItem = null },
                         onTogglePlay = coordinator::togglePlay,
-                        onSeek = coordinator::seekPlay,
                         onCopyText = { text ->
                             val cm = getSystemService(ClipboardManager::class.java)
                             cm?.setPrimaryClip(ClipData.newPlainText("UsySnap text", text))

@@ -294,7 +294,6 @@ fun UsySnapRoot(
             localImageFileFor = viewModel::localImageFileFor,
             onDismiss = { selectedDetailItem = null },
             onTogglePlay = viewModel::togglePlay,
-            onSeek = viewModel::seekPlay,
             onCopyText = { text ->
                 val cm = context.getSystemService(ClipboardManager::class.java)
                 cm?.setPrimaryClip(ClipData.newPlainText("UsySnap text", text))

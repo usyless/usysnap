@@ -26,11 +26,9 @@ import kotlinx.coroutines.launch
 import uk.usyless.usysnap.R
 import uk.usyless.usysnap.UsySnapApp
 import uk.usyless.usysnap.data.AppSettings
-import uk.usyless.usysnap.data.ScreenshotRecord
 import uk.usyless.usysnap.ui.MainActivity
 import java.io.BufferedReader
 import java.io.InputStreamReader
-import java.util.UUID
 
 data class ListenerStatus(
     val isRunning: Boolean = false,
@@ -130,7 +128,7 @@ class SnapKeyListenerService : Service() {
             ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
         }
 
-        try {
+        val hasMicForegroundCap = try {
             startForeground(
                 NOTIFICATION_ID_ONGOING,
                 buildOngoingNotification(
@@ -139,6 +137,7 @@ class SnapKeyListenerService : Service() {
                 ),
                 serviceType,
             )
+            hasMicPermission
         } catch (_: SecurityException) {
             startForeground(
                 NOTIFICATION_ID_ONGOING,
@@ -148,6 +147,7 @@ class SnapKeyListenerService : Service() {
                 ),
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE,
             )
+            false
         }
 
         if (checkSelfPermission(Manifest.permission.READ_LOGS) != PackageManager.PERMISSION_GRANTED) {
@@ -162,7 +162,11 @@ class SnapKeyListenerService : Service() {
         getSystemService(NotificationManager::class.java)?.cancel(NOTIFICATION_ID_RESUME)
 
         if (logProcess == null) {
-            startLogListener(hasMicPermission)
+            startLogListener(hasMicForegroundCap)
+        } else {
+            _statusFlow.value = _statusFlow.value.copy(
+                hasMicForegroundCapability = hasMicForegroundCap,
+            )
         }
 
         return START_NOT_STICKY
@@ -244,14 +248,6 @@ class SnapKeyListenerService : Service() {
         }
 
         val ok = appContainer.screenshotWorkflowController.triggerScreenshot()
-        val now = System.currentTimeMillis()
-        appContainer.screenshotProcessor.onScreenshotTriggered(
-            ScreenshotRecord(
-                id = UUID.randomUUID().toString(),
-                triggeredAtEpochMs = now,
-                succeeded = ok,
-            ),
-        )
         if (ok) {
             _statusFlow.value = _statusFlow.value.copy(
                 lastEventMessage = "Capturing screenshot…",

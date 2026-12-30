@@ -12,10 +12,12 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import uk.usyless.usysnap.ai.InspectedModelInfo
 import uk.usyless.usysnap.ai.InspectedModelPayload
+import uk.usyless.usysnap.ai.ModelSlot
 import uk.usyless.usysnap.ai.ModelStorageManager
 import uk.usyless.usysnap.ai.SuggestionDeduplicator
 import uk.usyless.usysnap.ai.TimelineIndexer
 import java.io.File
+import java.nio.file.Files
 import uk.usyless.usysnap.data.AppSettings
 import uk.usyless.usysnap.data.ProcessingStatus
 import uk.usyless.usysnap.data.SuggestionCategory
@@ -416,5 +418,65 @@ class FeaturesTest {
         val encoded = json.encodeToString(InspectedModelPayload.from(original))
         val decoded = json.decodeFromString<InspectedModelPayload>(encoded).toDomain()
         assertEquals(original, decoded)
+    }
+
+    @Test
+    fun swapStagedModelPreservesPreviousModelWhenRenameFails() {
+        val dir = Files.createTempDirectory("usysnap-model-swap-test").toFile()
+        try {
+            // Case 1: Different filename — previous model stays untouched when rename fails
+            val oldModel = File(dir, "gemma4__old.litertlm").apply { writeText("old-weights") }
+            val otherSlot = File(dir, "embeddinggemma2__keep.litertlm").apply { writeText("embed-weights") }
+            val stagedDiff = File(dir, "gemma4__importing.tmp").apply { writeText("new-weights") }
+
+            val diffFailure = runCatching {
+                ModelStorageManager.swapStagedModelIntoSlot(
+                    modelsDir = dir,
+                    stagedFile = stagedDiff,
+                    slot = ModelSlot.GEMMA_LLM,
+                    finalDisplayName = "new.litertlm",
+                    renameFile = { _, _ -> false },
+                )
+            }
+            assertTrue(diffFailure.isFailure)
+            assertTrue("Previous model must remain after failed rename", oldModel.exists())
+            assertEquals("old-weights", oldModel.readText())
+            assertFalse("Staged tmp should be cleaned up on failure", stagedDiff.exists())
+            assertTrue(otherSlot.exists())
+
+            // Case 2: Same filename — previous model is restored from backup when staged rename fails
+            val stagedSame = File(dir, "gemma4__importing.tmp").apply { writeText("replacement-weights") }
+            val sameFailure = runCatching {
+                ModelStorageManager.swapStagedModelIntoSlot(
+                    modelsDir = dir,
+                    stagedFile = stagedSame,
+                    slot = ModelSlot.GEMMA_LLM,
+                    finalDisplayName = "old.litertlm",
+                    renameFile = { src, dst ->
+                        if (src == stagedSame) false else src.renameTo(dst)
+                    },
+                )
+            }
+            assertTrue(sameFailure.isFailure)
+            assertTrue("Same-name previous model must be restored on failure", oldModel.exists())
+            assertEquals("old-weights", oldModel.readText())
+            assertFalse(stagedSame.exists())
+
+            // Case 3: Successful replacement swaps in new file and removes older file for same slot only
+            val stagedOk = File(dir, "gemma4__importing.tmp").apply { writeText("v2-weights") }
+            val target = ModelStorageManager.swapStagedModelIntoSlot(
+                modelsDir = dir,
+                stagedFile = stagedOk,
+                slot = ModelSlot.GEMMA_LLM,
+                finalDisplayName = "v2.litertlm",
+            )
+            assertTrue(target.exists())
+            assertEquals("gemma4__v2.litertlm", target.name)
+            assertEquals("v2-weights", target.readText())
+            assertFalse("Older model in same slot should be deleted after success", oldModel.exists())
+            assertTrue("Model in other slot must remain untouched", otherSlot.exists())
+        } finally {
+            dir.deleteRecursively()
+        }
     }
 }
