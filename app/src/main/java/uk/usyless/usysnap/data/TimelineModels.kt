@@ -92,7 +92,7 @@ fun isItemUnindexed(
     hasEmbedModel: Boolean = !settings.embeddingModelPath.isNullOrBlank() && java.io.File(settings.embeddingModelPath).exists(),
 ): Boolean {
     if (item.processingStatus != ProcessingStatus.COMPLETED) return true
-    if (item.contentText.isNullOrBlank()) return true
+    if (item.contentText.isNullOrBlank() && (hasGemmaModel || !item.isVisualMedia)) return true
     if (hasGemmaModel && item.llmModelSignature != settings.gemmaModelSignature) return true
     if (hasEmbedModel && item.embedModelSignature != settings.embeddingModelSignature) return true
     return false

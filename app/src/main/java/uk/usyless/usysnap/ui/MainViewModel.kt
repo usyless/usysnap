@@ -19,9 +19,15 @@ import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import uk.usyless.usysnap.UsySnapApp
 import uk.usyless.usysnap.ai.IndexingState
 import uk.usyless.usysnap.ai.InspectedModelInfo
+import uk.usyless.usysnap.ai.InspectedModelPayload
 import uk.usyless.usysnap.ai.ModelRuntimeStatus
 import uk.usyless.usysnap.ai.ModelSlot
 import uk.usyless.usysnap.ai.ModelStorageManager
@@ -169,16 +175,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val refreshTick = MutableStateFlow(0)
 
     val setupStatus: StateFlow<SetupStatus> = combine(
-        settings,
+        settings
+            .map { it.batteryStepSkipped to it.nativeKeyOffConfirmed }
+            .distinctUntilChanged(),
         SnapScreenshotService.connectedFlow,
         refreshTick,
-    ) { currentSettings, _, _ ->
-        SetupChecker.check(app, currentSettings)
-    }.stateIn(
-        viewModelScope,
-        SharingStarted.Eagerly,
-        SetupChecker.check(app, AppSettings()),
-    )
+    ) { (batteryStepSkipped, nativeKeyOffConfirmed), _, _ ->
+        SetupChecker.check(
+            app,
+            settings.value.copy(
+                batteryStepSkipped = batteryStepSkipped,
+                nativeKeyOffConfirmed = nativeKeyOffConfirmed,
+            ),
+        )
+    }
+        .flowOn(Dispatchers.IO)
+        .stateIn(
+            viewModelScope,
+            SharingStarted.Eagerly,
+            SetupChecker.checkFastInitial(app, settings.value),
+        )
 
     private val _hardwareCapabilities = MutableStateFlow(AudioDeviceInspector.inspect(app))
     val hardwareCapabilities: StateFlow<AudioHardwareCapabilities> = _hardwareCapabilities.asStateFlow()
@@ -201,37 +217,145 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _availableModelFiles = MutableStateFlow<List<File>>(emptyList())
     val availableModelFiles: StateFlow<List<File>> = _availableModelFiles.asStateFlow()
 
-    private var lastInspectedGemmaPath: String? = null
-    private var lastInspectedEmbedPath: String? = null
+    private val modelInfoJson = Json {
+        ignoreUnknownKeys = true
+        encodeDefaults = true
+    }
+    private val lazyInspectMutex = Mutex()
+    private var settingsTabVisible = false
+    private var lastLazyInspectAttemptGemmaKey: String? = null
+    private var lastLazyInspectAttemptEmbedKey: String? = null
 
     init {
         viewModelScope.launch {
             settings.collect { current ->
-                val gPath = current.gemmaModelPath
-                if (gPath != lastInspectedGemmaPath) {
-                    lastInspectedGemmaPath = gPath
-                    _gemmaModelInfo.value = if (gPath != null && File(gPath).exists()) {
-                        runCatching {
+                applyCachedModelInfo(current)
+                if (settingsTabVisible) {
+                    inspectMissingModelMetadataIfNeeded(current)
+                }
+            }
+        }
+    }
+
+    fun setSettingsTabVisible(visible: Boolean) {
+        val wasVisible = settingsTabVisible
+        settingsTabVisible = visible
+        if (visible && !wasVisible) {
+            scanModelsDirectory()
+            viewModelScope.launch {
+                inspectMissingModelMetadataIfNeeded(settings.value)
+            }
+        }
+    }
+
+    private fun decodeCachedModelInfo(
+        rawJson: String?,
+        expectedPath: String?,
+        expectedSignature: String?,
+    ): InspectedModelInfo? {
+        if (rawJson.isNullOrBlank() || expectedPath.isNullOrBlank()) return null
+        val parsed = runCatching {
+            modelInfoJson.decodeFromString<InspectedModelPayload>(rawJson).toDomain()
+        }.getOrNull() ?: return null
+        if (parsed.file.absolutePath != expectedPath) return null
+        if (!expectedSignature.isNullOrBlank() && parsed.signature != expectedSignature) return null
+        return parsed
+    }
+
+    private fun encodeModelInfo(info: InspectedModelInfo): String =
+        modelInfoJson.encodeToString(InspectedModelPayload.from(info))
+
+    private fun applyCachedModelInfo(current: AppSettings) {
+        val gPath = current.gemmaModelPath
+        if (gPath == null) {
+            lastLazyInspectAttemptGemmaKey = null
+            _gemmaModelInfo.value = null
+        } else {
+            val cached = decodeCachedModelInfo(current.gemmaModelInfoJson, gPath, current.gemmaModelSignature)
+            if (cached != null) {
+                _gemmaModelInfo.value = cached
+            } else if (_gemmaModelInfo.value?.file?.absolutePath != gPath) {
+                _gemmaModelInfo.value = null
+            }
+        }
+
+        val ePath = current.embeddingModelPath
+        if (ePath == null) {
+            lastLazyInspectAttemptEmbedKey = null
+            _embeddingModelInfo.value = null
+        } else {
+            val cached = decodeCachedModelInfo(current.embeddingModelInfoJson, ePath, current.embeddingModelSignature)
+            if (cached != null) {
+                _embeddingModelInfo.value = cached
+            } else if (_embeddingModelInfo.value?.file?.absolutePath != ePath) {
+                _embeddingModelInfo.value = null
+            }
+        }
+    }
+
+    private suspend fun inspectMissingModelMetadataIfNeeded(current: AppSettings) {
+        lazyInspectMutex.withLock {
+            if (indexingState.value.isRunning ||
+                searchState.value.isSearching ||
+                _modelImportState.value.isImporting
+            ) {
+                return
+            }
+
+            val gPath = current.gemmaModelPath
+            if (gPath != null) {
+                val gKey = "$gPath|${current.gemmaModelSignature.orEmpty()}"
+                val exists = withContext(Dispatchers.IO) { File(gPath).exists() }
+                if (!exists) {
+                    _gemmaModelInfo.value = null
+                } else {
+                    val cached = decodeCachedModelInfo(
+                        current.gemmaModelInfoJson,
+                        gPath,
+                        current.gemmaModelSignature,
+                    )
+                    if (cached != null) {
+                        _gemmaModelInfo.value = cached
+                    } else if (lastLazyInspectAttemptGemmaKey != gKey) {
+                        lastLazyInspectAttemptGemmaKey = gKey
+                        val inspected = runCatching {
                             container.aiWorkerClient.inspectModelInWorker(gPath, current.gemmaModelName)
                         }.getOrNull()
-                    } else {
-                        null
+                        if (inspected != null && settings.value.gemmaModelPath == gPath) {
+                            _gemmaModelInfo.value = inspected
+                            container.settingsRepository.setGemmaModelInfoJson(encodeModelInfo(inspected))
+                        }
                     }
                 }
-                val ePath = current.embeddingModelPath
-                if (ePath != lastInspectedEmbedPath) {
-                    lastInspectedEmbedPath = ePath
-                    _embeddingModelInfo.value = if (ePath != null && File(ePath).exists()) {
-                        runCatching {
+            }
+
+            val ePath = current.embeddingModelPath
+            if (ePath != null) {
+                val eKey = "$ePath|${current.embeddingModelSignature.orEmpty()}"
+                val exists = withContext(Dispatchers.IO) { File(ePath).exists() }
+                if (!exists) {
+                    _embeddingModelInfo.value = null
+                } else {
+                    val cached = decodeCachedModelInfo(
+                        current.embeddingModelInfoJson,
+                        ePath,
+                        current.embeddingModelSignature,
+                    )
+                    if (cached != null) {
+                        _embeddingModelInfo.value = cached
+                    } else if (lastLazyInspectAttemptEmbedKey != eKey) {
+                        lastLazyInspectAttemptEmbedKey = eKey
+                        val inspected = runCatching {
                             container.aiWorkerClient.inspectModelInWorker(ePath, current.embeddingModelName)
                         }.getOrNull()
-                    } else {
-                        null
+                        if (inspected != null && settings.value.embeddingModelPath == ePath) {
+                            _embeddingModelInfo.value = inspected
+                            container.settingsRepository.setEmbeddingModelInfoJson(encodeModelInfo(inspected))
+                        }
                     }
                 }
             }
         }
-        scanModelsDirectory()
     }
 
     fun modelsDirectoryHint(): String = container.modelStorageManager.externalModelsPathHint()
@@ -352,7 +476,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun refreshSystemState() {
         refreshTick.value += 1
         _hardwareCapabilities.value = AudioDeviceInspector.inspect(app)
-        scanModelsDirectory()
+        if (settingsTabVisible) {
+            scanModelsDirectory()
+        }
         viewModelScope.launch {
             container.timelineRepository.load(recoverInterrupted = !indexingState.value.isRunning)
         }
@@ -367,8 +493,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     // --- Snap Key Listener & Capture ---
 
     fun startListener() {
-        val status = SetupChecker.check(app, settings.value)
-        if (!status.hasReadLogs) {
+        if (!SetupChecker.hasReadLogs(app)) {
             coordinator.showMessage("Grant READ_LOGS via ADB first.")
             return
         }
@@ -386,8 +511,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun restartListener() {
-        val status = SetupChecker.check(app, settings.value)
-        if (!status.hasReadLogs) {
+        if (!SetupChecker.hasReadLogs(app)) {
             coordinator.showMessage("Grant READ_LOGS via ADB first.")
             return
         }
@@ -591,24 +715,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         container.aiWorkerClient.shutdownWorkerAndWait()
+        val encodedInfo = encodeModelInfo(info)
         when (slot) {
             ModelSlot.GEMMA_LLM -> {
-                lastInspectedGemmaPath = info.file.absolutePath
+                lastLazyInspectAttemptGemmaKey = "${info.file.absolutePath}|${info.signature}"
                 _gemmaModelInfo.value = info
                 container.settingsRepository.setGemmaModel(
                     path = info.file.absolutePath,
                     name = info.displayName,
                     signature = info.signature,
+                    infoJson = encodedInfo,
                 )
             }
 
             ModelSlot.EMBEDDING -> {
-                lastInspectedEmbedPath = info.file.absolutePath
+                lastLazyInspectAttemptEmbedKey = "${info.file.absolutePath}|${info.signature}"
                 _embeddingModelInfo.value = info
                 container.settingsRepository.setEmbeddingModel(
                     path = info.file.absolutePath,
                     name = info.displayName,
                     signature = info.signature,
+                    infoJson = encodedInfo,
                 )
                 val recommendedBackend = if (ModelStorageManager.prefersNpuBackend(info.displayName, info.textBackends)) {
                     AcceleratorBackend.NPU
@@ -749,8 +876,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun showMessage(text: String) = coordinator.showMessage(text)
 
     override fun onCleared() {
-        viewModelScope.launch {
-            container.audioPlayer.stop()
+        container.audioPlayer.stopAsync()
+        if (!container.aiWorkerClient.indexingState.value.isRunning &&
+            !searchState.value.isSearching
+        ) {
             container.aiWorkerClient.shutdownWorkerNow()
         }
         super.onCleared()

@@ -68,6 +68,9 @@ class AiWorkerClient(
     @Volatile
     private var activeSearchRequestId: String? = null
 
+    @Volatile
+    private var isAppInBackground: Boolean = false
+
     private val pendingSearches = ConcurrentHashMap<String, CompletableDeferred<SearchResultPayload>>()
     private val searchProgressCallbacks = ConcurrentHashMap<String, (String) -> Unit>()
     private val pendingInspections = ConcurrentHashMap<String, CompletableDeferred<InspectedModelInfo?>>()
@@ -136,8 +139,17 @@ class AiWorkerClient(
                         } else {
                             deferred?.completeExceptionally(IllegalStateException("Invalid search payload"))
                         }
-                        // Keep the last search/chat model temporarily warm for fast follow-ups!
-                        scheduleShutdownIfIdle(delayMs = SEARCH_KEEP_ALIVE_MS)
+                        if (isAppInBackground &&
+                            !_indexingState.value.isRunning &&
+                            pendingSearches.isEmpty() &&
+                            pendingInspections.isEmpty()
+                        ) {
+                            // App moved to background while this search was in-flight; unload :ai immediately.
+                            shutdownWorkerNow()
+                        } else {
+                            // Keep the last search/chat model temporarily warm for fast follow-ups!
+                            scheduleShutdownIfIdle(delayMs = SEARCH_KEEP_ALIVE_MS)
+                        }
                     }
                 }
 
@@ -410,11 +422,16 @@ class AiWorkerClient(
         }
     }
 
+    fun notifyAppForegrounded() {
+        isAppInBackground = false
+    }
+
     /**
      * Called when the UI moves to background so warm search/chat models do not linger in RAM
      * when the user is no longer actively interacting with the app (active indexing is untouched).
      */
     fun notifyAppBackgrounded() {
+        isAppInBackground = true
         if (!_indexingState.value.isRunning &&
             pendingSearches.isEmpty() &&
             pendingInspections.isEmpty() &&

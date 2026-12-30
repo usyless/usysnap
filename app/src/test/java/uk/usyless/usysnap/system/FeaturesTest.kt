@@ -1,14 +1,21 @@
 package uk.usyless.usysnap.system
 
 import com.google.ai.edge.litertlm.BackendType
+import com.google.ai.edge.litertlm.ModelType
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import uk.usyless.usysnap.ai.InspectedModelInfo
+import uk.usyless.usysnap.ai.InspectedModelPayload
 import uk.usyless.usysnap.ai.ModelStorageManager
 import uk.usyless.usysnap.ai.SuggestionDeduplicator
+import uk.usyless.usysnap.ai.TimelineIndexer
+import java.io.File
 import uk.usyless.usysnap.data.AppSettings
 import uk.usyless.usysnap.data.ProcessingStatus
 import uk.usyless.usysnap.data.SuggestionCategory
@@ -314,5 +321,100 @@ class FeaturesTest {
             existing = hidden,
         )
         assertEquals(10, keptAll.size)
+    }
+
+    @Test
+    fun textOnlyEmbedderSkipsVisualMediaWithoutTextToPreventRetryLoop() {
+        val rawScreenshot = TimelineItem(
+            id = "shot-1",
+            type = TimelineItemType.SCREENSHOT,
+            title = "Screenshot · Dec 25, 12:00",
+            createdAtEpochMs = refMs,
+            localImageFileName = "shot_1.png",
+            contentText = null,
+            processingStatus = ProcessingStatus.NONE,
+        )
+        val rawPhoto = TimelineItem(
+            id = "photo-1",
+            type = TimelineItemType.PHOTO,
+            title = "Photo · Dec 25, 12:01",
+            createdAtEpochMs = refMs + 1000L,
+            localImageFileName = "photo_1.jpg",
+            contentText = "",
+            processingStatus = ProcessingStatus.NONE,
+        )
+        val textNote = TimelineItem(
+            id = "note-1",
+            type = TimelineItemType.TEXT_NOTE,
+            title = "Grocery list",
+            createdAtEpochMs = refMs + 2000L,
+            contentText = "Buy milk and eggs",
+            processingStatus = ProcessingStatus.NONE,
+        )
+        val ocrScreenshot = TimelineItem(
+            id = "shot-ocr",
+            type = TimelineItemType.SCREENSHOT,
+            title = "Receipt",
+            createdAtEpochMs = refMs + 3000L,
+            localImageFileName = "shot_ocr.png",
+            contentText = "Total $12.50",
+            processingStatus = ProcessingStatus.QUEUED,
+        )
+        val completedVisual = TimelineItem(
+            id = "shot-done",
+            type = TimelineItemType.SCREENSHOT,
+            title = "Already embedded",
+            createdAtEpochMs = refMs + 4000L,
+            localImageFileName = "shot_done.png",
+            contentText = null,
+            processingStatus = ProcessingStatus.COMPLETED,
+            embedModelSignature = "embed-vision-440m",
+        )
+
+        val all = listOf(rawScreenshot, rawPhoto, textNote, ocrScreenshot, completedVisual)
+
+        // Text-only EmbeddingGemma 2 (270M): skip screenshots/photos that lack extracted text
+        val textOnlySelection = TimelineIndexer.selectItemsNeedingEmbedding(
+            items = all,
+            embedModelSignature = "embed-270m",
+            embedSupportsVision = false,
+        )
+        assertEquals(listOf("note-1", "shot-ocr"), textOnlySelection.map { it.id })
+
+        // Vision-capable EmbeddingGemma 2 (440M/740M): include screenshots/photos even without Gemma 4 OCR
+        val visionSelection = TimelineIndexer.selectItemsNeedingEmbedding(
+            items = all,
+            embedModelSignature = "embed-vision-440m",
+            embedSupportsVision = true,
+        )
+        assertEquals(listOf("shot-1", "photo-1", "note-1", "shot-ocr"), visionSelection.map { it.id })
+
+        // Vision-embedded screenshot without Gemma 4 is considered indexed when only embedder is configured
+        val embedOnlySettings = AppSettings(embeddingModelSignature = "embed-vision-440m")
+        assertFalse(isItemUnindexed(completedVisual, embedOnlySettings, hasGemmaModel = false, hasEmbedModel = true))
+        assertTrue(isItemUnindexed(completedVisual, embedOnlySettings, hasGemmaModel = true, hasEmbedModel = true))
+    }
+
+    @Test
+    fun inspectedModelPayloadRoundTripsForPersistentCaching() {
+        val json = Json {
+            ignoreUnknownKeys = true
+            encodeDefaults = true
+        }
+        val original = InspectedModelInfo(
+            file = File("/data/user/0/uk.usyless.usysnap/files/models/embeddinggemma2__440m.litertlm"),
+            displayName = "440m.litertlm",
+            fileSizeBytes = 517_000_000L,
+            signature = "abc123def456",
+            modelType = ModelType.EMBEDDING,
+            supportsText = true,
+            supportsVision = true,
+            supportsAudio = false,
+            embeddingDimension = 768,
+            textBackends = listOf(BackendType.NPU, BackendType.CPU),
+        )
+        val encoded = json.encodeToString(InspectedModelPayload.from(original))
+        val decoded = json.decodeFromString<InspectedModelPayload>(encoded).toDomain()
+        assertEquals(original, decoded)
     }
 }

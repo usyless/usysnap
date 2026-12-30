@@ -178,7 +178,44 @@ class ScreenshotWorkflowController(
         var storedTimelineItem: TimelineItem? = null
         var savedSystemUri: Uri? = null
 
+        suspend fun storeInTimelineLocked(): Boolean {
+            if (storedTimelineItem != null) return true
+            val encoded = encodedDeferred.await() ?: return false
+            val thumbBytes = createThumbnailWebp(encoded.pngBytes)
+            val added = timelineRepository.addInternalScreenshot(
+                pngBytes = encoded.pngBytes,
+                takenAtEpochMs = encoded.takenAtEpochMs,
+                width = encoded.width,
+                height = encoded.height,
+                thumbnailBytes = thumbBytes,
+            ) ?: return false
+            storedTimelineItem = added
+            committed = true
+            val alsoSaveToGallery =
+                settingsRepository.current().alsoSaveTimelineScreenshotsToGallery
+            if (alsoSaveToGallery && savedSystemUri == null) {
+                val saved = savePngBytesToScreenshots(encoded)
+                if (saved != null) {
+                    savedSystemUri = saved.uri
+                    statusCallback?.invoke("Saved screenshot to Timeline & Gallery")
+                } else {
+                    statusCallback?.invoke("Stored in Timeline (Gallery save failed)")
+                }
+            } else if (savedSystemUri != null) {
+                statusCallback?.invoke("Saved screenshot to Timeline & Gallery")
+            } else {
+                statusCallback?.invoke("Stored screenshot in Timeline only")
+            }
+            return true
+        }
+
         suspend fun commitToSystemScreenshotsIfUnclaimed(): Uri? = destinationMutex.withLock {
+            // If the user tapped "Store in Timeline" before this Share/Edit coroutine entered the
+            // mutex, complete the Timeline store first so we share the Timeline item without
+            // racing ahead to write an unwanted copy to Pictures/Screenshots/.
+            if (storeRequested.get() && storedTimelineItem == null) {
+                storeInTimelineLocked()
+            }
             savedSystemUri?.let { return@withLock it }
             storedTimelineItem?.let { item ->
                 return@withLock timelineRepository.shareUriFor(item)
@@ -215,38 +252,12 @@ class ScreenshotWorkflowController(
                     }
                 },
                 onTapStoreInTimeline = { onResult ->
-                    // Mark synchronously on the main thread so an immediate dismiss can never race
-                    // ahead and write a duplicate copy to Pictures/Screenshots/.
+                    // Mark synchronously on the main thread so an immediate dismiss, Share, or
+                    // Preview tap can never race ahead and write an unwanted copy to Gallery.
                     storeRequested.set(true)
                     scope.launch {
                         val ok = destinationMutex.withLock {
-                            if (storedTimelineItem != null) return@withLock true
-                            if (committed) return@withLock false
-                            val encoded = encodedDeferred.await() ?: return@withLock false
-                            val thumbBytes = createThumbnailWebp(encoded.pngBytes)
-                            val added = timelineRepository.addInternalScreenshot(
-                                pngBytes = encoded.pngBytes,
-                                takenAtEpochMs = encoded.takenAtEpochMs,
-                                width = encoded.width,
-                                height = encoded.height,
-                                thumbnailBytes = thumbBytes,
-                            ) ?: return@withLock false
-                            storedTimelineItem = added
-                            committed = true
-                            val alsoSaveToGallery =
-                                settingsRepository.current().alsoSaveTimelineScreenshotsToGallery
-                            if (alsoSaveToGallery) {
-                                val saved = savePngBytesToScreenshots(encoded)
-                                if (saved != null) {
-                                    savedSystemUri = saved.uri
-                                    statusCallback?.invoke("Saved screenshot to Timeline & Gallery")
-                                } else {
-                                    statusCallback?.invoke("Stored in Timeline (Gallery save failed)")
-                                }
-                            } else {
-                                statusCallback?.invoke("Stored screenshot in Timeline only")
-                            }
-                            true
+                            storeInTimelineLocked()
                         }
                         if (!ok) {
                             storeRequested.set(false)
@@ -264,7 +275,9 @@ class ScreenshotWorkflowController(
                     scope.launch {
                         if (storeRequested.get()) return@launch
                         destinationMutex.withLock {
-                            if (committed || storeRequested.get()) return@withLock
+                            if (committed || storeRequested.get() || storedTimelineItem != null) {
+                                return@withLock
+                            }
                             committed = true
                             val encoded = encodedDeferred.await() ?: return@withLock
                             val saved = savePngBytesToScreenshots(encoded)

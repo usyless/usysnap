@@ -36,10 +36,12 @@ class SettingsRepository(private val context: Context) {
         val GEMMA_MODEL_PATH = stringPreferencesKey("gemma_model_path")
         val GEMMA_MODEL_NAME = stringPreferencesKey("gemma_model_name")
         val GEMMA_MODEL_SIGNATURE = stringPreferencesKey("gemma_model_signature")
+        val GEMMA_MODEL_INFO_JSON = stringPreferencesKey("gemma_model_info_json")
         val GEMMA_BACKEND = stringPreferencesKey("gemma_backend")
         val EMBEDDING_MODEL_PATH = stringPreferencesKey("embedding_model_path")
         val EMBEDDING_MODEL_NAME = stringPreferencesKey("embedding_model_name")
         val EMBEDDING_MODEL_SIGNATURE = stringPreferencesKey("embedding_model_signature")
+        val EMBEDDING_MODEL_INFO_JSON = stringPreferencesKey("embedding_model_info_json")
         val EMBEDDING_BACKEND = stringPreferencesKey("embedding_backend")
         val TRANSCRIPTION_LANGUAGE = stringPreferencesKey("transcription_language")
         val DELETE_ORIGINAL_MODEL_AFTER_IMPORT = booleanPreferencesKey("delete_original_model_after_import")
@@ -76,12 +78,14 @@ class SettingsRepository(private val context: Context) {
             gemmaModelPath = prefs[Keys.GEMMA_MODEL_PATH],
             gemmaModelName = prefs[Keys.GEMMA_MODEL_NAME],
             gemmaModelSignature = prefs[Keys.GEMMA_MODEL_SIGNATURE],
+            gemmaModelInfoJson = prefs[Keys.GEMMA_MODEL_INFO_JSON],
             gemmaBackend = prefs[Keys.GEMMA_BACKEND]
                 ?.let { runCatching { AcceleratorBackend.valueOf(it) }.getOrNull() }
                 ?: AcceleratorBackend.GPU,
             embeddingModelPath = prefs[Keys.EMBEDDING_MODEL_PATH],
             embeddingModelName = prefs[Keys.EMBEDDING_MODEL_NAME],
             embeddingModelSignature = prefs[Keys.EMBEDDING_MODEL_SIGNATURE],
+            embeddingModelInfoJson = prefs[Keys.EMBEDDING_MODEL_INFO_JSON],
             embeddingBackend = prefs[Keys.EMBEDDING_BACKEND]
                 ?.let { runCatching { AcceleratorBackend.valueOf(it) }.getOrNull() }
                 ?: if (ModelStorageManager.prefersNpuBackend(
@@ -165,16 +169,37 @@ class SettingsRepository(private val context: Context) {
         context.settingsDataStore.edit { it[Keys.BATTERY_STEP_SKIPPED] = skipped }
     }
 
-    suspend fun setGemmaModel(path: String?, name: String?, signature: String?) {
+    suspend fun setGemmaModel(
+        path: String?,
+        name: String?,
+        signature: String?,
+        infoJson: String? = null,
+    ) {
         context.settingsDataStore.edit { prefs ->
             if (path == null) {
                 prefs.remove(Keys.GEMMA_MODEL_PATH)
                 prefs.remove(Keys.GEMMA_MODEL_NAME)
                 prefs.remove(Keys.GEMMA_MODEL_SIGNATURE)
+                prefs.remove(Keys.GEMMA_MODEL_INFO_JSON)
             } else {
                 prefs[Keys.GEMMA_MODEL_PATH] = path
                 prefs[Keys.GEMMA_MODEL_NAME] = name ?: path.substringAfterLast('/')
                 prefs[Keys.GEMMA_MODEL_SIGNATURE] = signature.orEmpty()
+                if (infoJson != null) {
+                    prefs[Keys.GEMMA_MODEL_INFO_JSON] = infoJson
+                } else {
+                    prefs.remove(Keys.GEMMA_MODEL_INFO_JSON)
+                }
+            }
+        }
+    }
+
+    suspend fun setGemmaModelInfoJson(infoJson: String?) {
+        context.settingsDataStore.edit { prefs ->
+            if (infoJson == null) {
+                prefs.remove(Keys.GEMMA_MODEL_INFO_JSON)
+            } else {
+                prefs[Keys.GEMMA_MODEL_INFO_JSON] = infoJson
             }
         }
     }
@@ -183,16 +208,37 @@ class SettingsRepository(private val context: Context) {
         context.settingsDataStore.edit { it[Keys.GEMMA_BACKEND] = backend.name }
     }
 
-    suspend fun setEmbeddingModel(path: String?, name: String?, signature: String?) {
+    suspend fun setEmbeddingModel(
+        path: String?,
+        name: String?,
+        signature: String?,
+        infoJson: String? = null,
+    ) {
         context.settingsDataStore.edit { prefs ->
             if (path == null) {
                 prefs.remove(Keys.EMBEDDING_MODEL_PATH)
                 prefs.remove(Keys.EMBEDDING_MODEL_NAME)
                 prefs.remove(Keys.EMBEDDING_MODEL_SIGNATURE)
+                prefs.remove(Keys.EMBEDDING_MODEL_INFO_JSON)
             } else {
                 prefs[Keys.EMBEDDING_MODEL_PATH] = path
                 prefs[Keys.EMBEDDING_MODEL_NAME] = name ?: path.substringAfterLast('/')
                 prefs[Keys.EMBEDDING_MODEL_SIGNATURE] = signature.orEmpty()
+                if (infoJson != null) {
+                    prefs[Keys.EMBEDDING_MODEL_INFO_JSON] = infoJson
+                } else {
+                    prefs.remove(Keys.EMBEDDING_MODEL_INFO_JSON)
+                }
+            }
+        }
+    }
+
+    suspend fun setEmbeddingModelInfoJson(infoJson: String?) {
+        context.settingsDataStore.edit { prefs ->
+            if (infoJson == null) {
+                prefs.remove(Keys.EMBEDDING_MODEL_INFO_JSON)
+            } else {
+                prefs[Keys.EMBEDDING_MODEL_INFO_JSON] = infoJson
             }
         }
     }
@@ -254,11 +300,21 @@ class SettingsRepository(private val context: Context) {
             prefs[Keys.INDEXING_REMINDER_END_HOUR] = restored.indexingReminderEndHour.coerceIn(0, 23)
             // Keep existing local model paths if present, or restore if the exported paths exist on disk
             if (!restored.gemmaModelPath.isNullOrBlank() && java.io.File(restored.gemmaModelPath).exists()) {
+                if (prefs[Keys.GEMMA_MODEL_PATH] != restored.gemmaModelPath ||
+                    prefs[Keys.GEMMA_MODEL_SIGNATURE] != restored.gemmaModelSignature.orEmpty()
+                ) {
+                    prefs.remove(Keys.GEMMA_MODEL_INFO_JSON)
+                }
                 prefs[Keys.GEMMA_MODEL_PATH] = restored.gemmaModelPath
                 prefs[Keys.GEMMA_MODEL_NAME] = restored.gemmaModelName ?: restored.gemmaModelPath.substringAfterLast('/')
                 prefs[Keys.GEMMA_MODEL_SIGNATURE] = restored.gemmaModelSignature.orEmpty()
             }
             if (!restored.embeddingModelPath.isNullOrBlank() && java.io.File(restored.embeddingModelPath).exists()) {
+                if (prefs[Keys.EMBEDDING_MODEL_PATH] != restored.embeddingModelPath ||
+                    prefs[Keys.EMBEDDING_MODEL_SIGNATURE] != restored.embeddingModelSignature.orEmpty()
+                ) {
+                    prefs.remove(Keys.EMBEDDING_MODEL_INFO_JSON)
+                }
                 prefs[Keys.EMBEDDING_MODEL_PATH] = restored.embeddingModelPath
                 prefs[Keys.EMBEDDING_MODEL_NAME] = restored.embeddingModelName ?: restored.embeddingModelPath.substringAfterLast('/')
                 prefs[Keys.EMBEDDING_MODEL_SIGNATURE] = restored.embeddingModelSignature.orEmpty()

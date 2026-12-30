@@ -4,6 +4,8 @@ import android.app.PendingIntent
 import android.content.Intent
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
+import kotlinx.coroutines.launch
+import uk.usyless.usysnap.UsySnapApp
 import uk.usyless.usysnap.ui.MainActivity
 
 /**
@@ -20,6 +22,11 @@ class SnapKeyTileService : TileService() {
     override fun onClick() {
         super.onClick()
         if (SnapKeyListenerService.isRunning) {
+            (application as? UsySnapApp)?.let { app ->
+                app.appScope.launch {
+                    app.container.settingsRepository.setListenerDesired(false)
+                }
+            }
             SnapKeyListenerService.stop(this)
             updateTile(running = false)
         } else {

@@ -68,7 +68,7 @@ class UsySnapApp : Application() {
     lateinit var container: AppContainer
         private set
 
-    private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    internal val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var startedActivityCount = 0
 
     override fun onCreate() {
@@ -86,6 +86,9 @@ class UsySnapApp : Application() {
             object : ActivityLifecycleCallbacks {
                 override fun onActivityStarted(activity: Activity) {
                     startedActivityCount += 1
+                    if (startedActivityCount == 1) {
+                        container.aiWorkerClient.notifyAppForegrounded()
+                    }
                 }
 
                 override fun onActivityStopped(activity: Activity) {

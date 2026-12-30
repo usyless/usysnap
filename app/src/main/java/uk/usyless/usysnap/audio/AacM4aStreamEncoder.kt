@@ -43,11 +43,21 @@ class AacM4aStreamEncoder(
             setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, maxOf(maxInputBytes * 2, 32 * 1024))
         }
 
-        codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
-        codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-        codec.start()
-
-        muxer = MediaMuxer(outputFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+        val createdCodec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
+        var codecStarted = false
+        try {
+            createdCodec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            createdCodec.start()
+            codecStarted = true
+            muxer = MediaMuxer(outputFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            codec = createdCodec
+        } catch (t: Throwable) {
+            if (codecStarted) {
+                try { createdCodec.stop() } catch (_: Exception) {}
+            }
+            try { createdCodec.release() } catch (_: Exception) {}
+            throw t
+        }
     }
 
     /**

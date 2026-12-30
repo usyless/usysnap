@@ -116,6 +116,10 @@ fun UsySnapRoot(
         }
     }
 
+    LaunchedEffect(activeTab) {
+        viewModel.setSettingsTabVisible(activeTab == AppTab.SETTINGS)
+    }
+
     LaunchedEffect(Unit) {
         viewModel.openTimelineEvents.collect {
             activeTab = AppTab.TIMELINE

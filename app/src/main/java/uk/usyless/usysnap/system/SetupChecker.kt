@@ -15,6 +15,7 @@ import uk.usyless.usysnap.data.AppSettings
 import uk.usyless.usysnap.snapkey.SnapScreenshotService
 import java.io.BufferedReader
 import java.io.InputStreamReader
+import java.util.concurrent.TimeUnit
 
 data class SetupStatus(
     val hasReadLogs: Boolean,
@@ -49,12 +50,32 @@ data class SetupStatus(
 
 object SetupChecker {
 
+    @Volatile
+    private var cachedDeviceSummary: String? = null
+    private val deviceSummaryLock = Any()
+
     fun adbGrantCommand(context: Context): String =
         "adb shell pm grant ${context.packageName} android.permission.READ_LOGS"
 
-    fun check(context: Context, settings: AppSettings): SetupStatus {
-        val hasReadLogs = context.checkSelfPermission(Manifest.permission.READ_LOGS) ==
+    fun hasReadLogs(context: Context): Boolean =
+        context.checkSelfPermission(Manifest.permission.READ_LOGS) ==
             PackageManager.PERMISSION_GRANTED
+
+    /**
+     * Fast non-forking snapshot suitable for synchronous initial UI state (never invokes `getprop`).
+     */
+    fun checkFastInitial(context: Context, settings: AppSettings = AppSettings()): SetupStatus =
+        buildStatus(context, settings, deviceSummary = cachedOrFallbackDeviceSummary())
+
+    fun check(context: Context, settings: AppSettings): SetupStatus =
+        buildStatus(context, settings, deviceSummary = deviceSummary())
+
+    private fun buildStatus(
+        context: Context,
+        settings: AppSettings,
+        deviceSummary: String,
+    ): SetupStatus {
+        val hasReadLogs = hasReadLogs(context)
         val hasRecordAudio = context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
             PackageManager.PERMISSION_GRANTED
         val hasReadMediaImages = context.checkSelfPermission(Manifest.permission.READ_MEDIA_IMAGES) ==
@@ -76,7 +97,7 @@ object SetupChecker {
             isBatteryUnrestricted = isBatteryUnrestricted,
             colorOsNativeKeyActive = nativeActive,
             nativeKeyOffConfirmed = settings.nativeKeyOffConfirmed,
-            deviceSummary = deviceSummary(),
+            deviceSummary = deviceSummary,
             adbGrantCommand = adbGrantCommand(context),
         )
     }
@@ -116,6 +137,17 @@ object SetupChecker {
     }
 
     fun deviceSummary(): String {
+        cachedDeviceSummary?.let { return it }
+        return synchronized(deviceSummaryLock) {
+            cachedDeviceSummary ?: computeDeviceSummary().also { cachedDeviceSummary = it }
+        }
+    }
+
+    private fun cachedOrFallbackDeviceSummary(): String =
+        cachedDeviceSummary
+            ?: "${Build.MANUFACTURER} ${Build.MODEL} · Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})"
+
+    private fun computeDeviceSummary(): String {
         val market = getProp("ro.vendor.oplus.market.name")
             .ifEmpty { getProp("ro.product.marketname") }
             .ifEmpty { "${Build.MANUFACTURER} ${Build.MODEL}" }
@@ -126,10 +158,19 @@ object SetupChecker {
     }
 
     private fun getProp(name: String): String {
-        return runCatching {
-            val p = ProcessBuilder("getprop", name).start()
-            BufferedReader(InputStreamReader(p.inputStream)).use { it.readLine()?.trim().orEmpty() }
-        }.getOrDefault("")
+        var process: Process? = null
+        return try {
+            process = ProcessBuilder("getprop", name).start()
+            val value = BufferedReader(InputStreamReader(process.inputStream)).use {
+                it.readLine()?.trim().orEmpty()
+            }
+            process.waitFor(2, TimeUnit.SECONDS)
+            value
+        } catch (_: Exception) {
+            ""
+        } finally {
+            process?.destroy()
+        }
     }
 
     fun accessibilitySettingsIntent(): Intent =

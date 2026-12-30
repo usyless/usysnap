@@ -70,11 +70,13 @@ class HighQualityAudioRecorder(
     private val _state = MutableStateFlow(LiveRecordingState())
     val state: StateFlow<LiveRecordingState> = _state.asStateFlow()
 
+    @Volatile
     private var activeRecord: AudioRecord? = null
     private var writerJob: Job? = null
     private var activeFile: File? = null
     private var activeConfig: ResolvedAudioConfig? = null
     private var activeStartedAtMs: Long = 0L
+    @Volatile
     private var totalBytesWritten: Long = 0L
     private val collectedPeaks = mutableListOf<Float>()
 
@@ -105,9 +107,33 @@ class HighQualityAudioRecorder(
         val fileName = "snap_${stamp}_${id.take(6)}.${resolved.encoding.fileExtension}"
         val targetFile = repository.createRecordingFile(fileName)
 
+        val chunkBytes = resolved.bufferSizeBytes.coerceIn(4096, 32768)
+        val aacEncoder = if (resolved.encoding.isCompressedAac) {
+            try {
+                AacM4aStreamEncoder(
+                    outputFile = targetFile,
+                    sampleRateHz = resolved.sampleRateHz,
+                    channelCount = resolved.channelMode.channelCount,
+                    bitrateBps = resolved.encoding.aacBitrateBps,
+                    maxInputBytes = chunkBytes,
+                )
+            } catch (e: Exception) {
+                try { record.release() } catch (_: Exception) {}
+                targetFile.delete()
+                _state.value = LiveRecordingState(
+                    lastError = "AAC encoder init failed: ${e.message ?: e.javaClass.simpleName}",
+                )
+                return false
+            }
+        } else {
+            null
+        }
+
         try {
             record.startRecording()
             if (record.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+                try { aacEncoder?.close() } catch (_: Exception) {}
+                targetFile.delete()
                 record.release()
                 _state.value = LiveRecordingState(
                     lastError = "Microphone capture blocked by system. Restart listener from app.",
@@ -115,6 +141,8 @@ class HighQualityAudioRecorder(
                 return false
             }
         } catch (e: Exception) {
+            try { aacEncoder?.close() } catch (_: Exception) {}
+            targetFile.delete()
             try { record.release() } catch (_: Exception) {}
             _state.value = LiveRecordingState(lastError = "Recording failed: ${e.message ?: e.javaClass.simpleName}")
             return false
@@ -140,7 +168,7 @@ class HighQualityAudioRecorder(
         )
 
         writerJob = scope.launch {
-            captureLoop(record, targetFile, resolved, now)
+            captureLoop(record, targetFile, resolved, now, aacEncoder)
         }
         return true
     }
@@ -222,11 +250,32 @@ class HighQualityAudioRecorder(
         }
     }
 
+    private suspend fun abortFailedCapture(record: AudioRecord, errorMessage: String) {
+        mutex.withLock {
+            if (activeRecord !== record) return@withLock
+            val file = activeFile
+            activeRecord = null
+            activeFile = null
+            activeConfig = null
+            writerJob = null
+            try { record.stop() } catch (_: Exception) {}
+            try { record.release() } catch (_: Exception) {}
+            if (totalBytesWritten <= 0L) {
+                file?.delete()
+            }
+            _state.value = LiveRecordingState(
+                isRecording = false,
+                lastError = errorMessage,
+            )
+        }
+    }
+
     private fun captureLoop(
         record: AudioRecord,
         file: File,
         config: ResolvedAudioConfig,
         startedAtMs: Long,
+        aacEncoder: AacM4aStreamEncoder?,
     ) {
         try { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) } catch (_: Exception) {}
 
@@ -234,15 +283,16 @@ class HighQualityAudioRecorder(
         var bytesWritten = 0L
 
         if (config.encoding.isCompressedAac) {
-            var encoder: AacM4aStreamEncoder? = null
+            var encoder: AacM4aStreamEncoder? = aacEncoder
+            var failureMessage: String? = null
             try {
-                encoder = AacM4aStreamEncoder(
+                val activeEncoder = encoder ?: AacM4aStreamEncoder(
                     outputFile = file,
                     sampleRateHz = config.sampleRateHz,
                     channelCount = config.channelMode.channelCount,
                     bitrateBps = config.encoding.aacBitrateBps,
                     maxInputBytes = chunkBytes,
-                )
+                ).also { encoder = it }
                 val frameBytes = config.channelMode.channelCount * 2
                 val byteBuf = ByteArray((chunkBytes / frameBytes) * frameBytes)
                 while (scope.isActive && activeRecord === record) {
@@ -250,20 +300,25 @@ class HighQualityAudioRecorder(
                     if (read <= 0) break
                     val aligned = (read / frameBytes) * frameBytes
                     if (aligned <= 0) continue
-                    encoder.encodePcm16(byteBuf, aligned)
+                    activeEncoder.encodePcm16(byteBuf, aligned)
                     bytesWritten += aligned.toLong()
                     totalBytesWritten = bytesWritten
                     val rms = compute16BitRms(byteBuf, aligned)
                     publishMeter(rms, startedAtMs)
                 }
             } catch (e: Exception) {
-                _state.value = _state.value.copy(lastError = "AAC encode interrupted: ${e.message}")
+                failureMessage = "AAC encode interrupted: ${e.message ?: e.javaClass.simpleName}"
             } finally {
                 encoder?.finish()
+                if (failureMessage != null && activeRecord === record) {
+                    val msg = failureMessage
+                    scope.launch { abortFailedCapture(record, msg) }
+                }
             }
             return
         }
 
+        var failureMessage: String? = null
         try {
             BufferedOutputStream(FileOutputStream(file), 32 * 1024).use { out ->
                 WavHeaderWriter.writePlaceholderHeader(
@@ -329,7 +384,12 @@ class HighQualityAudioRecorder(
                 out.flush()
             }
         } catch (e: Exception) {
-            _state.value = _state.value.copy(lastError = "Write interrupted: ${e.message}")
+            failureMessage = "Write interrupted: ${e.message ?: e.javaClass.simpleName}"
+        } finally {
+            if (failureMessage != null && activeRecord === record) {
+                val msg = failureMessage
+                scope.launch { abortFailedCapture(record, msg) }
+            }
         }
     }
 

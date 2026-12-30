@@ -250,6 +250,20 @@ class LiteRtModelManager(private val context: Context) {
     }
 
     /**
+     * Reads `.litertlm` metadata header to check whether the bundle declares vision input support
+     * without initializing an [Engine] or [EmbeddingEngine].
+     */
+    fun modelSupportsVision(modelPath: String): Boolean {
+        val file = File(modelPath)
+        if (!file.exists() || !file.isFile) return false
+        return runCatching {
+            ModelInfo.from(modelPath).use { info ->
+                info.inputModalities().vision
+            }
+        }.getOrDefault(false)
+    }
+
+    /**
      * Releases all loaded LiteRT-LM engines to free native RAM immediately.
      */
     suspend fun unloadAll() = withContext(Dispatchers.IO) {

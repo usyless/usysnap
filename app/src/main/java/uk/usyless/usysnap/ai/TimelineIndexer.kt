@@ -393,18 +393,19 @@ class TimelineIndexer(
 
             // Phase 2: EmbeddingGemma 2 vector generation (Gemma 4 is now guaranteed UNLOADED)
             val refreshedItems = repository.items.value
+            val embedSupportsVision = embedPath != null && modelManager.modelSupportsVision(embedPath)
             val itemsNeedingEmbedding = if (embedPath != null) {
-                refreshedItems.filter { item ->
-                    val hasTextOrVisual = !item.contentText.isNullOrBlank() || item.isVisualMedia
-                    hasTextOrVisual &&
-                        (item.embedModelSignature != embedSig || item.processingStatus != ProcessingStatus.COMPLETED)
-                }
+                selectItemsNeedingEmbedding(
+                    items = refreshedItems,
+                    embedModelSignature = embedSig,
+                    embedSupportsVision = embedSupportsVision,
+                )
             } else {
                 emptyList()
             }
 
             if (embedPath != null && itemsNeedingEmbedding.isNotEmpty()) {
-                val embedNeedsVision = itemsNeedingEmbedding.any { it.isVisualMedia }
+                val embedNeedsVision = embedSupportsVision && itemsNeedingEmbedding.any { it.isVisualMedia }
                 _state.value = IndexingState(
                     isRunning = true,
                     phase = IndexingPhase.EMBEDDING_VECTORS,
@@ -509,6 +510,17 @@ class TimelineIndexer(
                                     chunks = chunkEntities,
                                     embedModelSignature = embedSig,
                                 )
+                            } else {
+                                val reason = if (item.isVisualMedia && item.contentText.isNullOrBlank() && !embedder.supportsVision) {
+                                    "Requires Gemma 4 E4B or a vision-capable EmbeddingGemma 2 model."
+                                } else {
+                                    "No embeddable text or image content available."
+                                }
+                                repository.updateProcessingStatus(
+                                    item.id,
+                                    ProcessingStatus.FAILED,
+                                    error = reason,
+                                )
                             }
                         } catch (ce: CancellationException) {
                             throw ce
@@ -534,13 +546,30 @@ class TimelineIndexer(
                 throw CancellationException("Indexing cancelled")
             }
 
+            val skippedMediaWithoutText = if (gemmaPath == null && embedPath != null) {
+                repository.items.value.count { item ->
+                    item.contentText.isNullOrBlank() &&
+                        item.processingStatus != ProcessingStatus.COMPLETED &&
+                        !(item.isVisualMedia && embedSupportsVision)
+                }
+            } else {
+                0
+            }
+            val completionDetail = when {
+                skippedMediaWithoutText > 0 && itemsNeedingEmbedding.isEmpty() ->
+                    "$skippedMediaWithoutText media item(s) need Gemma 4 E4B or a vision embedding model."
+                skippedMediaWithoutText > 0 ->
+                    "Indexing complete ($skippedMediaWithoutText media item(s) need Gemma 4 or a vision embedder)."
+                else -> "Indexing complete. Models unloaded."
+            }
+
             _state.value = IndexingState(
                 isRunning = false,
                 isCancelling = false,
                 phase = IndexingPhase.DONE,
                 completedCount = 1,
                 totalCount = 1,
-                currentDetail = "Indexing complete. Models unloaded.",
+                currentDetail = completionDetail,
                 lastCompletedAtMs = System.currentTimeMillis(),
             )
         } catch (ce: CancellationException) {
@@ -1041,6 +1070,22 @@ class TimelineIndexer(
 
         private val FULL_TIME_FORMAT: DateTimeFormatter =
             DateTimeFormatter.ofPattern("EEE, MMM d, yyyy 'at' HH:mm")
+
+        /**
+         * Selects timeline items eligible for Phase 2 embedding under [embedModelSignature].
+         * Screenshots/photos without extracted text are only included when the configured
+         * EmbeddingGemma 2 bundle supports direct vision embeddings (`embedSupportsVision == true`).
+         */
+        internal fun selectItemsNeedingEmbedding(
+            items: List<TimelineItem>,
+            embedModelSignature: String,
+            embedSupportsVision: Boolean,
+        ): List<TimelineItem> = items.filter { item ->
+            val hasEmbeddableContent = !item.contentText.isNullOrBlank() ||
+                (item.isVisualMedia && embedSupportsVision)
+            hasEmbeddableContent &&
+                (item.embedModelSignature != embedModelSignature || item.processingStatus != ProcessingStatus.COMPLETED)
+        }
 
         /**
          * Preserves original aspect ratio while respecting both a total pixel-area ceiling

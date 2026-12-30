@@ -68,6 +68,14 @@ class WavAudioPlayer {
         _state.value = PlaybackState()
     }
 
+    /**
+     * Stops playback on the player's own process-scoped coroutine scope so callers tearing down
+     * (e.g. `ViewModel.onCleared()`) can reliably halt playback after their own scope is cancelled.
+     */
+    fun stopAsync() {
+        scope.launch { stop() }
+    }
+
     private suspend fun playFrom(noteId: String, file: File, startFraction: Float) {
         mutex.withLock {
             playJob?.cancelAndJoin()
