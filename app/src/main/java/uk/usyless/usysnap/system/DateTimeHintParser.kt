@@ -8,6 +8,7 @@ import java.time.LocalTime
 import java.time.Month
 import java.time.ZoneId
 import java.time.ZoneOffset
+import java.time.format.DateTimeFormatter
 import java.time.temporal.TemporalAdjusters
 
 data class ParsedDateTimeRange(
@@ -23,6 +24,10 @@ data class ParsedDateTimeRange(
  */
 object DateTimeHintParser {
 
+    private val ISO_DATE_TIME_REGEX = Regex(
+        """\b(\d{4})-(\d{1,2})-(\d{1,2})[T\s]+([01]?\d|2[0-3]):([0-5]\d)(?::([0-5]\d))?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b""",
+        RegexOption.IGNORE_CASE,
+    )
     private val ISO_DATE_REGEX = Regex("""\b(\d{4})-(\d{1,2})-(\d{1,2})\b""")
     private val MONTH_DAY_REGEX = Regex(
         """\b(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s+(\d{1,2})(?:st|nd|rd|th)?(?:,?\s*(\d{4}))?\b""",
@@ -38,7 +43,16 @@ object DateTimeHintParser {
         RegexOption.IGNORE_CASE,
     )
     private val TIME_12H_REGEX = Regex("""\b(1[0-2]|0?[1-9])(?::([0-5]\d))?\s*(am|pm)\b""", RegexOption.IGNORE_CASE)
-    private val TIME_24H_REGEX = Regex("""\b([01]?\d|2[0-3]):([0-5]\d)\b""")
+    private val TIME_24H_REGEX = Regex("""(?<![:\d])([01]?\d|2[0-3]):([0-5]\d)(?::([0-5]\d))?(?![:\d])""")
+    private val RELATIVE_DAY_REGEX = Regex(
+        """\b(today|tonight|tomorrow|yesterday|this morning|this afternoon|this evening|day after tomorrow)\b""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    private val DISPLAY_DATE_TIME_FORMAT: DateTimeFormatter = DateTimeFormatter.ofPattern("EEE, MMM d · HH:mm")
+    private val DISPLAY_DATE_TIME_YEAR_FORMAT: DateTimeFormatter = DateTimeFormatter.ofPattern("EEE, MMM d, yyyy · HH:mm")
+    private val DISPLAY_DATE_FORMAT: DateTimeFormatter = DateTimeFormatter.ofPattern("EEE, MMM d")
+    private val DISPLAY_DATE_YEAR_FORMAT: DateTimeFormatter = DateTimeFormatter.ofPattern("EEE, MMM d, yyyy")
 
     fun parse(
         hint: String?,
@@ -50,6 +64,29 @@ object DateTimeHintParser {
         val lower = raw.lowercase()
         val refDateTime = Instant.ofEpochMilli(referenceEpochMs).atZone(zoneId).toLocalDateTime()
         val refDate = refDateTime.toLocalDate()
+
+        // 0. ISO-8601 date+time (e.g. "2026-12-29T15:00:00", "2026-12-29 15:00")
+        ISO_DATE_TIME_REGEX.find(raw)?.let { m ->
+            val y = m.groupValues[1].toIntOrNull()
+            val mo = m.groupValues[2].toIntOrNull()
+            val d = m.groupValues[3].toIntOrNull()
+            val h = m.groupValues[4].toIntOrNull()
+            val min = m.groupValues[5].toIntOrNull()
+            if (y != null && mo != null && d != null && h != null && min != null) {
+                val date = runCatching { LocalDate.of(y, mo, d) }.getOrNull()
+                if (date != null) {
+                    val startTime = LocalTime.of(h, min)
+                    val trailingText = raw.substring(m.range.last + 1)
+                    val trailingTimes = extractTimes(trailingText)
+                    val times = if (trailingTimes.isNotEmpty()) {
+                        listOf(startTime, trailingTimes.first())
+                    } else {
+                        listOf(startTime)
+                    }
+                    return buildRange(date, times, lower, zoneId)
+                }
+            }
+        }
 
         // 1. Relative offsets ("in 2 hours", "in 30 minutes", "in 3 days")
         IN_DURATION_REGEX.find(lower)?.let { m ->
@@ -172,6 +209,7 @@ object DateTimeHintParser {
         // Relative keywords
         if (lower.contains("day after tomorrow")) return refDate.plusDays(2)
         if (lower.contains("tomorrow")) return refDate.plusDays(1)
+        if (lower.contains("yesterday")) return refDate.minusDays(1)
         if (lower.contains("today") || lower.contains("tonight") ||
             lower.contains("this morning") || lower.contains("this afternoon") || lower.contains("this evening")
         ) {
@@ -295,6 +333,57 @@ object DateTimeHintParser {
             Regex("""\bsun(?:day)?\b""") to DayOfWeek.SUNDAY,
         )
         return entries.firstOrNull { (regex, _) -> regex.containsMatchIn(lower) }?.second
+    }
+
+    /**
+     * Returns true when [hint] (resolved relative to [referenceEpochMs]) represents a date/time
+     * that has already passed relative to [nowMs].
+     */
+    fun isPast(
+        hint: String?,
+        referenceEpochMs: Long,
+        nowMs: Long = System.currentTimeMillis(),
+        zoneId: ZoneId = ZoneId.systemDefault(),
+    ): Boolean {
+        val parsed = parse(hint, referenceEpochMs, zoneId) ?: return false
+        return if (parsed.isAllDay) {
+            val eventDate = Instant.ofEpochMilli(parsed.beginTimeMs).atZone(ZoneOffset.UTC).toLocalDate()
+            val today = Instant.ofEpochMilli(nowMs).atZone(zoneId).toLocalDate()
+            eventDate.isBefore(today)
+        } else {
+            parsed.endTimeMs < nowMs
+        }
+    }
+
+    /**
+     * Formats raw ISO timestamps (e.g. `2026-12-29T15:00:00`) or stale relative hints from earlier
+     * days (e.g. `"tomorrow at 3pm"` captured 3 days ago) into a clear, human-readable label like
+     * `"Tue, Dec 29 · 15:00"`.
+     */
+    fun formatDisplayHint(
+        hint: String?,
+        referenceEpochMs: Long,
+        nowMs: Long = System.currentTimeMillis(),
+        zoneId: ZoneId = ZoneId.systemDefault(),
+    ): String? {
+        val raw = hint?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val isIso = ISO_DATE_TIME_REGEX.containsMatchIn(raw) || ISO_DATE_REGEX.matches(raw)
+        val refDate = Instant.ofEpochMilli(referenceEpochMs).atZone(zoneId).toLocalDate()
+        val today = Instant.ofEpochMilli(nowMs).atZone(zoneId).toLocalDate()
+        val isStaleRelative = RELATIVE_DAY_REGEX.containsMatchIn(raw) && refDate != today
+
+        if (!isIso && !isStaleRelative) return raw
+
+        val parsed = parse(raw, referenceEpochMs, zoneId) ?: return raw
+        return if (parsed.isAllDay) {
+            val date = Instant.ofEpochMilli(parsed.beginTimeMs).atZone(ZoneOffset.UTC).toLocalDate()
+            val fmt = if (date.year == today.year) DISPLAY_DATE_FORMAT else DISPLAY_DATE_YEAR_FORMAT
+            fmt.format(date)
+        } else {
+            val dt = Instant.ofEpochMilli(parsed.beginTimeMs).atZone(zoneId).toLocalDateTime()
+            val fmt = if (dt.year == today.year) DISPLAY_DATE_TIME_FORMAT else DISPLAY_DATE_TIME_YEAR_FORMAT
+            fmt.format(dt)
+        }
     }
 
     private const val DEFAULT_DURATION_MS = 60L * 60_000L

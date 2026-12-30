@@ -76,6 +76,40 @@ class FeaturesTest {
     }
 
     @Test
+    fun dateTimeParserHandlesIsoDateTimeWithTAndDetectsPastEvents() {
+        // Reproduces exact bug: "2026-12-29T15:00:00" previously matched ":00:00" (0:00-1:00)
+        val isoDateTime = DateTimeHintParser.parse("2026-12-29T15:00:00", refMs, utc)
+        assertNotNull(isoDateTime)
+        assertFalse(isoDateTime!!.isAllDay)
+        assertEquals(
+            LocalDateTime.of(2026, 12, 29, 15, 0),
+            Instant.ofEpochMilli(isoDateTime.beginTimeMs).atZone(utc).toLocalDateTime(),
+        )
+        assertEquals(
+            LocalDateTime.of(2026, 12, 29, 16, 0),
+            Instant.ofEpochMilli(isoDateTime.endTimeMs).atZone(utc).toLocalDateTime(),
+        )
+
+        val nowDec30 = LocalDateTime.of(2026, 12, 30, 10, 0).atZone(utc).toInstant().toEpochMilli()
+        val capturedDec28 = LocalDateTime.of(2026, 12, 28, 14, 0).atZone(utc).toInstant().toEpochMilli()
+
+        // Capture from Dec 28 saying "tomorrow at 3pm" resolves to Dec 29 15:00 -> PAST on Dec 30
+        assertTrue(DateTimeHintParser.isPast("tomorrow at 3pm", referenceEpochMs = capturedDec28, nowMs = nowDec30, zoneId = utc))
+        assertTrue(DateTimeHintParser.isPast("2026-12-29T15:00:00", referenceEpochMs = capturedDec28, nowMs = nowDec30, zoneId = utc))
+        assertFalse(DateTimeHintParser.isPast("2026-12-31T15:00:00", referenceEpochMs = capturedDec28, nowMs = nowDec30, zoneId = utc))
+
+        // Display formatting converts raw ISO and stale relative hints into readable dates
+        assertEquals(
+            "Tue, Dec 29 · 15:00",
+            DateTimeHintParser.formatDisplayHint("2026-12-29T15:00:00", referenceEpochMs = capturedDec28, nowMs = nowDec30, zoneId = utc),
+        )
+        assertEquals(
+            "Tue, Dec 29 · 15:00",
+            DateTimeHintParser.formatDisplayHint("tomorrow at 3pm", referenceEpochMs = capturedDec28, nowMs = nowDec30, zoneId = utc),
+        )
+    }
+
+    @Test
     fun reminderHourGateDefaultNoonToMidnightWorks() {
         // Default: 12:00 to 00:00 allows hours 12..23 and blocks 0..11
         for (h in 0..11) {

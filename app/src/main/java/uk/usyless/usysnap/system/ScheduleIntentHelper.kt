@@ -30,11 +30,12 @@ object ScheduleIntentHelper {
         referenceEpochMs: Long = System.currentTimeMillis(),
     ): Boolean {
         val parsed = DateTimeHintParser.parse(timeHint, referenceEpochMs)
+        val displayHint = DateTimeHintParser.formatDisplayHint(timeHint, referenceEpochMs)
         val fullDescription = buildString {
             if (!description.isNullOrBlank()) append(description.trim())
-            if (!timeHint.isNullOrBlank()) {
+            if (!displayHint.isNullOrBlank()) {
                 if (isNotEmpty()) append("\n\n")
-                append("Time hint: ").append(timeHint.trim())
+                append("Time hint: ").append(displayHint)
             }
         }
 
@@ -75,11 +76,14 @@ object ScheduleIntentHelper {
         details: String? = null,
         timeHint: String? = null,
         location: String? = null,
+        referenceEpochMs: Long = System.currentTimeMillis(),
     ): Boolean {
         val cleanTitle = title.trim().ifEmpty { "UsySnap Task" }
+        val parsed = DateTimeHintParser.parse(timeHint, referenceEpochMs)
+        val displayHint = DateTimeHintParser.formatDisplayHint(timeHint, referenceEpochMs)
         val notes = buildString {
-            if (!timeHint.isNullOrBlank()) {
-                append("When: ").append(timeHint.trim())
+            if (!displayHint.isNullOrBlank()) {
+                append("When: ").append(displayHint)
             }
             if (!location.isNullOrBlank()) {
                 if (isNotEmpty()) append('\n')
@@ -93,12 +97,17 @@ object ScheduleIntentHelper {
 
         val combinedText = if (notes.isNotBlank()) "$cleanTitle\n$notes" else cleanTitle
 
-        // 1. Google Tasks direct CREATE_REMINDER intent (verified on Find X9 Pro -> ShareWithTaskListsActivity)
+        // 1. Google Tasks direct CREATE_REMINDER intent (standard EXTRA_TIME included when parsed;
+        //    note Google Tasks currently opens its date picker on today regardless of EXTRA_TIME,
+        //    so the human-readable date/time is also placed at the top of EXTRA_TEXT).
         val googleReminder = Intent(Intent.ACTION_CREATE_REMINDER).apply {
             setPackage(GOOGLE_TASKS_PACKAGE)
             putExtra(Intent.EXTRA_TITLE, cleanTitle)
             if (notes.isNotBlank()) {
                 putExtra(Intent.EXTRA_TEXT, notes)
+            }
+            if (parsed != null) {
+                putExtra(Intent.EXTRA_TIME, parsed.beginTimeMs)
             }
         }
         if (googleReminder.resolveActivity(context.packageManager) != null) {
@@ -125,6 +134,9 @@ object ScheduleIntentHelper {
             putExtra(Intent.EXTRA_TITLE, cleanTitle)
             if (notes.isNotBlank()) {
                 putExtra(Intent.EXTRA_TEXT, notes)
+            }
+            if (parsed != null) {
+                putExtra(Intent.EXTRA_TIME, parsed.beginTimeMs)
             }
         }
         if (implicitReminder.resolveActivity(context.packageManager) != null) {

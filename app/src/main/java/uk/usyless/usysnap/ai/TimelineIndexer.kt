@@ -30,6 +30,7 @@ import uk.usyless.usysnap.data.TimelineItem
 import uk.usyless.usysnap.data.TimelineItemType
 import uk.usyless.usysnap.data.TimelineRepository
 import uk.usyless.usysnap.data.TimelineSuggestion
+import uk.usyless.usysnap.system.DateTimeHintParser
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.time.Instant
@@ -904,7 +905,7 @@ class TimelineIndexer(
                 Captures:
                 $entriesContext$avoidBlock
 
-                Extract every genuinely useful NEW memory highlight from the captures above (ACTION_ITEM, UPCOMING, IDEA, LOCATION, or NOTE). Skip trivial captures with nothing actionable or notable; never suggest external apps; never repeat anything in the already tracked/hidden list (return {"suggestions":[]} if nothing new).
+                Extract every genuinely useful NEW memory highlight from the captures above (ACTION_ITEM, UPCOMING, IDEA, LOCATION, or NOTE). Skip trivial captures with nothing actionable or notable; never suggest external apps; never repeat anything in the already tracked/hidden list (return {"suggestions":[]} if nothing new). Resolve relative dates like "tomorrow" against each capture's timestamp and compare against Now ($nowLabel): NEVER classify an already-past date/time as UPCOMING (skip past events unless follow-up is still needed as ACTION_ITEM or NOTE). Format timeHint concisely (e.g. "Thu, Dec 31 · 15:00"), not raw ISO timestamps.
                 Compact JSON only:
                 {"suggestions":[{"category":"ACTION_ITEM|UPCOMING|IDEA|LOCATION|NOTE","title":"3-6 words","detail":"1 short sentence","timeHint":null,"locationHint":null,"sources":[1]}]}
             """.trimIndent()
@@ -930,18 +931,33 @@ class TimelineIndexer(
 
             val batchCandidates = parsed?.suggestions
                 ?.filter { it.title.isNotBlank() && it.detail.isNotBlank() }
-                ?.mapIndexed { offset, dto ->
+                ?.mapIndexedNotNull { offset, dto ->
                     val cat = runCatching { SuggestionCategory.valueOf(dto.category.trim().uppercase()) }
                         .getOrDefault(SuggestionCategory.NOTE)
                     val resolvedSourceIds = dto.sources
                         .mapNotNull { num -> batch.getOrNull(num - 1)?.id }
                         .distinct()
+                    val refMs = resolvedSourceIds.firstOrNull()
+                        ?.let { id -> batch.find { it.id == id }?.createdAtEpochMs }
+                        ?: nowMs
+                    val rawTimeHint = dto.timeHint?.trim()?.takeIf { it.isNotEmpty() && !it.equals("null", true) }
+                    // Deterministically drop UPCOMING insights whose resolved date/time has already passed
+                    if (cat == SuggestionCategory.UPCOMING &&
+                        DateTimeHintParser.isPast(rawTimeHint, referenceEpochMs = refMs, nowMs = nowMs)
+                    ) {
+                        return@mapIndexedNotNull null
+                    }
+                    val formattedTimeHint = DateTimeHintParser.formatDisplayHint(
+                        hint = rawTimeHint,
+                        referenceEpochMs = refMs,
+                        nowMs = nowMs,
+                    )
                     TimelineSuggestion(
                         id = UUID.randomUUID().toString(),
                         category = cat,
                         title = dto.title.trim(),
                         detail = dto.detail.trim(),
-                        timeHint = dto.timeHint?.trim()?.takeIf { it.isNotEmpty() && !it.equals("null", true) },
+                        timeHint = formattedTimeHint,
                         locationHint = dto.locationHint?.trim()?.takeIf { it.isNotEmpty() && !it.equals("null", true) },
                         sourceItemIds = resolvedSourceIds,
                         createdAtEpochMs = nowMs + batchIdx * 100L + offset,

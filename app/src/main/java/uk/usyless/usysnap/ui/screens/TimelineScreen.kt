@@ -107,6 +107,7 @@ import uk.usyless.usysnap.data.TimelineItemType
 import uk.usyless.usysnap.data.TimelineSuggestion
 import uk.usyless.usysnap.data.countUnindexedItems
 import uk.usyless.usysnap.data.isItemUnindexed
+import uk.usyless.usysnap.system.DateTimeHintParser
 import uk.usyless.usysnap.system.ScheduleIntentHelper
 import uk.usyless.usysnap.ui.SearchUiState
 import uk.usyless.usysnap.ui.ThumbnailLoader
@@ -2104,7 +2105,7 @@ private fun TimelineEntryCard(
                     InfoBadge("#$tag")
                 }
                 item.signals.datesOrTimes.take(1).forEach { time ->
-                    InfoBadge(time)
+                    InfoBadge(DateTimeHintParser.formatDisplayHint(time, item.createdAtEpochMs) ?: time)
                 }
                 item.signals.locations.take(1).forEach { place ->
                     InfoBadge(place)
@@ -2528,7 +2529,10 @@ internal fun TimelineDetailDialog(
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         item.signals.actionItems.forEach { InfoBadge("To-Do: $it") }
-                        item.signals.datesOrTimes.forEach { InfoBadge("Time: $it") }
+                        item.signals.datesOrTimes.forEach { time ->
+                            val label = DateTimeHintParser.formatDisplayHint(time, item.createdAtEpochMs) ?: time
+                            InfoBadge("Time: $label")
+                        }
                         item.signals.locations.forEach { InfoBadge("Place: $it") }
                         item.signals.ideas.forEach { InfoBadge("Idea: $it") }
                     }
@@ -2539,6 +2543,8 @@ internal fun TimelineDetailDialog(
                     val activeTime = item.signals.datesOrTimes.getOrElse(selectedTimeIndex) {
                         item.signals.datesOrTimes.first()
                     }
+                    val activeTimeDisplay = DateTimeHintParser.formatDisplayHint(activeTime, item.createdAtEpochMs)
+                        ?: activeTime
                     Surface(
                         shape = RoundedCornerShape(18.dp),
                         color = MaterialTheme.colorScheme.surfaceContainerHigh,
@@ -2550,7 +2556,7 @@ internal fun TimelineDetailDialog(
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             Text(
-                                text = "Schedule ($activeTime)",
+                                text = "Schedule ($activeTimeDisplay)",
                                 style = MaterialTheme.typography.labelLarge,
                                 fontWeight = FontWeight.SemiBold,
                                 color = MaterialTheme.colorScheme.primary,
@@ -2561,6 +2567,10 @@ internal fun TimelineDetailDialog(
                                     verticalArrangement = Arrangement.spacedBy(4.dp),
                                 ) {
                                     item.signals.datesOrTimes.forEachIndexed { idx, timeStr ->
+                                        val chipLabel = DateTimeHintParser.formatDisplayHint(
+                                            timeStr,
+                                            item.createdAtEpochMs,
+                                        ) ?: timeStr
                                         FilterChip(
                                             selected = idx == selectedTimeIndex,
                                             onClick = { selectedTimeIndex = idx },
@@ -2570,7 +2580,7 @@ internal fun TimelineDetailDialog(
                                                 selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
                                                 selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer,
                                             ),
-                                            label = { Text(timeStr) },
+                                            label = { Text(chipLabel) },
                                         )
                                     }
                                 }
@@ -2611,6 +2621,7 @@ internal fun TimelineDetailDialog(
                                                 ?: item.contentText?.take(300),
                                             timeHint = activeTime,
                                             location = item.signals.locations.firstOrNull(),
+                                            referenceEpochMs = item.createdAtEpochMs,
                                         )
                                         if (!ok) onScheduleFeedback("No Tasks app found")
                                     },

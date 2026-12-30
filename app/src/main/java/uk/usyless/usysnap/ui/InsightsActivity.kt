@@ -80,6 +80,7 @@ import uk.usyless.usysnap.data.TimelineDatabase
 import uk.usyless.usysnap.data.TimelineItem
 import uk.usyless.usysnap.data.TimelineItemType
 import uk.usyless.usysnap.data.TimelineSuggestion
+import uk.usyless.usysnap.system.DateTimeHintParser
 import uk.usyless.usysnap.system.ScheduleIntentHelper
 import uk.usyless.usysnap.ui.screens.TIMELINE_FULL_DATE_FORMAT
 import uk.usyless.usysnap.ui.screens.TimelineDetailDialog
@@ -493,6 +494,14 @@ internal fun InsightFullCard(
         suggestion.sourceItemIds.mapNotNull { itemsById[it] }
     }
     val primarySource = resolvedSources.firstOrNull()
+    val refMs = primarySource?.createdAtEpochMs ?: suggestion.createdAtEpochMs
+    val displayTimeHint = remember(suggestion.timeHint, refMs) {
+        DateTimeHintParser.formatDisplayHint(suggestion.timeHint, refMs)
+    }
+    val isPastUpcoming = remember(suggestion.category, suggestion.timeHint, refMs) {
+        suggestion.category == SuggestionCategory.UPCOMING &&
+            DateTimeHintParser.isPast(suggestion.timeHint, refMs)
+    }
 
     val cardBg = if (isHiddenView) {
         MaterialTheme.colorScheme.surfaceContainerLow
@@ -501,7 +510,7 @@ internal fun InsightFullCard(
     }
     val cardFg = MaterialTheme.colorScheme.onSurface
     val mutedFg = MaterialTheme.colorScheme.onSurfaceVariant
-    val badgeBg = if (isHiddenView) {
+    val badgeBg = if (isHiddenView || isPastUpcoming) {
         MaterialTheme.colorScheme.surfaceContainerHighest
     } else {
         when (suggestion.category) {
@@ -511,7 +520,7 @@ internal fun InsightFullCard(
             SuggestionCategory.IDEA, SuggestionCategory.NOTE -> MaterialTheme.colorScheme.surfaceContainerHighest
         }
     }
-    val badgeFg = if (isHiddenView) {
+    val badgeFg = if (isHiddenView || isPastUpcoming) {
         MaterialTheme.colorScheme.onSurfaceVariant
     } else {
         when (suggestion.category) {
@@ -521,6 +530,7 @@ internal fun InsightFullCard(
             SuggestionCategory.IDEA, SuggestionCategory.NOTE -> MaterialTheme.colorScheme.onSurface
         }
     }
+    val badgeLabel = if (isPastUpcoming) "Past" else suggestion.category.label
 
     val timestampText = remember(suggestion.createdAtEpochMs, suggestion.dismissedAtEpochMs, isHiddenView) {
         val ts = if (isHiddenView && (suggestion.dismissedAtEpochMs ?: 0L) > 0L) {
@@ -568,7 +578,7 @@ internal fun InsightFullCard(
                         contentColor = badgeFg,
                     ) {
                         Text(
-                            text = suggestion.category.label,
+                            text = badgeLabel,
                             style = MaterialTheme.typography.labelSmall,
                             fontWeight = FontWeight.Bold,
                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
@@ -608,9 +618,9 @@ internal fun InsightFullCard(
                 color = mutedFg,
             )
 
-            if (!suggestion.timeHint.isNullOrBlank() || !suggestion.locationHint.isNullOrBlank()) {
+            if (!displayTimeHint.isNullOrBlank() || !suggestion.locationHint.isNullOrBlank()) {
                 val hintLine = listOfNotNull(
-                    suggestion.timeHint?.let { "When: $it" },
+                    displayTimeHint?.let { "When: $it" },
                     suggestion.locationHint?.let { "Where: $it" },
                 ).joinToString(" · ")
                 Text(
@@ -663,7 +673,6 @@ internal fun InsightFullCard(
             val isTimed = !isHiddenView &&
                 (!suggestion.timeHint.isNullOrBlank() || suggestion.category == SuggestionCategory.UPCOMING)
             if (isTimed) {
-                val refMs = primarySource?.createdAtEpochMs ?: suggestion.createdAtEpochMs
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -703,6 +712,7 @@ internal fun InsightFullCard(
                                 details = suggestion.detail,
                                 timeHint = suggestion.timeHint,
                                 location = suggestion.locationHint,
+                                referenceEpochMs = refMs,
                             )
                             if (!ok) onScheduleFeedback("No Tasks app found")
                         },
