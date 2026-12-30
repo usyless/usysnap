@@ -101,75 +101,77 @@ class HiddenInsightsActivity : ComponentActivity() {
                     }
                 }
 
-                Scaffold(
-                    modifier = Modifier.fillMaxSize(),
-                    contentWindowInsets = WindowInsets(0, 0, 0, 0),
-                    snackbarHost = { SnackbarHost(snackbarHostState) },
-                ) { innerPadding ->
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .padding(innerPadding),
-                    ) {
-                        HiddenInsightsScreenContent(
-                            hiddenSuggestions = hiddenSuggestions,
-                            itemsById = itemsById,
-                            onBack = { finish() },
-                            onRequestClearAll = { confirmClearAll = true },
-                            onRestore = coordinator::restoreSuggestion,
-                            onDeletePermanently = coordinator::deleteSuggestion,
-                            onOpenSourceItem = { selectedDetailItem = it },
-                            onScheduleFeedback = coordinator::showMessage,
+                Box(modifier = Modifier.fillMaxSize()) {
+                    Scaffold(
+                        modifier = Modifier.fillMaxSize(),
+                        contentWindowInsets = WindowInsets(0, 0, 0, 0),
+                        snackbarHost = { SnackbarHost(snackbarHostState) },
+                    ) { innerPadding ->
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(innerPadding),
+                        ) {
+                            HiddenInsightsScreenContent(
+                                hiddenSuggestions = hiddenSuggestions,
+                                itemsById = itemsById,
+                                onBack = { finish() },
+                                onRequestClearAll = { confirmClearAll = true },
+                                onRestore = coordinator::restoreSuggestion,
+                                onDeletePermanently = coordinator::deleteSuggestion,
+                                onOpenSourceItem = { selectedDetailItem = it },
+                                onScheduleFeedback = coordinator::showMessage,
+                            )
+                        }
+                    }
+
+                    if (confirmClearAll) {
+                        AlertDialog(
+                            onDismissRequest = { confirmClearAll = false },
+                            title = { Text("Clear all hidden insights?") },
+                            text = {
+                                Text(
+                                    "This removes all ${hiddenSuggestions.size} hidden insight(s). " +
+                                        "Topics from captures within the last 14 days may reappear the next time Insights runs.",
+                                )
+                            },
+                            confirmButton = {
+                                TextButton(
+                                    onClick = {
+                                        coordinator.clearHiddenSuggestions()
+                                        confirmClearAll = false
+                                    },
+                                ) {
+                                    Text("Clear All", color = MaterialTheme.colorScheme.error)
+                                }
+                            },
+                            dismissButton = {
+                                TextButton(onClick = { confirmClearAll = false }) { Text("Cancel") }
+                            },
                         )
                     }
-                }
 
-                if (confirmClearAll) {
-                    AlertDialog(
-                        onDismissRequest = { confirmClearAll = false },
-                        title = { Text("Clear all hidden insights?") },
-                        text = {
-                            Text(
-                                "This removes all ${hiddenSuggestions.size} hidden insight(s). " +
-                                    "Topics from captures within the last 14 days may reappear the next time Insights runs.",
-                            )
+                    InsightSourceDialogsHost(
+                        timelineItems = timelineItems,
+                        playbackState = playbackState,
+                        coordinator = coordinator,
+                        selectedDetailItem = selectedDetailItem,
+                        itemToRename = itemToRename,
+                        itemToDelete = itemToDelete,
+                        onDismissDetail = { selectedDetailItem = null },
+                        onStartRename = {
+                            selectedDetailItem = null
+                            itemToRename = it
                         },
-                        confirmButton = {
-                            TextButton(
-                                onClick = {
-                                    coordinator.clearHiddenSuggestions()
-                                    confirmClearAll = false
-                                },
-                            ) {
-                                Text("Clear All", color = MaterialTheme.colorScheme.error)
-                            }
+                        onDismissRename = { itemToRename = null },
+                        onStartDelete = {
+                            selectedDetailItem = null
+                            itemToDelete = it
                         },
-                        dismissButton = {
-                            TextButton(onClick = { confirmClearAll = false }) { Text("Cancel") }
-                        },
+                        onDismissDelete = { itemToDelete = null },
+                        onLaunchTrashRequest = { request -> trashScreenshotLauncher.launch(request) },
                     )
                 }
-
-                InsightSourceDialogsHost(
-                    timelineItems = timelineItems,
-                    playbackState = playbackState,
-                    coordinator = coordinator,
-                    selectedDetailItem = selectedDetailItem,
-                    itemToRename = itemToRename,
-                    itemToDelete = itemToDelete,
-                    onDismissDetail = { selectedDetailItem = null },
-                    onStartRename = {
-                        selectedDetailItem = null
-                        itemToRename = it
-                    },
-                    onDismissRename = { itemToRename = null },
-                    onStartDelete = {
-                        selectedDetailItem = null
-                        itemToDelete = it
-                    },
-                    onDismissDelete = { itemToDelete = null },
-                    onLaunchTrashRequest = { request -> trashScreenshotLauncher.launch(request) },
-                )
             }
         }
     }

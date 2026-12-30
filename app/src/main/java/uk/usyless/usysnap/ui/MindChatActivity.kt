@@ -149,86 +149,88 @@ class MindChatActivity : ComponentActivity() {
                     // User can explicitly tap Stop to cancel a running query
                 }
 
-                Scaffold(
-                    modifier = Modifier.fillMaxSize(),
-                    contentWindowInsets = WindowInsets(0, 0, 0, 0),
-                    snackbarHost = { SnackbarHost(snackbarHostState) },
-                ) { innerPadding ->
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .padding(innerPadding),
-                    ) {
-                        val session = activeChat
-                        if (session != null && session.turns.isNotEmpty()) {
-                            MindChatScreenContent(
-                                session = session,
-                                itemsById = itemsById,
-                                runtimeStatus = runtimeStatus,
-                                indexingRunning = indexingState.isRunning,
-                                isSearching = searchState.isSearching,
-                                isCancelling = searchState.isCancelling,
-                                progressMessage = searchState.progressMessage,
-                                pendingUserQuery = searchState.pendingUserQuery,
-                                onToggleSave = coordinator::toggleSaveActiveChat,
-                                onOpenHistory = {
-                                    startActivity(Intent(this@MindChatActivity, SavedChatsActivity::class.java))
-                                },
-                                onCloseChat = { finish() },
-                                onUnloadWarmModels = coordinator::unloadWarmModels,
-                                onSendFollowUp = { followUp ->
-                                    focusManager.clearFocus()
-                                    coordinator.submitSearch(
-                                        explicitQuery = followUp,
-                                        explicitMode = if (session.isStandalone) {
-                                            SearchModePreference.STANDALONE_CHAT
-                                        } else {
-                                            SearchModePreference.ASK_LLM
-                                        },
-                                        continueActiveChat = true,
-                                    )
-                                },
-                                onCancelSearch = coordinator::cancelSearch,
-                                onOpenItem = { selectedDetailItem = it },
-                            )
+                Box(modifier = Modifier.fillMaxSize()) {
+                    Scaffold(
+                        modifier = Modifier.fillMaxSize(),
+                        contentWindowInsets = WindowInsets(0, 0, 0, 0),
+                        snackbarHost = { SnackbarHost(snackbarHostState) },
+                    ) { innerPadding ->
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(innerPadding),
+                        ) {
+                            val session = activeChat
+                            if (session != null && session.turns.isNotEmpty()) {
+                                MindChatScreenContent(
+                                    session = session,
+                                    itemsById = itemsById,
+                                    runtimeStatus = runtimeStatus,
+                                    indexingRunning = indexingState.isRunning,
+                                    isSearching = searchState.isSearching,
+                                    isCancelling = searchState.isCancelling,
+                                    progressMessage = searchState.progressMessage,
+                                    pendingUserQuery = searchState.pendingUserQuery,
+                                    onToggleSave = coordinator::toggleSaveActiveChat,
+                                    onOpenHistory = {
+                                        startActivity(Intent(this@MindChatActivity, SavedChatsActivity::class.java))
+                                    },
+                                    onCloseChat = { finish() },
+                                    onUnloadWarmModels = coordinator::unloadWarmModels,
+                                    onSendFollowUp = { followUp ->
+                                        focusManager.clearFocus()
+                                        coordinator.submitSearch(
+                                            explicitQuery = followUp,
+                                            explicitMode = if (session.isStandalone) {
+                                                SearchModePreference.STANDALONE_CHAT
+                                            } else {
+                                                SearchModePreference.ASK_LLM
+                                            },
+                                            continueActiveChat = true,
+                                        )
+                                    },
+                                    onCancelSearch = coordinator::cancelSearch,
+                                    onOpenItem = { selectedDetailItem = it },
+                                )
+                            }
                         }
                     }
-                }
 
-                // Cited capture detail dialog
-                selectedDetailItem?.let { detail ->
-                    val latest = timelineItems.find { it.id == detail.id } ?: detail
-                    TimelineDetailDialog(
-                        item = latest,
-                        playbackState = playbackState,
-                        thumbFile = coordinator.thumbFileFor(latest),
-                        localImageFile = coordinator.localImageFileFor(latest),
-                        onDismiss = { selectedDetailItem = null },
-                        onTogglePlay = { coordinator.togglePlay(latest) },
-                        onSeek = { coordinator.seekPlay(latest, it) },
-                        onCopyText = { text ->
-                            val cm = getSystemService(ClipboardManager::class.java)
-                            cm?.setPrimaryClip(ClipData.newPlainText("UsySnap text", text))
-                            coordinator.showMessage("Copied text")
-                        },
-                        onScheduleFeedback = coordinator::showMessage,
-                        onShare = {
-                            coordinator.buildShareIntent(latest)?.let { share ->
-                                try {
-                                    startActivity(Intent.createChooser(share, "Share capture"))
-                                } catch (_: Exception) {
+                    // Cited capture detail overlay (same Android Window -> zero window flash)
+                    selectedDetailItem?.let { detail ->
+                        val latest = timelineItems.find { it.id == detail.id } ?: detail
+                        TimelineDetailDialog(
+                            item = latest,
+                            playbackState = playbackState,
+                            thumbFile = coordinator.thumbFileFor(latest),
+                            localImageFile = coordinator.localImageFileFor(latest),
+                            onDismiss = { selectedDetailItem = null },
+                            onTogglePlay = { coordinator.togglePlay(latest) },
+                            onSeek = { coordinator.seekPlay(latest, it) },
+                            onCopyText = { text ->
+                                val cm = getSystemService(ClipboardManager::class.java)
+                                cm?.setPrimaryClip(ClipData.newPlainText("UsySnap text", text))
+                                coordinator.showMessage("Copied text")
+                            },
+                            onScheduleFeedback = coordinator::showMessage,
+                            onShare = {
+                                coordinator.buildShareIntent(latest)?.let { share ->
+                                    try {
+                                        startActivity(Intent.createChooser(share, "Share capture"))
+                                    } catch (_: Exception) {
+                                    }
                                 }
-                            }
-                        },
-                        onRename = {
-                            selectedDetailItem = null
-                            itemToRename = latest
-                        },
-                        onDelete = {
-                            selectedDetailItem = null
-                            itemToDelete = latest
-                        },
-                    )
+                            },
+                            onRename = {
+                                selectedDetailItem = null
+                                itemToRename = latest
+                            },
+                            onDelete = {
+                                selectedDetailItem = null
+                                itemToDelete = latest
+                            },
+                        )
+                    }
                 }
 
                 // Rename dialog

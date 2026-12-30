@@ -1,5 +1,8 @@
 package uk.usyless.usysnap.ui
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Intent
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
@@ -19,8 +22,10 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -30,8 +35,11 @@ import uk.usyless.usysnap.R
 import uk.usyless.usysnap.ai.ModelSlot
 import uk.usyless.usysnap.data.TimelineItem
 import uk.usyless.usysnap.data.countUnindexedItems
+import uk.usyless.usysnap.ui.screens.DeleteTimelineItemDialog
 import uk.usyless.usysnap.ui.screens.HomeScreen
+import uk.usyless.usysnap.ui.screens.RenameTimelineItemDialog
 import uk.usyless.usysnap.ui.screens.SettingsScreen
+import uk.usyless.usysnap.ui.screens.TimelineDetailDialog
 import uk.usyless.usysnap.ui.screens.TimelineScreen
 
 private enum class AppTab(val label: String, val iconRes: Int) {
@@ -54,7 +62,17 @@ fun UsySnapRoot(
     onOpenSavedChats: () -> Unit,
     onOpenInsights: () -> Unit,
 ) {
-    var activeTab by rememberSaveable { mutableStateOf(AppTab.TIMELINE) }
+    var activeTab by rememberSaveable {
+        mutableStateOf(
+            if (viewModel.setupStatus.value.isCoreReady) AppTab.TIMELINE else AppTab.HOME,
+        )
+    }
+    var selectedDetailItem by remember { mutableStateOf<TimelineItem?>(null) }
+    var itemToRename by remember { mutableStateOf<TimelineItem?>(null) }
+    var itemToDelete by remember { mutableStateOf<TimelineItem?>(null) }
+
+    val context = LocalContext.current
+    val saveableStateHolder = rememberSaveableStateHolder()
     val snackbarHostState = remember { SnackbarHostState() }
     val lifecycleOwner = LocalLifecycleOwner.current
 
@@ -63,6 +81,10 @@ fun UsySnapRoot(
     val listenerStatus by viewModel.listenerStatus.collectAsStateWithLifecycle()
     val recordingState by viewModel.recordingState.collectAsStateWithLifecycle()
     val timelineItems by viewModel.timelineItems.collectAsStateWithLifecycle()
+    val hasLoadedTimeline by viewModel.hasLoadedTimeline.collectAsStateWithLifecycle()
+    val timelineFilter by viewModel.timelineFilter.collectAsStateWithLifecycle()
+    val galleryGridMode by viewModel.galleryGridMode.collectAsStateWithLifecycle()
+    val timelineDisplayState by viewModel.timelineDisplayState.collectAsStateWithLifecycle()
     val suggestions by viewModel.suggestions.collectAsStateWithLifecycle()
     val hiddenSuggestions by viewModel.hiddenSuggestions.collectAsStateWithLifecycle()
     val playbackState by viewModel.playbackState.collectAsStateWithLifecycle()
@@ -88,12 +110,6 @@ fun UsySnapRoot(
     }
 
     LaunchedEffect(Unit) {
-        if (!setupStatus.isCoreReady) {
-            activeTab = AppTab.HOME
-        }
-    }
-
-    LaunchedEffect(Unit) {
         viewModel.openTimelineEvents.collect {
             activeTab = AppTab.TIMELINE
         }
@@ -107,144 +123,214 @@ fun UsySnapRoot(
         }
     }
 
-    Scaffold(
-        modifier = Modifier.fillMaxSize(),
-        snackbarHost = { SnackbarHost(snackbarHostState) },
-        bottomBar = {
-            NavigationBar {
-                AppTab.entries.forEach { tab ->
-                    NavigationBarItem(
-                        selected = activeTab == tab,
-                        onClick = { activeTab = tab },
-                        icon = {
-                            BadgedBox(
-                                badge = {
-                                    when {
-                                        tab == AppTab.HOME && !setupStatus.isCoreReady -> Badge()
-                                        tab == AppTab.TIMELINE && unindexedCount > 0 -> {
-                                            Badge {
-                                                Text(if (unindexedCount > 99) "99+" else unindexedCount.toString())
+    Box(modifier = Modifier.fillMaxSize()) {
+        Scaffold(
+            modifier = Modifier.fillMaxSize(),
+            snackbarHost = { SnackbarHost(snackbarHostState) },
+            bottomBar = {
+                NavigationBar {
+                    AppTab.entries.forEach { tab ->
+                        NavigationBarItem(
+                            selected = activeTab == tab,
+                            onClick = { activeTab = tab },
+                            icon = {
+                                BadgedBox(
+                                    badge = {
+                                        when {
+                                            tab == AppTab.HOME && !setupStatus.isCoreReady -> Badge()
+                                            tab == AppTab.TIMELINE && unindexedCount > 0 -> {
+                                                Badge {
+                                                    Text(if (unindexedCount > 99) "99+" else unindexedCount.toString())
+                                                }
                                             }
                                         }
-                                    }
-                                },
-                            ) {
-                                Icon(
-                                    painter = painterResource(tab.iconRes),
-                                    contentDescription = tab.label,
-                                )
-                            }
-                        },
-                        label = { Text(tab.label) },
-                    )
+                                    },
+                                ) {
+                                    Icon(
+                                        painter = painterResource(tab.iconRes),
+                                        contentDescription = tab.label,
+                                    )
+                                }
+                            },
+                            label = { Text(tab.label) },
+                        )
+                    }
+                }
+            },
+        ) { innerPadding ->
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding)
+                    .consumeWindowInsets(innerPadding),
+            ) {
+                saveableStateHolder.SaveableStateProvider(key = activeTab) {
+                    when (activeTab) {
+                        AppTab.HOME -> HomeScreen(
+                            settings = settings,
+                            setupStatus = setupStatus,
+                            listenerStatus = listenerStatus,
+                            recordingState = recordingState,
+                            onStartListener = viewModel::startListener,
+                            onStopListener = viewModel::stopListener,
+                            onRestartListener = viewModel::restartListener,
+                            onStopActiveRecording = viewModel::stopActiveRecording,
+                            onTestScreenshot = viewModel::testScreenshot,
+                            onStartTestRecording = viewModel::startTestRecording,
+                            onStopTestRecording = viewModel::stopTestRecording,
+                            onRequestAudioPermission = onRequestAudioPermission,
+                            onRequestPhotosPermission = onRequestPhotosPermission,
+                            onRequestNotificationPermission = onRequestNotificationPermission,
+                            onConfirmNativeKeyOff = viewModel::setNativeKeyOffConfirmed,
+                            onSkipBatteryStep = viewModel::setBatteryStepSkipped,
+                            onOpenSettings = { activeTab = AppTab.SETTINGS },
+                            onCopyFeedback = viewModel::showMessage,
+                        )
+
+                        AppTab.TIMELINE -> TimelineScreen(
+                            items = timelineItems,
+                            hasLoadedTimeline = hasLoadedTimeline,
+                            displayState = timelineDisplayState,
+                            activeFilter = timelineFilter,
+                            galleryGridMode = galleryGridMode,
+                            suggestions = suggestions,
+                            hiddenSuggestionsCount = hiddenSuggestions.size,
+                            settings = settings,
+                            playbackState = playbackState,
+                            recordingState = recordingState,
+                            indexingState = indexingState,
+                            runtimeStatus = runtimeStatus,
+                            searchState = searchState,
+                            savedChatsCount = savedChats.size,
+                            thumbFileFor = viewModel::thumbFileFor,
+                            onSelectFilter = viewModel::setTimelineFilter,
+                            onToggleGalleryGridMode = viewModel::toggleGalleryGridMode,
+                            onPickGalleryPhotos = onPickGalleryPhotos,
+                            onAddTextNote = viewModel::addTextNote,
+                            onUpdateSearchQuery = viewModel::updateSearchQuery,
+                            onSelectSearchMode = viewModel::setSearchModePreference,
+                            onSubmitSearch = { q, mode -> viewModel.submitSearch(q, mode) },
+                            onCancelSearch = viewModel::cancelSearch,
+                            onClearSearch = viewModel::clearSearch,
+                            onOpenChatHistory = onOpenSavedChats,
+                            onOpenInsights = onOpenInsights,
+                            onUnloadWarmModels = viewModel::unloadWarmModels,
+                            onToggleIndexing = viewModel::toggleIndexing,
+                            onTogglePlay = viewModel::togglePlay,
+                            onSeek = viewModel::seekPlay,
+                            onOpenDetail = { selectedDetailItem = it },
+                            onRequestRename = { itemToRename = it },
+                            onRequestDelete = { itemToDelete = it },
+                            onRemoveMultipleFromTimeline = viewModel::removeItemsFromTimeline,
+                            onMoveScreenshotsToTrash = onRequestTrashScreenshots,
+                            onBuildShareIntent = viewModel::buildShareIntent,
+                            onBuildMultiShareIntent = viewModel::buildMultiShareIntent,
+                            onOpenModelSettings = { activeTab = AppTab.SETTINGS },
+                        )
+
+                        AppTab.SETTINGS -> SettingsScreen(
+                            settings = settings,
+                            capabilities = hardwareCapabilities,
+                            setupStatus = setupStatus,
+                            gemmaModelInfo = gemmaModelInfo,
+                            embeddingModelInfo = embeddingModelInfo,
+                            modelImportState = modelImportState,
+                            backupTransferState = backupTransferState,
+                            availableModelFiles = availableModelFiles,
+                            modelsDirectoryHint = viewModel.modelsDirectoryHint(),
+                            onPickModelFile = onPickModelFile,
+                            onSelectScannedModel = viewModel::selectScannedModel,
+                            onClearModel = viewModel::clearModel,
+                            onScanModels = viewModel::scanModelsDirectory,
+                            onSelectGemmaBackend = viewModel::setGemmaBackend,
+                            onSelectEmbeddingBackend = viewModel::setEmbeddingBackend,
+                            onChangeTranscriptionLanguage = viewModel::setTranscriptionLanguage,
+                            onToggleDeleteOriginalAfterImport = viewModel::setDeleteOriginalModelAfterImport,
+                            onPurgeAiIndex = viewModel::purgeAiIndexManually,
+                            onToggleIndexingReminder = viewModel::setIndexingReminderEnabled,
+                            onSelectReminderInterval = viewModel::setIndexingReminderIntervalHours,
+                            onSelectReminderWindow = viewModel::setIndexingReminderWindow,
+                            onExportBackup = onExportBackup,
+                            onImportBackup = onImportBackup,
+                            onSelectAudioSource = viewModel::setAudioSource,
+                            onSelectSampleRate = viewModel::setSampleRate,
+                            onSelectEncoding = viewModel::setEncoding,
+                            onSelectChannelMode = viewModel::setChannelMode,
+                            onSelectInputDevice = viewModel::setPreferredInputDevice,
+                            onChangeHoldThreshold = viewModel::setHoldThresholdMs,
+                            onChangeMultiPressWindow = viewModel::setMultiPressWindowMs,
+                            onToggleHaptics = viewModel::setHapticsEnabled,
+                            onToggleRecordingPopup = viewModel::setRecordingPopupEnabled,
+                            onChangePopupOffset = viewModel::setPopupVerticalOffsetDp,
+                            onPreviewPopup = viewModel::previewRecordingPopup,
+                            onToggleAlsoSaveTimelineScreenshotsToGallery = viewModel::setAlsoSaveTimelineScreenshotsToGallery,
+                            onRefreshDevices = viewModel::refreshSystemState,
+                            onCopyFeedback = viewModel::showMessage,
+                        )
+                    }
                 }
             }
-        },
-    ) { innerPadding ->
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding)
-                .consumeWindowInsets(innerPadding),
-        ) {
-            when (activeTab) {
-                AppTab.HOME -> HomeScreen(
-                    settings = settings,
-                    setupStatus = setupStatus,
-                    listenerStatus = listenerStatus,
-                    recordingState = recordingState,
-                    onStartListener = viewModel::startListener,
-                    onStopListener = viewModel::stopListener,
-                    onRestartListener = viewModel::restartListener,
-                    onStopActiveRecording = viewModel::stopActiveRecording,
-                    onTestScreenshot = viewModel::testScreenshot,
-                    onStartTestRecording = viewModel::startTestRecording,
-                    onStopTestRecording = viewModel::stopTestRecording,
-                    onRequestAudioPermission = onRequestAudioPermission,
-                    onRequestPhotosPermission = onRequestPhotosPermission,
-                    onRequestNotificationPermission = onRequestNotificationPermission,
-                    onConfirmNativeKeyOff = viewModel::setNativeKeyOffConfirmed,
-                    onSkipBatteryStep = viewModel::setBatteryStepSkipped,
-                    onOpenSettings = { activeTab = AppTab.SETTINGS },
-                    onCopyFeedback = viewModel::showMessage,
-                )
+        }
 
-                AppTab.TIMELINE -> TimelineScreen(
-                    items = timelineItems,
-                    suggestions = suggestions,
-                    hiddenSuggestionsCount = hiddenSuggestions.size,
-                    settings = settings,
-                    playbackState = playbackState,
-                    recordingState = recordingState,
-                    indexingState = indexingState,
-                    runtimeStatus = runtimeStatus,
-                    searchState = searchState,
-                    savedChatsCount = savedChats.size,
-                    thumbFileFor = viewModel::thumbFileFor,
-                    localImageFileFor = viewModel::localImageFileFor,
-                    onPickGalleryPhotos = onPickGalleryPhotos,
-                    onAddTextNote = viewModel::addTextNote,
-                    onUpdateSearchQuery = viewModel::updateSearchQuery,
-                    onSelectSearchMode = viewModel::setSearchModePreference,
-                    onSubmitSearch = { q, mode -> viewModel.submitSearch(q, mode) },
-                    onCancelSearch = viewModel::cancelSearch,
-                    onClearSearch = viewModel::clearSearch,
-                    onOpenChatHistory = onOpenSavedChats,
-                    onOpenInsights = onOpenInsights,
-                    onUnloadWarmModels = viewModel::unloadWarmModels,
-                    onToggleIndexing = viewModel::toggleIndexing,
-                    onTogglePlay = viewModel::togglePlay,
-                    onSeek = viewModel::seekPlay,
-                    onRename = viewModel::renameItem,
-                    onRemoveFromTimeline = viewModel::removeItemFromTimeline,
-                    onRemoveMultipleFromTimeline = viewModel::removeItemsFromTimeline,
-                    onMoveScreenshotsToTrash = onRequestTrashScreenshots,
-                    onBuildShareIntent = viewModel::buildShareIntent,
-                    onBuildMultiShareIntent = viewModel::buildMultiShareIntent,
-                    onOpenModelSettings = { activeTab = AppTab.SETTINGS },
-                    onCopyFeedback = viewModel::showMessage,
-                )
+        // In-window full-screen modal detail overlay (same Android Window -> zero window flash)
+        selectedDetailItem?.let { detail ->
+            val latest = timelineItems.find { it.id == detail.id } ?: detail
+            TimelineDetailDialog(
+                item = latest,
+                playbackState = playbackState,
+                thumbFile = viewModel.thumbFileFor(latest),
+                localImageFile = viewModel.localImageFileFor(latest),
+                onDismiss = { selectedDetailItem = null },
+                onTogglePlay = { viewModel.togglePlay(latest) },
+                onSeek = { viewModel.seekPlay(latest, it) },
+                onCopyText = { text ->
+                    val cm = context.getSystemService(ClipboardManager::class.java)
+                    cm?.setPrimaryClip(ClipData.newPlainText("UsySnap text", text))
+                    viewModel.showMessage("Copied text")
+                },
+                onScheduleFeedback = viewModel::showMessage,
+                onShare = {
+                    viewModel.buildShareIntent(latest)?.let { share ->
+                        try {
+                            context.startActivity(Intent.createChooser(share, "Share capture"))
+                        } catch (_: Exception) {}
+                    }
+                },
+                onRename = {
+                    selectedDetailItem = null
+                    itemToRename = latest
+                },
+                onDelete = {
+                    selectedDetailItem = null
+                    itemToDelete = latest
+                },
+            )
+        }
 
-                AppTab.SETTINGS -> SettingsScreen(
-                    settings = settings,
-                    capabilities = hardwareCapabilities,
-                    setupStatus = setupStatus,
-                    gemmaModelInfo = gemmaModelInfo,
-                    embeddingModelInfo = embeddingModelInfo,
-                    modelImportState = modelImportState,
-                    backupTransferState = backupTransferState,
-                    availableModelFiles = availableModelFiles,
-                    modelsDirectoryHint = viewModel.modelsDirectoryHint(),
-                    onPickModelFile = onPickModelFile,
-                    onSelectScannedModel = viewModel::selectScannedModel,
-                    onClearModel = viewModel::clearModel,
-                    onScanModels = viewModel::scanModelsDirectory,
-                    onSelectGemmaBackend = viewModel::setGemmaBackend,
-                    onSelectEmbeddingBackend = viewModel::setEmbeddingBackend,
-                    onChangeTranscriptionLanguage = viewModel::setTranscriptionLanguage,
-                    onToggleDeleteOriginalAfterImport = viewModel::setDeleteOriginalModelAfterImport,
-                    onPurgeAiIndex = viewModel::purgeAiIndexManually,
-                    onToggleIndexingReminder = viewModel::setIndexingReminderEnabled,
-                    onSelectReminderInterval = viewModel::setIndexingReminderIntervalHours,
-                    onSelectReminderWindow = viewModel::setIndexingReminderWindow,
-                    onExportBackup = onExportBackup,
-                    onImportBackup = onImportBackup,
-                    onSelectAudioSource = viewModel::setAudioSource,
-                    onSelectSampleRate = viewModel::setSampleRate,
-                    onSelectEncoding = viewModel::setEncoding,
-                    onSelectChannelMode = viewModel::setChannelMode,
-                    onSelectInputDevice = viewModel::setPreferredInputDevice,
-                    onChangeHoldThreshold = viewModel::setHoldThresholdMs,
-                    onChangeMultiPressWindow = viewModel::setMultiPressWindowMs,
-                    onToggleHaptics = viewModel::setHapticsEnabled,
-                    onToggleRecordingPopup = viewModel::setRecordingPopupEnabled,
-                    onChangePopupOffset = viewModel::setPopupVerticalOffsetDp,
-                    onPreviewPopup = viewModel::previewRecordingPopup,
-                    onToggleAlsoSaveTimelineScreenshotsToGallery = viewModel::setAlsoSaveTimelineScreenshotsToGallery,
-                    onRefreshDevices = viewModel::refreshSystemState,
-                    onCopyFeedback = viewModel::showMessage,
-                )
-            }
+        itemToRename?.let { target ->
+            RenameTimelineItemDialog(
+                item = target,
+                onDismiss = { itemToRename = null },
+                onConfirm = { newTitle ->
+                    viewModel.renameItem(target, newTitle)
+                    itemToRename = null
+                },
+            )
+        }
+
+        itemToDelete?.let { target ->
+            DeleteTimelineItemDialog(
+                item = target,
+                onDismiss = { itemToDelete = null },
+                onRemoveFromTimeline = {
+                    viewModel.removeItemFromTimeline(target)
+                    itemToDelete = null
+                },
+                onMoveToTrash = {
+                    onRequestTrashScreenshots(listOf(target))
+                    itemToDelete = null
+                },
+            )
         }
     }
 }

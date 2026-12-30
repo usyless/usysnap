@@ -61,6 +61,7 @@ class MindSpaceCoordinator(
         .stateIn(scope, SharingStarted.Eagerly, AppSettings())
 
     val timelineItems: StateFlow<List<TimelineItem>> = timelineRepository.items
+    val hasLoadedTimeline: StateFlow<Boolean> = timelineRepository.hasLoaded
     val suggestions: StateFlow<List<TimelineSuggestion>> = timelineRepository.suggestions
     val hiddenSuggestions: StateFlow<List<TimelineSuggestion>> = timelineRepository.hiddenSuggestions
     val savedChats: StateFlow<List<SavedChat>> = timelineRepository.savedChats

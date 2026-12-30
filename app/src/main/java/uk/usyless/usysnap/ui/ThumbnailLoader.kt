@@ -24,6 +24,36 @@ object ThumbnailLoader {
             (value.allocationByteCount / 1024).coerceAtLeast(1)
     }
 
+    fun getCachedThumbnail(
+        cacheKey: String,
+        maxEdgePx: Int = 540,
+    ): ImageBitmap? = cache.get("$cacheKey@$maxEdgePx")?.asImageBitmap()
+
+    /**
+     * Synchronous O(1) lookup for the sharpest cached bitmap available for [cacheKey] so
+     * Compose can paint frame 1 immediately without a placeholder flash while a higher-res
+     * decode finishes off the main thread.
+     */
+    fun getCachedBest(
+        cacheKey: String,
+        preferredMaxEdgePx: Int = 1800,
+    ): ImageBitmap? {
+        cache.get("$cacheKey@$preferredMaxEdgePx")?.let { return it.asImageBitmap() }
+        if (preferredMaxEdgePx != 1800) {
+            cache.get("$cacheKey@1800")?.let { return it.asImageBitmap() }
+        }
+        if (preferredMaxEdgePx != 720) {
+            cache.get("$cacheKey@720")?.let { return it.asImageBitmap() }
+        }
+        if (preferredMaxEdgePx != 540) {
+            cache.get("$cacheKey@540")?.let { return it.asImageBitmap() }
+        }
+        if (preferredMaxEdgePx != 480) {
+            cache.get("$cacheKey@480")?.let { return it.asImageBitmap() }
+        }
+        return null
+    }
+
     suspend fun loadThumbnail(
         context: Context,
         cacheKey: String,
@@ -43,30 +73,46 @@ object ThumbnailLoader {
 
     suspend fun loadFullImage(
         context: Context,
+        cacheKey: String? = null,
         localImageFile: File? = null,
         mediaUri: String?,
         fallbackThumbFile: File?,
         maxEdgePx: Int = 1800,
-    ): ImageBitmap? = withContext(Dispatchers.IO) {
-        if (localImageFile != null && localImageFile.exists()) {
-            decodeScaled(
+    ): ImageBitmap? {
+        val fullKey = cacheKey?.let { "$it@$maxEdgePx" }
+        if (fullKey != null) {
+            cache.get(fullKey)?.let { return it.asImageBitmap() }
+        }
+
+        return withContext(Dispatchers.IO) {
+            val bitmap = (
+                if (localImageFile != null && localImageFile.exists()) {
+                    decodeScaled(
+                        context = context,
+                        thumbFile = localImageFile,
+                        mediaUri = null,
+                        maxEdgePx = maxEdgePx,
+                    )
+                } else {
+                    null
+                }
+                ) ?: decodeScaled(
                 context = context,
-                thumbFile = localImageFile,
+                thumbFile = null,
+                mediaUri = mediaUri,
+                maxEdgePx = maxEdgePx,
+            ) ?: decodeScaled(
+                context = context,
+                thumbFile = fallbackThumbFile,
                 mediaUri = null,
                 maxEdgePx = maxEdgePx,
-            )?.asImageBitmap()?.let { return@withContext it }
+            ) ?: return@withContext null
+
+            if (fullKey != null) {
+                cache.put(fullKey, bitmap)
+            }
+            bitmap.asImageBitmap()
         }
-        decodeScaled(
-            context = context,
-            thumbFile = null,
-            mediaUri = mediaUri,
-            maxEdgePx = maxEdgePx,
-        )?.asImageBitmap() ?: decodeScaled(
-            context = context,
-            thumbFile = fallbackThumbFile,
-            mediaUri = null,
-            maxEdgePx = maxEdgePx,
-        )?.asImageBitmap()
     }
 
     fun evict(cacheKey: String) {

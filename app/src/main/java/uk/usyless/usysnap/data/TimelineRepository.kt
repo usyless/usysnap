@@ -37,6 +37,9 @@ class TimelineRepository(
     private val _items = MutableStateFlow<List<TimelineItem>>(emptyList())
     val items: StateFlow<List<TimelineItem>> = _items.asStateFlow()
 
+    private val _hasLoaded = MutableStateFlow(false)
+    val hasLoaded: StateFlow<Boolean> = _hasLoaded.asStateFlow()
+
     private val _suggestions = MutableStateFlow<List<TimelineSuggestion>>(emptyList())
     val suggestions: StateFlow<List<TimelineSuggestion>> = _suggestions.asStateFlow()
 
@@ -70,6 +73,7 @@ class TimelineRepository(
                 _suggestions.value = database.getActiveSuggestions()
                 _hiddenSuggestions.value = database.getHiddenSuggestions()
                 _savedChats.value = database.getAllSavedChats()
+                _hasLoaded.value = true
                 return@withLock
             }
 
@@ -122,6 +126,7 @@ class TimelineRepository(
             _suggestions.value = database.getActiveSuggestions()
             _hiddenSuggestions.value = database.getHiddenSuggestions()
             _savedChats.value = database.getAllSavedChats()
+            _hasLoaded.value = true
         }
     }
 

@@ -144,57 +144,59 @@ class InsightsActivity : ComponentActivity() {
                     }
                 }
 
-                Scaffold(
-                    modifier = Modifier.fillMaxSize(),
-                    contentWindowInsets = WindowInsets(0, 0, 0, 0),
-                    snackbarHost = { SnackbarHost(snackbarHostState) },
-                ) { innerPadding ->
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .padding(innerPadding),
-                    ) {
-                        InsightsScreenContent(
-                            suggestions = suggestions,
-                            hiddenCount = hiddenSuggestions.size,
-                            itemsById = itemsById,
-                            hasGemma = hasGemma,
-                            hasIndexedItems = hasIndexedItems,
-                            indexingState = indexingState,
-                            isSearching = searchState.isSearching,
-                            onBack = { finish() },
-                            onRefreshInsights = { coordinator.toggleIndexingOrInsights(forceSuggestionsRefresh = true) },
-                            onStopIndexing = { coordinator.toggleIndexingOrInsights(forceSuggestionsRefresh = false) },
-                            onOpenHiddenInsights = {
-                                startActivity(Intent(this@InsightsActivity, HiddenInsightsActivity::class.java))
-                            },
-                            onHideSuggestion = coordinator::dismissSuggestion,
-                            onOpenSourceItem = { selectedDetailItem = it },
-                            onScheduleFeedback = coordinator::showMessage,
-                        )
+                Box(modifier = Modifier.fillMaxSize()) {
+                    Scaffold(
+                        modifier = Modifier.fillMaxSize(),
+                        contentWindowInsets = WindowInsets(0, 0, 0, 0),
+                        snackbarHost = { SnackbarHost(snackbarHostState) },
+                    ) { innerPadding ->
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(innerPadding),
+                        ) {
+                            InsightsScreenContent(
+                                suggestions = suggestions,
+                                hiddenCount = hiddenSuggestions.size,
+                                itemsById = itemsById,
+                                hasGemma = hasGemma,
+                                hasIndexedItems = hasIndexedItems,
+                                indexingState = indexingState,
+                                isSearching = searchState.isSearching,
+                                onBack = { finish() },
+                                onRefreshInsights = { coordinator.toggleIndexingOrInsights(forceSuggestionsRefresh = true) },
+                                onStopIndexing = { coordinator.toggleIndexingOrInsights(forceSuggestionsRefresh = false) },
+                                onOpenHiddenInsights = {
+                                    startActivity(Intent(this@InsightsActivity, HiddenInsightsActivity::class.java))
+                                },
+                                onHideSuggestion = coordinator::dismissSuggestion,
+                                onOpenSourceItem = { selectedDetailItem = it },
+                                onScheduleFeedback = coordinator::showMessage,
+                            )
+                        }
                     }
-                }
 
-                InsightSourceDialogsHost(
-                    timelineItems = timelineItems,
-                    playbackState = playbackState,
-                    coordinator = coordinator,
-                    selectedDetailItem = selectedDetailItem,
-                    itemToRename = itemToRename,
-                    itemToDelete = itemToDelete,
-                    onDismissDetail = { selectedDetailItem = null },
-                    onStartRename = {
-                        selectedDetailItem = null
-                        itemToRename = it
-                    },
-                    onDismissRename = { itemToRename = null },
-                    onStartDelete = {
-                        selectedDetailItem = null
-                        itemToDelete = it
-                    },
-                    onDismissDelete = { itemToDelete = null },
-                    onLaunchTrashRequest = { request -> trashScreenshotLauncher.launch(request) },
-                )
+                    InsightSourceDialogsHost(
+                        timelineItems = timelineItems,
+                        playbackState = playbackState,
+                        coordinator = coordinator,
+                        selectedDetailItem = selectedDetailItem,
+                        itemToRename = itemToRename,
+                        itemToDelete = itemToDelete,
+                        onDismissDetail = { selectedDetailItem = null },
+                        onStartRename = {
+                            selectedDetailItem = null
+                            itemToRename = it
+                        },
+                        onDismissRename = { itemToRename = null },
+                        onStartDelete = {
+                            selectedDetailItem = null
+                            itemToDelete = it
+                        },
+                        onDismissDelete = { itemToDelete = null },
+                        onLaunchTrashRequest = { request -> trashScreenshotLauncher.launch(request) },
+                    )
+                }
             }
         }
     }

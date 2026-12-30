@@ -6,6 +6,7 @@ import android.net.Uri
 import androidx.activity.result.IntentSenderRequest
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -13,6 +14,9 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import uk.usyless.usysnap.UsySnapApp
@@ -83,6 +87,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val listenerStatus: StateFlow<ListenerStatus> = SnapKeyListenerService.statusFlow
     val recordingState: StateFlow<LiveRecordingState> = container.audioRecorder.state
     val timelineItems: StateFlow<List<TimelineItem>> = coordinator.timelineItems
+    val hasLoadedTimeline: StateFlow<Boolean> = coordinator.hasLoadedTimeline
     val suggestions: StateFlow<List<TimelineSuggestion>> = coordinator.suggestions
     val hiddenSuggestions: StateFlow<List<TimelineSuggestion>> = coordinator.hiddenSuggestions
     val savedChats: StateFlow<List<SavedChat>> = coordinator.savedChats
@@ -94,6 +99,72 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val activeChat: StateFlow<ActiveChatSession?> = coordinator.activeChat
     val messages: SharedFlow<String> = coordinator.messages
     val openChatEvents: SharedFlow<Unit> = coordinator.openChatEvents
+
+    private val _timelineFilter = MutableStateFlow(TimelineFilter.ALL)
+    val timelineFilter: StateFlow<TimelineFilter> = _timelineFilter.asStateFlow()
+
+    private val _galleryGridMode = MutableStateFlow(false)
+    val galleryGridMode: StateFlow<Boolean> = _galleryGridMode.asStateFlow()
+
+    private data class TimelineDisplayQuery(
+        val items: List<TimelineItem>,
+        val filter: TimelineFilter,
+        val galleryGridMode: Boolean,
+        val isTextFilterActive: Boolean,
+        val textFilterMatchIds: Set<String>?,
+        val settingsForUnindexed: AppSettings?,
+    )
+
+    val timelineDisplayState: StateFlow<TimelineDisplayState> = combine(
+        timelineItems,
+        settings,
+        searchState,
+        _timelineFilter,
+        _galleryGridMode,
+    ) { items, currentSettings, currentSearch, filter, gridMode ->
+        val textFilterActive = currentSearch.modePreference == SearchModePreference.TEXT_ONLY &&
+            currentSearch.query.isNotBlank()
+        TimelineDisplayQuery(
+            items = items,
+            filter = filter,
+            galleryGridMode = gridMode,
+            isTextFilterActive = textFilterActive,
+            textFilterMatchIds = if (textFilterActive) currentSearch.textFilterMatchIds else null,
+            settingsForUnindexed = if (filter == TimelineFilter.UNINDEXED) currentSettings else null,
+        )
+    }
+        .distinctUntilChanged()
+        .map { query ->
+            buildTimelineDisplayState(
+                items = query.items,
+                filter = query.filter,
+                galleryGridMode = query.galleryGridMode,
+                isTextFilterActive = query.isTextFilterActive,
+                textFilterMatchIds = query.textFilterMatchIds,
+                settings = query.settingsForUnindexed,
+            )
+        }
+        .flowOn(Dispatchers.Default)
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.Eagerly,
+            initialValue = buildTimelineDisplayState(
+                items = timelineItems.value,
+                filter = _timelineFilter.value,
+                galleryGridMode = _galleryGridMode.value,
+                isTextFilterActive = false,
+                textFilterMatchIds = null,
+                settings = null,
+            ),
+        )
+
+    fun setTimelineFilter(filter: TimelineFilter) {
+        _timelineFilter.value = filter
+    }
+
+    fun toggleGalleryGridMode() {
+        _galleryGridMode.value = !_galleryGridMode.value
+    }
 
     private val refreshTick = MutableStateFlow(0)
 

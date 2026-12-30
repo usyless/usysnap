@@ -1,7 +1,5 @@
 package uk.usyless.usysnap.ui.screens
 
-import android.content.ClipData
-import android.content.ClipboardManager
 import android.content.Intent
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
@@ -11,6 +9,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -25,6 +24,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
@@ -63,9 +63,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -73,7 +71,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -85,10 +82,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
 import uk.usyless.usysnap.R
 import uk.usyless.usysnap.ai.IndexingPhase
 import uk.usyless.usysnap.ai.IndexingState
@@ -106,72 +99,30 @@ import uk.usyless.usysnap.data.TimelineItem
 import uk.usyless.usysnap.data.TimelineItemType
 import uk.usyless.usysnap.data.TimelineSuggestion
 import uk.usyless.usysnap.data.countUnindexedItems
-import uk.usyless.usysnap.data.isItemUnindexed
 import uk.usyless.usysnap.system.DateTimeHintParser
 import uk.usyless.usysnap.system.ScheduleIntentHelper
 import uk.usyless.usysnap.ui.SearchUiState
 import uk.usyless.usysnap.ui.ThumbnailLoader
+import uk.usyless.usysnap.ui.TimelineDisplayRow
+import uk.usyless.usysnap.ui.TimelineDisplayState
+import uk.usyless.usysnap.ui.TimelineFilter
 import uk.usyless.usysnap.ui.components.TimelineFastScrollbar
 import java.io.File
 import java.time.Instant
-import java.time.LocalDate
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 
-private enum class TimelineFilter(val label: String) {
-    ALL("All"),
-    VOICE("Voice"),
-    SCREENSHOTS("Screenshots"),
-    PHOTOS("Photos"),
-    NOTES("Notes"),
-    UNINDEXED("Unindexed"),
-}
-
-private sealed class TimelineDisplayRow {
-    abstract val key: String
-    abstract val scrollDateLabel: String
-    abstract val contentType: String
-
-    data class DayHeader(
-        val label: String,
-        override val scrollDateLabel: String,
-    ) : TimelineDisplayRow() {
-        override val key: String = "day_$label"
-        override val contentType: String = "day_header"
-    }
-
-    data class SingleEntry(
-        val item: TimelineItem,
-        override val scrollDateLabel: String,
-    ) : TimelineDisplayRow() {
-        override val key: String = item.id
-        override val contentType: String = when (item.type) {
-            TimelineItemType.VOICE_NOTE -> "voice_card"
-            TimelineItemType.TEXT_NOTE -> "note_card"
-            TimelineItemType.SCREENSHOT, TimelineItemType.PHOTO -> "visual_card"
-        }
-    }
-
-    data class GridPair(
-        val items: List<TimelineItem>,
-        override val scrollDateLabel: String,
-    ) : TimelineDisplayRow() {
-        override val key: String = "grid_${items.first().id}"
-        override val contentType: String = "grid_pair"
-    }
-}
-
 private val TIME_ONLY_FORMAT: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm")
 internal val TIMELINE_FULL_DATE_FORMAT: DateTimeFormatter = DateTimeFormatter.ofPattern("EEE, MMM d · HH:mm")
-private val SECTION_DATE_FORMAT: DateTimeFormatter = DateTimeFormatter.ofPattern("EEEE, MMM d")
-private val SECTION_DATE_YEAR_FORMAT: DateTimeFormatter = DateTimeFormatter.ofPattern("EEEE, MMM d, yyyy")
-private val SCROLL_DATE_FORMAT: DateTimeFormatter = DateTimeFormatter.ofPattern("MMM d")
-private val SCROLL_DATE_YEAR_FORMAT: DateTimeFormatter = DateTimeFormatter.ofPattern("MMM d, yyyy")
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun TimelineScreen(
     items: List<TimelineItem>,
+    hasLoadedTimeline: Boolean,
+    displayState: TimelineDisplayState,
+    activeFilter: TimelineFilter,
+    galleryGridMode: Boolean,
     suggestions: List<TimelineSuggestion>,
     hiddenSuggestionsCount: Int,
     settings: AppSettings,
@@ -182,7 +133,8 @@ fun TimelineScreen(
     searchState: SearchUiState,
     savedChatsCount: Int,
     thumbFileFor: (TimelineItem) -> File?,
-    localImageFileFor: (TimelineItem) -> File?,
+    onSelectFilter: (TimelineFilter) -> Unit,
+    onToggleGalleryGridMode: () -> Unit,
     onPickGalleryPhotos: () -> Unit,
     onAddTextNote: (String?, String) -> Unit,
     onUpdateSearchQuery: (String) -> Unit,
@@ -196,25 +148,20 @@ fun TimelineScreen(
     onToggleIndexing: (Boolean) -> Unit,
     onTogglePlay: (TimelineItem) -> Unit,
     onSeek: (TimelineItem, Float) -> Unit,
-    onRename: (TimelineItem, String) -> Unit,
-    onRemoveFromTimeline: (TimelineItem) -> Unit,
+    onOpenDetail: (TimelineItem) -> Unit,
+    onRequestRename: (TimelineItem) -> Unit,
+    onRequestDelete: (TimelineItem) -> Unit,
     onRemoveMultipleFromTimeline: (List<TimelineItem>) -> Unit,
     onMoveScreenshotsToTrash: (List<TimelineItem>) -> Unit,
     onBuildShareIntent: (TimelineItem) -> Intent?,
     onBuildMultiShareIntent: (List<TimelineItem>) -> Intent?,
     onOpenModelSettings: () -> Unit,
-    onCopyFeedback: (String) -> Unit,
 ) {
     val context = LocalContext.current
     val focusManager = LocalFocusManager.current
     val haptics = LocalHapticFeedback.current
     val listState = rememberLazyListState()
 
-    var activeFilter by rememberSaveable { mutableStateOf(TimelineFilter.ALL) }
-    var galleryGridMode by rememberSaveable { mutableStateOf(false) }
-    var itemToRename by remember { mutableStateOf<TimelineItem?>(null) }
-    var itemToDelete by remember { mutableStateOf<TimelineItem?>(null) }
-    var selectedDetailItem by remember { mutableStateOf<TimelineItem?>(null) }
     var selectedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     var showBatchDeleteDialog by remember { mutableStateOf(false) }
     var showWriteNoteDialog by remember { mutableStateOf(false) }
@@ -264,85 +211,9 @@ fun TimelineScreen(
         searchResult.structuredAnswer == null &&
         searchState.query.isNotBlank()
 
-    // Compute filtered timeline + flat display rows OFF the main thread so 1,000+ entries stay smooth
-    val filteredTimeline by produceState(
-        initialValue = emptyList<TimelineItem>(),
-        items,
-        activeFilter,
-        isTextFilterActive,
-        searchState.textFilterMatchIds,
-    ) {
-        value = withContext(Dispatchers.Default) {
-            val base = if (isTextFilterActive) {
-                val allowed = searchState.textFilterMatchIds
-                if (allowed != null) items.filter { it.id in allowed } else items
-            } else {
-                items
-            }
-            when (activeFilter) {
-                TimelineFilter.ALL -> base
-                TimelineFilter.VOICE -> base.filter { it.isVoiceNote }
-                TimelineFilter.SCREENSHOTS -> base.filter { it.isScreenshot }
-                TimelineFilter.PHOTOS -> base.filter { it.isPhoto }
-                TimelineFilter.NOTES -> base.filter { it.isTextNote }
-                TimelineFilter.UNINDEXED -> base.filter {
-                    isItemUnindexed(it, settings, modelsConfigured.first, modelsConfigured.second)
-                }
-            }
-        }
-    }
-
-    val displayRows by produceState(
-        initialValue = emptyList<TimelineDisplayRow>(),
-        filteredTimeline,
-        galleryGridMode,
-    ) {
-        value = withContext(Dispatchers.Default) {
-            if (filteredTimeline.isEmpty()) return@withContext emptyList()
-            val zone = ZoneId.systemDefault()
-            val today = LocalDate.now(zone)
-            val currentYear = today.year
-
-            val grouped = LinkedHashMap<LocalDate, MutableList<TimelineItem>>()
-            for (item in filteredTimeline) {
-                val date = Instant.ofEpochMilli(item.createdAtEpochMs).atZone(zone).toLocalDate()
-                grouped.getOrPut(date) { ArrayList() }.add(item)
-            }
-
-            val rows = ArrayList<TimelineDisplayRow>(filteredTimeline.size + grouped.size)
-            grouped.entries
-                .sortedByDescending { it.key }
-                .forEach { (date, dayItems) ->
-                    val headerLabel = when {
-                        date == today -> "Today"
-                        date == today.minusDays(1) -> "Yesterday"
-                        date.year == currentYear -> SECTION_DATE_FORMAT.format(date)
-                        else -> SECTION_DATE_YEAR_FORMAT.format(date)
-                    }
-                    val scrollLabel = when {
-                        date == today -> "Today"
-                        date == today.minusDays(1) -> "Yesterday"
-                        date.year == currentYear -> SCROLL_DATE_FORMAT.format(date)
-                        else -> SCROLL_DATE_YEAR_FORMAT.format(date)
-                    }
-                    rows.add(TimelineDisplayRow.DayHeader(headerLabel, scrollLabel))
-                    if (galleryGridMode) {
-                        dayItems.chunked(2).forEach { pair ->
-                            rows.add(TimelineDisplayRow.GridPair(pair, scrollLabel))
-                        }
-                    } else {
-                        dayItems.forEach { entry ->
-                            rows.add(TimelineDisplayRow.SingleEntry(entry, scrollLabel))
-                        }
-                    }
-                }
-            rows
-        }
-    }
-
-    val rowDateLabels = remember(displayRows) {
-        displayRows.map { it.scrollDateLabel }
-    }
+    val filteredTimeline = displayState.filteredItems
+    val displayRows = displayState.displayRows
+    val rowDateLabels = displayState.rowDateLabels
 
     // Calculate the exact LazyColumn index where timeline rows begin (for accurate date scrollbar mapping)
     val showSuggestionsStrip = !isShowingAiSearchResults && !isTextFilterActive && suggestions.isNotEmpty()
@@ -728,7 +599,7 @@ fun TimelineScreen(
                             onTogglePlay = { onTogglePlay(hit.item) },
                             onSeek = { onSeek(hit.item, it) },
                             onClick = {
-                                if (isSelectionMode) toggleSelection(hit.item.id) else selectedDetailItem = hit.item
+                                if (isSelectionMode) toggleSelection(hit.item.id) else onOpenDetail(hit.item)
                             },
                             onLongClick = { startSelection(hit.item.id) },
                             onShare = {
@@ -736,8 +607,8 @@ fun TimelineScreen(
                                     try { context.startActivity(Intent.createChooser(share, "Share capture")) } catch (_: Exception) {}
                                 }
                             },
-                            onRename = { itemToRename = hit.item },
-                            onDelete = { itemToDelete = hit.item },
+                            onRename = { onRequestRename(hit.item) },
+                            onDelete = { onRequestDelete(hit.item) },
                         )
                     }
                 }
@@ -791,12 +662,12 @@ fun TimelineScreen(
                             items(TimelineFilter.entries, key = { it.name }) { filter ->
                                 FilterChip(
                                     selected = activeFilter == filter,
-                                    onClick = { activeFilter = filter },
+                                    onClick = { onSelectFilter(filter) },
                                     label = { Text(filter.label) },
                                 )
                             }
                         }
-                        IconButton(onClick = { galleryGridMode = !galleryGridMode }) {
+                        IconButton(onClick = onToggleGalleryGridMode) {
                             Icon(
                                 painter = painterResource(
                                     if (galleryGridMode) R.drawable.ic_timeline else R.drawable.ic_grid,
@@ -808,52 +679,54 @@ fun TimelineScreen(
                 }
 
                 if (displayRows.isEmpty()) {
-                    item(key = "empty_timeline", contentType = "empty") {
-                        Card(
-                            shape = RoundedCornerShape(28.dp),
-                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(top = 8.dp),
-                        ) {
-                            Column(
+                    if (hasLoadedTimeline || items.isNotEmpty() || isTextFilterActive) {
+                        item(key = "empty_timeline", contentType = "empty") {
+                            Card(
+                                shape = RoundedCornerShape(28.dp),
+                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(28.dp),
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                                    .padding(top = 8.dp),
                             ) {
-                                Icon(
-                                    painter = painterResource(
-                                        if (isTextFilterActive) R.drawable.ic_search else R.drawable.ic_sparkle,
-                                    ),
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.size(42.dp),
-                                )
-                                Text(
-                                    text = when {
-                                        isTextFilterActive -> "No text matches found"
-                                        items.isEmpty() -> "Your Mind Timeline is empty"
-                                        else -> "No entries in this filter"
-                                    },
-                                    style = MaterialTheme.typography.titleLarge,
-                                    fontWeight = FontWeight.SemiBold,
-                                )
-                                Text(
-                                    text = when {
-                                        isTextFilterActive ->
-                                            "No titles, transcripts, OCR text, or tags matched \"${searchState.query.trim()}\"."
-                                        items.isEmpty() ->
-                                            "Use the Snap Key to capture screenshots or voice notes, or add one above."
-                                        else -> "Switch filters above to see your other captures."
-                                    },
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                                if (!hasAnyModel && items.isEmpty()) {
-                                    FilledTonalButton(onClick = onOpenModelSettings) {
-                                        Text("Set Up AI Models")
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(28.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    Icon(
+                                        painter = painterResource(
+                                            if (isTextFilterActive) R.drawable.ic_search else R.drawable.ic_sparkle,
+                                        ),
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(42.dp),
+                                    )
+                                    Text(
+                                        text = when {
+                                            isTextFilterActive -> "No text matches found"
+                                            items.isEmpty() -> "Your Mind Timeline is empty"
+                                            else -> "No entries in this filter"
+                                        },
+                                        style = MaterialTheme.typography.titleLarge,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                    Text(
+                                        text = when {
+                                            isTextFilterActive ->
+                                                "No titles, transcripts, OCR text, or tags matched \"${searchState.query.trim()}\"."
+                                            items.isEmpty() ->
+                                                "Use the Snap Key to capture screenshots or voice notes, or add one above."
+                                            else -> "Switch filters above to see your other captures."
+                                        },
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                    if (!hasAnyModel && items.isEmpty()) {
+                                        FilledTonalButton(onClick = onOpenModelSettings) {
+                                            Text("Set Up AI Models")
+                                        }
                                     }
                                 }
                             }
@@ -889,7 +762,7 @@ fun TimelineScreen(
                                             isSelected = entry.id in selectedIds,
                                             modifier = Modifier.weight(1f),
                                             onClick = {
-                                                if (isSelectionMode) toggleSelection(entry.id) else selectedDetailItem = entry
+                                                if (isSelectionMode) toggleSelection(entry.id) else onOpenDetail(entry)
                                             },
                                             onLongClick = { startSelection(entry.id) },
                                             onTogglePlay = { onTogglePlay(entry) },
@@ -914,7 +787,7 @@ fun TimelineScreen(
                                     onTogglePlay = { onTogglePlay(entry) },
                                     onSeek = { onSeek(entry, it) },
                                     onClick = {
-                                        if (isSelectionMode) toggleSelection(entry.id) else selectedDetailItem = entry
+                                        if (isSelectionMode) toggleSelection(entry.id) else onOpenDetail(entry)
                                     },
                                     onLongClick = { startSelection(entry.id) },
                                     onShare = {
@@ -922,8 +795,8 @@ fun TimelineScreen(
                                             try { context.startActivity(Intent.createChooser(share, "Share capture")) } catch (_: Exception) {}
                                         }
                                     },
-                                    onRename = { itemToRename = entry },
-                                    onDelete = { itemToDelete = entry },
+                                    onRename = { onRequestRename(entry) },
+                                    onDelete = { onRequestDelete(entry) },
                                 )
                             }
                         }
@@ -985,114 +858,6 @@ fun TimelineScreen(
                 TextButton(onClick = { showWriteNoteDialog = false }) { Text("Cancel") }
             },
         )
-    }
-
-    // Rename dialog
-    itemToRename?.let { target ->
-        var text by remember(target.id) { mutableStateOf(target.title) }
-        AlertDialog(
-            onDismissRequest = { itemToRename = null },
-            title = { Text("Rename entry") },
-            text = {
-                OutlinedTextField(
-                    value = text,
-                    onValueChange = { text = it },
-                    singleLine = true,
-                    label = { Text("Title") },
-                )
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        onRename(target, text)
-                        itemToRename = null
-                    },
-                ) { Text("Save") }
-            },
-            dismissButton = {
-                TextButton(onClick = { itemToRename = null }) { Text("Cancel") }
-            },
-        )
-    }
-
-    // Delete / Remove dialog (Gallery-backed screenshots get BOTH "Remove from timeline" AND "Move to Recycling Bin")
-    itemToDelete?.let { target ->
-        if (target.hasExternalMediaUri) {
-            AlertDialog(
-                onDismissRequest = { itemToDelete = null },
-                title = { Text("Remove screenshot?") },
-                text = {
-                    Text("You can remove \"${target.title}\" from UsySnap's timeline while keeping the original image in Gallery, or move the actual screenshot file to the system Recycling Bin.")
-                },
-                confirmButton = {
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        FilledTonalButton(
-                            onClick = {
-                                onRemoveFromTimeline(target)
-                                itemToDelete = null
-                            },
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Text("Remove from Timeline (Keep File)")
-                        }
-                        Button(
-                            onClick = {
-                                onMoveScreenshotsToTrash(listOf(target))
-                                itemToDelete = null
-                            },
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = MaterialTheme.colorScheme.error,
-                                contentColor = MaterialTheme.colorScheme.onError,
-                            ),
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Text("Move File to Recycling Bin")
-                        }
-                    }
-                },
-                dismissButton = {
-                    TextButton(onClick = { itemToDelete = null }) { Text("Cancel") }
-                },
-            )
-        } else {
-            val deleteTitle = when {
-                target.isScreenshot -> "Delete screenshot?"
-                target.isPhoto -> "Remove imported photo?"
-                target.isTextNote -> "Delete text note?"
-                else -> "Delete voice note?"
-            }
-            val deleteBody = when {
-                target.isScreenshot ->
-                    "This permanently deletes \"${target.title}\" (${formatTimelineFileSize(target.fileSizeBytes)}) and its AI summary & embeddings from UsySnap."
-                target.isPhoto ->
-                    "This removes \"${target.title}\" and its AI index from UsySnap. Your original photo in Gallery is untouched."
-                target.isTextNote ->
-                    "This permanently deletes \"${target.title}\" and its AI summary & embeddings."
-                else ->
-                    "This permanently deletes \"${target.title}\" (${formatTimelineFileSize(target.fileSizeBytes)}) and its transcript & embeddings."
-            }
-            AlertDialog(
-                onDismissRequest = { itemToDelete = null },
-                title = { Text(deleteTitle) },
-                text = { Text(deleteBody) },
-                confirmButton = {
-                    TextButton(
-                        onClick = {
-                            onRemoveFromTimeline(target)
-                            itemToDelete = null
-                        },
-                    ) {
-                        Text(
-                            text = if (target.isPhoto) "Remove" else "Delete",
-                            color = MaterialTheme.colorScheme.error,
-                        )
-                    }
-                },
-                dismissButton = {
-                    TextButton(onClick = { itemToDelete = null }) { Text("Cancel") }
-                },
-            )
-        }
     }
 
     // Batch Delete / Remove Dialog for Multi-Selection
@@ -1163,36 +928,104 @@ fun TimelineScreen(
             },
         )
     }
+}
 
-    // Full Detail / Screenshot Lightbox Dialog
-    selectedDetailItem?.let { detail ->
-        val latest = items.find { it.id == detail.id } ?: detail
-        TimelineDetailDialog(
-            item = latest,
-            playbackState = playbackState,
-            thumbFile = thumbFileFor(latest),
-            localImageFile = localImageFileFor(latest),
-            onDismiss = { selectedDetailItem = null },
-            onTogglePlay = { onTogglePlay(latest) },
-            onSeek = { onSeek(latest, it) },
-            onCopyText = { text ->
-                val cm = context.getSystemService(ClipboardManager::class.java)
-                cm?.setPrimaryClip(ClipData.newPlainText("UsySnap text", text))
-                onCopyFeedback("Copied text")
+@Composable
+internal fun RenameTimelineItemDialog(
+    item: TimelineItem,
+    onDismiss: () -> Unit,
+    onConfirm: (String) -> Unit,
+) {
+    var text by remember(item.id) { mutableStateOf(item.title) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Rename entry") },
+        text = {
+            OutlinedTextField(
+                value = text,
+                onValueChange = { text = it },
+                singleLine = true,
+                label = { Text("Title") },
+            )
+        },
+        confirmButton = {
+            TextButton(onClick = { onConfirm(text) }) { Text("Save") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        },
+    )
+}
+
+@Composable
+internal fun DeleteTimelineItemDialog(
+    item: TimelineItem,
+    onDismiss: () -> Unit,
+    onRemoveFromTimeline: () -> Unit,
+    onMoveToTrash: () -> Unit,
+) {
+    if (item.hasExternalMediaUri) {
+        AlertDialog(
+            onDismissRequest = onDismiss,
+            title = { Text("Remove screenshot?") },
+            text = {
+                Text("You can remove \"${item.title}\" from UsySnap's timeline while keeping the original image in Gallery, or move the actual screenshot file to the system Recycling Bin.")
             },
-            onScheduleFeedback = onCopyFeedback,
-            onShare = {
-                onBuildShareIntent(latest)?.let { share ->
-                    try { context.startActivity(Intent.createChooser(share, "Share capture")) } catch (_: Exception) {}
+            confirmButton = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    FilledTonalButton(
+                        onClick = onRemoveFromTimeline,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("Remove from Timeline (Keep File)")
+                    }
+                    Button(
+                        onClick = onMoveToTrash,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = MaterialTheme.colorScheme.error,
+                            contentColor = MaterialTheme.colorScheme.onError,
+                        ),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("Move File to Recycling Bin")
+                    }
                 }
             },
-            onRename = {
-                selectedDetailItem = null
-                itemToRename = latest
+            dismissButton = {
+                TextButton(onClick = onDismiss) { Text("Cancel") }
             },
-            onDelete = {
-                selectedDetailItem = null
-                itemToDelete = latest
+        )
+    } else {
+        val deleteTitle = when {
+            item.isScreenshot -> "Delete screenshot?"
+            item.isPhoto -> "Remove imported photo?"
+            item.isTextNote -> "Delete text note?"
+            else -> "Delete voice note?"
+        }
+        val deleteBody = when {
+            item.isScreenshot ->
+                "This permanently deletes \"${item.title}\" (${formatTimelineFileSize(item.fileSizeBytes)}) and its AI summary & embeddings from UsySnap."
+            item.isPhoto ->
+                "This removes \"${item.title}\" and its AI index from UsySnap. Your original photo in Gallery is untouched."
+            item.isTextNote ->
+                "This permanently deletes \"${item.title}\" and its AI summary & embeddings."
+            else ->
+                "This permanently deletes \"${item.title}\" (${formatTimelineFileSize(item.fileSizeBytes)}) and its transcript & embeddings."
+        }
+        AlertDialog(
+            onDismissRequest = onDismiss,
+            title = { Text(deleteTitle) },
+            text = { Text(deleteBody) },
+            confirmButton = {
+                TextButton(onClick = onRemoveFromTimeline) {
+                    Text(
+                        text = if (item.isPhoto) "Remove" else "Delete",
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = onDismiss) { Text("Cancel") }
             },
         )
     }
@@ -2323,17 +2156,21 @@ private fun ScreenshotThumbnailBox(
 ) {
     val context = LocalContext.current
     var bitmap by remember(item.id, thumbFile?.path, item.mediaUri, maxEdgePx) {
-        mutableStateOf<ImageBitmap?>(null)
+        mutableStateOf(
+            ThumbnailLoader.getCachedBest(item.id, preferredMaxEdgePx = maxEdgePx),
+        )
     }
 
     LaunchedEffect(item.id, thumbFile?.path, item.mediaUri, maxEdgePx) {
-        bitmap = ThumbnailLoader.loadThumbnail(
-            context = context,
-            cacheKey = item.id,
-            thumbFile = thumbFile,
-            mediaUri = item.mediaUri,
-            maxEdgePx = maxEdgePx,
-        )
+        if (ThumbnailLoader.getCachedThumbnail(item.id, maxEdgePx) == null) {
+            ThumbnailLoader.loadThumbnail(
+                context = context,
+                cacheKey = item.id,
+                thumbFile = thumbFile,
+                mediaUri = item.mediaUri,
+                maxEdgePx = maxEdgePx,
+            )?.let { bitmap = it }
+        }
     }
 
     Box(
@@ -2376,34 +2213,63 @@ internal fun TimelineDetailDialog(
     onDelete: () -> Unit,
 ) {
     val context = LocalContext.current
-    var fullBitmap by remember(item.id) { mutableStateOf<ImageBitmap?>(null) }
+    var fullBitmap by remember(item.id, localImageFile?.path, item.mediaUri) {
+        mutableStateOf(
+            if (item.isVisualMedia) {
+                ThumbnailLoader.getCachedBest(item.id, preferredMaxEdgePx = 1800)
+            } else {
+                null
+            },
+        )
+    }
     var selectedTimeIndex by remember(item.id, item.signals.datesOrTimes) { mutableStateOf(0) }
 
     LaunchedEffect(item.id, localImageFile?.path, item.mediaUri) {
-        if (item.isVisualMedia) {
-            fullBitmap = ThumbnailLoader.loadFullImage(
+        if (item.isVisualMedia && ThumbnailLoader.getCachedThumbnail(item.id, maxEdgePx = 1800) == null) {
+            ThumbnailLoader.loadFullImage(
                 context = context,
+                cacheKey = item.id,
                 localImageFile = localImageFile,
                 mediaUri = item.mediaUri,
                 fallbackThumbFile = thumbFile,
-            )
+            )?.let { fullBitmap = it }
         }
     }
 
     val isCurrent = playbackState.noteId == item.id
     val isPlaying = isCurrent && playbackState.isPlaying
 
-    Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false),
+    BackHandler(onBack = onDismiss)
+
+    val scrimInteraction = remember { MutableInteractionSource() }
+    val cardInteraction = remember { MutableInteractionSource() }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.scrim.copy(alpha = 0.54f))
+            .clickable(
+                interactionSource = scrimInteraction,
+                indication = null,
+                onClick = onDismiss,
+            )
+            .safeDrawingPadding(),
+        contentAlignment = Alignment.Center,
     ) {
         Surface(
             shape = RoundedCornerShape(28.dp),
             color = MaterialTheme.colorScheme.surface,
+            tonalElevation = 6.dp,
+            shadowElevation = 12.dp,
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(16.dp)
-                .heightIn(max = 720.dp),
+                .heightIn(max = 720.dp)
+                .clickable(
+                    interactionSource = cardInteraction,
+                    indication = null,
+                    onClick = {},
+                ),
         ) {
             Column(
                 modifier = Modifier
@@ -2436,17 +2302,44 @@ internal fun TimelineDetailDialog(
                 }
 
                 if (item.isVisualMedia) {
-                    fullBitmap?.let { bmp ->
-                        Image(
-                            bitmap = bmp,
-                            contentDescription = item.title,
-                            contentScale = ContentScale.Fit,
+                    val bmp = fullBitmap
+                    if (bmp != null) {
+                        val aspect = (bmp.width.toFloat() / bmp.height.toFloat()).coerceIn(0.25f, 4f)
+                        Box(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .heightIn(max = 360.dp)
                                 .clip(RoundedCornerShape(18.dp))
                                 .background(MaterialTheme.colorScheme.surfaceContainerHighest),
-                        )
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Image(
+                                bitmap = bmp,
+                                contentDescription = item.title,
+                                contentScale = ContentScale.Fit,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .aspectRatio(aspect),
+                            )
+                        }
+                    } else {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(260.dp)
+                                .clip(RoundedCornerShape(18.dp))
+                                .background(MaterialTheme.colorScheme.surfaceContainerHighest),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                painter = painterResource(
+                                    if (item.isPhoto) R.drawable.ic_photo else R.drawable.ic_screenshot,
+                                ),
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(36.dp),
+                            )
+                        }
                     }
                 } else if (item.isVoiceNote) {
                     Row(
