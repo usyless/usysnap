@@ -16,12 +16,21 @@ val props = Properties().apply {
     }
 }
 
+fun signingProp(name: String): String? =
+    System.getenv(name)?.takeIf { it.isNotBlank() }
+        ?: props[name]?.toString()?.takeIf { it.isNotBlank() }
+
+val releaseStoreFile = signingProp("RELEASE_STORE_FILE")
+val releaseStorePassword = signingProp("RELEASE_STORE_PASSWORD")
+val releaseKeyAlias = signingProp("RELEASE_KEY_ALIAS")
+val releaseKeyPassword = signingProp("RELEASE_KEY_PASSWORD")
+
 val releaseSigningAvailable = listOf(
-    "RELEASE_STORE_FILE",
-    "RELEASE_STORE_PASSWORD",
-    "RELEASE_KEY_ALIAS",
-    "RELEASE_KEY_PASSWORD",
-).all { props[it]?.toString()?.isNotBlank() == true }
+    releaseStoreFile,
+    releaseStorePassword,
+    releaseKeyAlias,
+    releaseKeyPassword,
+).all { it != null }
 
 kotlin {
     compilerOptions {
@@ -57,10 +66,10 @@ android {
     signingConfigs {
         if (releaseSigningAvailable) {
             create("release") {
-                storeFile = rootProject.file(props["RELEASE_STORE_FILE"] as String)
-                storePassword = props["RELEASE_STORE_PASSWORD"] as String
-                keyAlias = props["RELEASE_KEY_ALIAS"] as String
-                keyPassword = props["RELEASE_KEY_PASSWORD"] as String
+                storeFile = rootProject.file(releaseStoreFile!!)
+                storePassword = releaseStorePassword!!
+                keyAlias = releaseKeyAlias!!
+                keyPassword = releaseKeyPassword!!
             }
         }
     }
@@ -73,10 +82,8 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
             )
-            signingConfig = if (releaseSigningAvailable) {
-                signingConfigs.getByName("release")
-            } else {
-                signingConfigs.getByName("debug")
+            if (releaseSigningAvailable) {
+                signingConfig = signingConfigs.getByName("release")
             }
         }
         debug {
@@ -134,13 +141,23 @@ dependencies {
 }
 
 val releaseDir = rootProject.file("release")
+val releaseApkInputPattern = if (releaseSigningAvailable) {
+    "*-release.apk"
+} else {
+    "*-release-unsigned.apk"
+}
+val releaseApkOutputName = if (releaseSigningAvailable) {
+    "UsySnap-v${appVersionName}-${appVersionCode}-release.apk"
+} else {
+    "UsySnap-v${appVersionName}-${appVersionCode}-release-unsigned.apk"
+}
 
 tasks.register<Copy>("collectReleaseArtifacts") {
     description = "Collects the release APK into the release/ directory."
     dependsOn("assembleRelease")
     into(releaseDir)
     from(layout.buildDirectory.dir("outputs/apk/release")) {
-        include("*.apk")
-        rename(".*\\.apk", "UsySnap-v${appVersionName}-${appVersionCode}-release.apk")
+        include(releaseApkInputPattern)
+        rename(".*\\.apk", releaseApkOutputName)
     }
 }

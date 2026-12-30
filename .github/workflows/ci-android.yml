@@ -29,27 +29,52 @@ jobs:
       - name: Install NDK
         run: sdkmanager "ndk;30.0.16248370"
 
-      - name: Decode keystore (if configured)
-        if: ${{ env.HAS_KEYSTORE == 'true' }}
+      - name: Configure release signing
+        id: signing
         env:
-          HAS_KEYSTORE: ${{ secrets.RELEASE_KEYSTORE_FILE != '' }}
           RELEASE_KEYSTORE_FILE: ${{ secrets.RELEASE_KEYSTORE_FILE }}
           RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
           RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
           RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
         run: |
-          printf '%s' "$RELEASE_KEYSTORE_FILE" | base64 --decode > release.keystore
-          {
-            printf 'RELEASE_STORE_FILE=release.keystore\n'
-            printf 'RELEASE_STORE_PASSWORD=%s\n' "$RELEASE_STORE_PASSWORD"
-            printf 'RELEASE_KEY_ALIAS=%s\n' "$RELEASE_KEY_ALIAS"
-            printf 'RELEASE_KEY_PASSWORD=%s\n' "$RELEASE_KEY_PASSWORD"
-          } > local.properties
+          missing=()
+          [ -n "$RELEASE_KEYSTORE_FILE" ] || missing+=(RELEASE_KEYSTORE_FILE)
+          [ -n "$RELEASE_STORE_PASSWORD" ] || missing+=(RELEASE_STORE_PASSWORD)
+          [ -n "$RELEASE_KEY_ALIAS" ] || missing+=(RELEASE_KEY_ALIAS)
+          [ -n "$RELEASE_KEY_PASSWORD" ] || missing+=(RELEASE_KEY_PASSWORD)
+
+          if [ "${#missing[@]}" -eq 0 ]; then
+            printf '%s' "$RELEASE_KEYSTORE_FILE" | tr -d '[:space:]' | base64 --decode > release.keystore
+            if [ ! -s release.keystore ]; then
+              echo "::error::Decoded release.keystore is empty."
+              exit 1
+            fi
+            {
+              echo "signed=true"
+              echo "artifact_name=apk-release"
+              echo "artifact_path=release/*-release.apk"
+            } >> "$GITHUB_OUTPUT"
+          elif [ "${#missing[@]}" -eq 4 ]; then
+            echo "::notice::Release signing secrets are not configured; building an unsigned release APK."
+            {
+              echo "signed=false"
+              echo "artifact_name=apk-release-unsigned"
+              echo "artifact_path=release/*-release-unsigned.apk"
+            } >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::Incomplete release signing secrets; missing: ${missing[*]}"
+            exit 1
+          fi
 
       - name: Run Unit Tests
         run: ./gradlew testDebugUnitTest
 
       - name: Build Release APK
+        env:
+          RELEASE_STORE_FILE: ${{ steps.signing.outputs.signed == 'true' && 'release.keystore' || '' }}
+          RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
         run: |
           set -o pipefail
           if ! ./gradlew collectReleaseArtifacts 2>&1 | tee /tmp/gradle-build.log; then
@@ -57,6 +82,36 @@ jobs:
               echo "::error::$line"
             done
             exit 1
+          fi
+
+      - name: Verify Release APK Signing
+        env:
+          SIGNED: ${{ steps.signing.outputs.signed }}
+        run: |
+          APKSIGNER="$ANDROID_HOME/build-tools/37.0.0/apksigner"
+          if [ "$SIGNED" = "true" ]; then
+            apks=(release/*-release.apk)
+            if [ ! -f "${apks[0]}" ]; then
+              echo "::error::Expected signed release APK in release/, none found."
+              exit 1
+            fi
+            certs=$("$APKSIGNER" verify --print-certs "${apks[0]}")
+            echo "$certs"
+            if echo "$certs" | grep -qi "CN=Android Debug"; then
+              echo "::error::Release APK must not be signed with the Android Debug certificate."
+              exit 1
+            fi
+          else
+            apks=(release/*-release-unsigned.apk)
+            if [ ! -f "${apks[0]}" ]; then
+              echo "::error::Expected unsigned release APK in release/, none found."
+              exit 1
+            fi
+            if "$APKSIGNER" verify "${apks[0]}" >/dev/null 2>&1; then
+              echo "::error::Expected unsigned release APK, but APK is signed."
+              exit 1
+            fi
+            echo "Verified unsigned release APK: ${apks[0]}"
           fi
 
       - name: Get app version
@@ -74,5 +129,5 @@ jobs:
 
       - uses: actions/upload-artifact@v7
         with:
-          name: apk-release
-          path: release/*-release.apk
+          name: ${{ steps.signing.outputs.artifact_name }}
+          path: ${{ steps.signing.outputs.artifact_path }}

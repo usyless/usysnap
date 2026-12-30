@@ -141,7 +141,7 @@ python3 scripts/check_dependencies.py
 ### GitHub Actions
 Trigger **Actions → Android Release Build → Run workflow** manually to run unit tests and produce the release APK artifact (`apk-release`).
 
-Optional repository secrets for signed releases (`RELEASE_KEYSTORE_FILE` as base64, `RELEASE_STORE_PASSWORD`, `RELEASE_KEY_ALIAS`, `RELEASE_KEY_PASSWORD`); without them, CI outputs a debug-signed release APK.
+Optional repository secrets for signed releases (`RELEASE_KEYSTORE_FILE` as base64, `RELEASE_STORE_PASSWORD`, `RELEASE_KEY_ALIAS`, `RELEASE_KEY_PASSWORD`); without them, CI outputs an unsigned release APK (`apk-release-unsigned`, `*-release-unsigned.apk`) rather than a debug-signed APK.
 
 ---
 

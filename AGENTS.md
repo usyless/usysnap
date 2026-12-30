@@ -131,4 +131,4 @@ adb shell dumpsys power | grep -i -E "usysnap|Wake Locks" -A 10
 
 ### GitHub Actions CI
 - Workflow: `.github/workflows/ci-android.yml`
-- Manually triggered (`workflow_dispatch`), intentionally **no Gradle caching**, Zulu JDK 25, installs `platform-tools`, `build-tools;37.0.0`, `platforms;android-37.2`, and `ndk;30.0.16248370`, runs `./gradlew testDebugUnitTest` and `./gradlew collectReleaseArtifacts`, and uploads `apk-release`.
+- Manually triggered (`workflow_dispatch`), intentionally **no Gradle caching**, Zulu JDK 25, installs `platform-tools`, `build-tools;37.0.0`, `platforms;android-37.2`, and `ndk;30.0.16248370`, runs `./gradlew testDebugUnitTest` and `./gradlew collectReleaseArtifacts`, verifies signing via `apksigner` (never falling back to debug signing), and uploads `apk-release` (when `RELEASE_*` secrets are configured) or `apk-release-unsigned` (`*-release-unsigned.apk`).
