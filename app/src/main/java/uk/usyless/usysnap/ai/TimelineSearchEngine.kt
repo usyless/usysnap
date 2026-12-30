@@ -72,6 +72,7 @@ class TimelineSearchEngine(
     private val json = Json {
         ignoreUnknownKeys = true
         isLenient = true
+        coerceInputValues = true
     }
 
     suspend fun search(
@@ -416,7 +417,7 @@ class TimelineSearchEngine(
                     sessionId = effectiveSessionId,
                     prompt = llmPrompt,
                     systemInstruction = CHAT_SYSTEM_INSTRUCTION,
-                    maxOutputTokens = 448,
+                    maxOutputTokens = LiteRtModelManager.CHAT_MAX_OUTPUT_TOKENS,
                     temperature = 0.2,
                     forceReset = !canUseWarmKvFollowUp,
                 )
@@ -558,7 +559,7 @@ class TimelineSearchEngine(
                     sessionId = effectiveSessionId,
                     prompt = llmPrompt,
                     systemInstruction = STANDALONE_SYSTEM_INSTRUCTION,
-                    maxOutputTokens = 512,
+                    maxOutputTokens = LiteRtModelManager.CHAT_MAX_OUTPUT_TOKENS,
                     temperature = 0.6,
                     forceReset = !canUseWarmKvFollowUp,
                 )

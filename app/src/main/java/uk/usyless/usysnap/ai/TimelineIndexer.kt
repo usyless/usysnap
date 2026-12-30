@@ -86,7 +86,13 @@ private data class ScreenshotExtractionDto(
     val datesOrTimes: List<String> = emptyList(),
     val locations: List<String> = emptyList(),
     val ideas: List<String> = emptyList(),
-)
+) {
+    fun hasUsableContent(): Boolean =
+        !title.isNullOrBlank() ||
+            !extractedText.isNullOrBlank() ||
+            !description.isNullOrBlank() ||
+            !summary.isNullOrBlank()
+}
 
 @Serializable
 private data class SuggestionsWrapperDto(
@@ -120,6 +126,7 @@ class TimelineIndexer(
     private val json = Json {
         ignoreUnknownKeys = true
         isLenient = true
+        coerceInputValues = true
     }
 
     private val _state = MutableStateFlow(IndexingState())
@@ -629,11 +636,13 @@ class TimelineIndexer(
             val raw = gemma.generateText(
                 prompt = metaPrompt,
                 systemInstruction = "Extract concise personal memory metadata as minified single-line valid JSON only.",
-                maxOutputTokens = 256,
+                maxOutputTokens = LiteRtModelManager.METADATA_MAX_OUTPUT_TOKENS,
                 temperature = 0.1,
             )
             val jsonText = LlmJsonExtractor.extractObject(raw) ?: raw
             json.decodeFromString<VoiceExtractionDto>(jsonText)
+        }.onFailure { err ->
+            Log.w(TAG, "Voice metadata JSON parse failed for ${item.id}: ${err.message}")
         }.getOrNull()
 
         repository.saveLlmExtraction(
@@ -684,13 +693,47 @@ class TimelineIndexer(
             imageBytes = imageBytes,
             prompt = visionPrompt,
             systemInstruction = "Extract concise OCR text and memory metadata from images as minified single-line valid JSON only.",
-            maxOutputTokens = 384,
+            maxOutputTokens = LiteRtModelManager.VISION_MAX_OUTPUT_TOKENS,
         )
 
-        val extracted = runCatching {
+        var extracted = runCatching {
             val jsonText = LlmJsonExtractor.extractObject(raw) ?: raw
             json.decodeFromString<ScreenshotExtractionDto>(jsonText)
-        }.getOrNull()
+        }.getOrNull()?.takeIf { it.hasUsableContent() }
+
+        var fallbackPlainText: String? = null
+        if (extracted == null) {
+            Log.w(TAG, "Visual JSON extraction unusable for ${item.id} (rawLen=${raw.length}); retrying with plain-text description")
+            currentCoroutineContext().ensureActive()
+            val plainPrompt = "Describe what is shown in this $subject and list any clearly readable text in 2-4 concise sentences."
+            val plainRaw = gemma.analyzeImage(
+                imageBytes = imageBytes,
+                prompt = plainPrompt,
+                systemInstruction = null,
+                maxOutputTokens = LiteRtModelManager.VISION_MAX_OUTPUT_TOKENS,
+                temperature = 0.2,
+            )
+            if (plainRaw.isNotBlank()) {
+                fallbackPlainText = plainRaw
+                currentCoroutineContext().ensureActive()
+                val metaPrompt = """
+                    Convert this $subject description (captured on $timestampLabel) into minified single-line JSON only (no markdown):
+                    $plainRaw
+
+                    {"title":"3-6 word title","extractedText":"key readable text if any","description":"brief visual context","summary":"1 concise sentence","tags":["up to 4 lowercase tags"],"actionItems":[],"datesOrTimes":[],"locations":[],"ideas":[]}
+                """.trimIndent()
+                extracted = runCatching {
+                    val metaRaw = gemma.generateText(
+                        prompt = metaPrompt,
+                        systemInstruction = "Extract concise personal memory metadata as minified single-line valid JSON only.",
+                        maxOutputTokens = LiteRtModelManager.METADATA_MAX_OUTPUT_TOKENS,
+                        temperature = 0.1,
+                    )
+                    val jsonText = LlmJsonExtractor.extractObject(metaRaw) ?: metaRaw
+                    json.decodeFromString<ScreenshotExtractionDto>(jsonText)
+                }.getOrNull()?.takeIf { it.hasUsableContent() }
+            }
+        }
 
         val combinedText = if (extracted != null) {
             buildString {
@@ -701,9 +744,13 @@ class TimelineIndexer(
                     if (isNotEmpty()) append("\n\n")
                     append("Context: ").append(extracted.description.trim())
                 }
-            }.ifBlank { raw }
+            }.ifBlank { fallbackPlainText ?: extracted.summary.orEmpty() }
         } else {
-            raw
+            fallbackPlainText ?: raw.takeIf { it.isNotBlank() && it != "{}" }.orEmpty()
+        }
+
+        require(combinedText.isNotBlank()) {
+            "Gemma 4 returned empty visual analysis output for ${item.title}"
         }
 
         repository.saveLlmExtraction(
@@ -750,11 +797,13 @@ class TimelineIndexer(
             val raw = gemma.generateText(
                 prompt = metaPrompt,
                 systemInstruction = "Extract concise personal memory metadata as minified single-line valid JSON only.",
-                maxOutputTokens = 256,
+                maxOutputTokens = LiteRtModelManager.METADATA_MAX_OUTPUT_TOKENS,
                 temperature = 0.1,
             )
             val jsonText = LlmJsonExtractor.extractObject(raw) ?: raw
             json.decodeFromString<VoiceExtractionDto>(jsonText)
+        }.onFailure { err ->
+            Log.w(TAG, "Voice metadata JSON parse failed for ${item.id}: ${err.message}")
         }.getOrNull()
 
         repository.saveLlmExtraction(
@@ -828,7 +877,7 @@ class TimelineIndexer(
             val raw = gemma.generateText(
                 prompt = prompt,
                 systemInstruction = "Output compact valid JSON only. Use integer capture numbers in sources.",
-                maxOutputTokens = 448,
+                maxOutputTokens = LiteRtModelManager.SUGGESTIONS_MAX_OUTPUT_TOKENS,
                 temperature = 0.2,
             )
             Log.i(TAG, "Generated Mind Space suggestions in ${System.currentTimeMillis() - startMs} ms (${raw.length} chars)")

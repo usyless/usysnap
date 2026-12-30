@@ -531,6 +531,20 @@ class LiteRtModelManager(private val context: Context) {
         const val CHAT_CONTEXT_RESERVE_TOKENS = 576
 
         /**
+         * Generous per-call output token budgets (within [UNIFIED_MAX_TOKENS] = 3072).
+         * Quantized NPU builds may occasionally emit a hidden `<|thought|>` block even when
+         * thinking is disabled, and LiteRT-LM's `maxOutputToken` counts both thought and visible
+         * tokens combined. Because generation still stops immediately on `<turn|>` when no
+         * thought block is emitted, these higher caps prevent mid-JSON truncation with zero
+         * overhead on non-thinking turns.
+         */
+        const val ASR_MAX_OUTPUT_TOKENS = 1024
+        const val METADATA_MAX_OUTPUT_TOKENS = 1024
+        const val VISION_MAX_OUTPUT_TOKENS = 1536
+        const val SUGGESTIONS_MAX_OUTPUT_TOKENS = 1280
+        const val CHAT_MAX_OUTPUT_TOKENS = 1024
+
+        /**
          * Chooses the best supported vision token budget from the model's compiled signatures
          * without ever exceeding the bundle's maximum capacity (e.g., 140 on mobile 440M bundles,
          * 280 on larger bundles).
@@ -576,11 +590,15 @@ class GemmaSessionRunner(
     /**
      * Transcribes a <=30s 16 kHz mono WAV segment using the official Gemma 4 ASR prompt.
      */
-    fun transcribeAudioChunk(wavBytes: ByteArray, language: String = "English"): String {
+    fun transcribeAudioChunk(
+        wavBytes: ByteArray,
+        language: String = "English",
+        maxOutputTokens: Int = LiteRtModelManager.ASR_MAX_OUTPUT_TOKENS,
+    ): String {
         val prompt = officialTranscriptionPrompt(language)
         val config = ConversationConfig(
             samplerConfig = SamplerConfig(topK = 20, topP = 0.9, temperature = 0.05),
-            maxOutputToken = 512,
+            maxOutputToken = maxOutputTokens,
             thinkingConfig = ThinkingConfig(enableThinking = false),
             speculativeDecodingConfig = speculativeDecodingConfig,
         )
@@ -594,10 +612,12 @@ class GemmaSessionRunner(
                     ),
                 )
                 logBenchmark("asr", conversation)
-                return response.extractPlainText()
+                val text = response.extractPlainText()
                     .replace('\n', ' ')
                     .replace(Regex("\\s+"), " ")
                     .trim()
+                logChannelDiagnostics("asr", text, response, maxOutputTokens)
+                return text
             } finally {
                 onActiveConversation(null)
             }
@@ -608,11 +628,12 @@ class GemmaSessionRunner(
         imageBytes: ByteArray,
         prompt: String,
         systemInstruction: String? = null,
-        maxOutputTokens: Int = 512,
+        maxOutputTokens: Int = LiteRtModelManager.VISION_MAX_OUTPUT_TOKENS,
+        temperature: Double = 0.15,
     ): String {
         val config = ConversationConfig(
             systemInstruction = systemInstruction?.let { Contents.of(it) },
-            samplerConfig = SamplerConfig(topK = 32, topP = 0.9, temperature = 0.15),
+            samplerConfig = SamplerConfig(topK = 32, topP = 0.9, temperature = temperature),
             maxOutputToken = maxOutputTokens,
             thinkingConfig = ThinkingConfig(enableThinking = false),
             speculativeDecodingConfig = speculativeDecodingConfig,
@@ -627,7 +648,9 @@ class GemmaSessionRunner(
                     ),
                 )
                 logBenchmark("vision", conversation)
-                return response.extractPlainText().trim()
+                val text = response.extractPlainText().trim()
+                logChannelDiagnostics("vision", text, response, maxOutputTokens)
+                return text
             } finally {
                 onActiveConversation(null)
             }
@@ -637,12 +660,13 @@ class GemmaSessionRunner(
     fun generateText(
         prompt: String,
         systemInstruction: String? = null,
-        maxOutputTokens: Int = 448,
+        maxOutputTokens: Int = LiteRtModelManager.METADATA_MAX_OUTPUT_TOKENS,
         temperature: Double = 0.2,
+        topK: Int = 40,
     ): String {
         val config = ConversationConfig(
             systemInstruction = systemInstruction?.let { Contents.of(it) },
-            samplerConfig = SamplerConfig(topK = 40, topP = 0.9, temperature = temperature),
+            samplerConfig = SamplerConfig(topK = topK, topP = 0.9, temperature = temperature),
             maxOutputToken = maxOutputTokens,
             thinkingConfig = ThinkingConfig(enableThinking = false),
             speculativeDecodingConfig = speculativeDecodingConfig,
@@ -652,7 +676,9 @@ class GemmaSessionRunner(
             try {
                 val response = conversation.sendMessage(prompt)
                 logBenchmark("text", conversation)
-                return response.extractPlainText().trim()
+                val text = response.extractPlainText().trim()
+                logChannelDiagnostics("text", text, response, maxOutputTokens)
+                return text
             } finally {
                 onActiveConversation(null)
             }
@@ -669,17 +695,18 @@ class GemmaSessionRunner(
         sessionId: String,
         prompt: String,
         systemInstruction: String,
-        maxOutputTokens: Int = 448,
+        maxOutputTokens: Int = LiteRtModelManager.CHAT_MAX_OUTPUT_TOKENS,
         temperature: Double = 0.2,
         forceReset: Boolean = false,
     ): ChatGenerationResult {
         val existing = if (!forceReset) getWarmConversation(sessionId) else null
         val safeCeiling = (maxNumTokens - LiteRtModelManager.CHAT_CONTEXT_RESERVE_TOKENS).coerceAtLeast(512)
+        val preflightReserve = minOf(maxOutputTokens, LiteRtModelManager.CHAT_CONTEXT_RESERVE_TOKENS)
 
         if (existing != null && existing.isAlive) {
             val currentTokens = runCatching { existing.getTokenCount() }.getOrDefault(0)
             val estPromptTokens = (prompt.length / 4).coerceAtLeast(1)
-            if (currentTokens + estPromptTokens >= maxNumTokens - maxOutputTokens) {
+            if (currentTokens + estPromptTokens >= maxNumTokens - preflightReserve) {
                 return ChatGenerationResult(
                     text = "",
                     usedWarmKv = true,
@@ -710,10 +737,13 @@ class GemmaSessionRunner(
         onActiveConversation(conversation)
         return try {
             val response = conversation.sendMessage(prompt)
-            logBenchmark(if (canReuse) "chat_followup_kv" else "chat_fresh", conversation)
+            val label = if (canReuse) "chat_followup_kv" else "chat_fresh"
+            logBenchmark(label, conversation)
+            val text = response.extractPlainText().trim()
+            logChannelDiagnostics(label, text, response, maxOutputTokens)
             val postTokens = runCatching { conversation.getTokenCount() }.getOrDefault(0)
             ChatGenerationResult(
-                text = response.extractPlainText().trim(),
+                text = text,
                 usedWarmKv = canReuse,
                 tokenCount = postTokens,
                 maxNumTokens = maxNumTokens,
@@ -739,6 +769,21 @@ class GemmaSessionRunner(
             throw t
         } finally {
             onActiveConversation(null)
+        }
+    }
+
+    private fun logChannelDiagnostics(
+        label: String,
+        visibleText: String,
+        response: com.google.ai.edge.litertlm.Message,
+        maxOutputTokens: Int,
+    ) {
+        val thoughtLen = runCatching { response.channels["thought"]?.length ?: 0 }.getOrDefault(0)
+        if (thoughtLen > 0 || visibleText.isEmpty()) {
+            Log.i(
+                "LiteRtModelManager",
+                "Gen[$label]: textLen=${visibleText.length}, thoughtLen=$thoughtLen, maxOut=$maxOutputTokens",
+            )
         }
     }
 
