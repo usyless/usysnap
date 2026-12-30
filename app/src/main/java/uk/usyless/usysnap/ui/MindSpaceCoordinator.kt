@@ -1,6 +1,7 @@
 package uk.usyless.usysnap.ui
 
 import android.app.Application
+import android.content.ClipData
 import android.content.Intent
 import android.net.Uri
 import android.provider.MediaStore
@@ -656,6 +657,19 @@ class MindSpaceCoordinator(
         }
     }
 
+    private fun resolveImageMimeType(uri: Uri, item: TimelineItem): String {
+        app.contentResolver.getType(uri)
+            ?.takeIf { it.startsWith("image/") && it != "image/*" }
+            ?.let { return it }
+        val fileName = (item.localImageFileName ?: item.thumbFileName).orEmpty().lowercase()
+        return when {
+            fileName.endsWith(".png") -> "image/png"
+            fileName.endsWith(".webp") -> "image/webp"
+            fileName.endsWith(".jpg") || fileName.endsWith(".jpeg") -> "image/jpeg"
+            else -> "image/*"
+        }
+    }
+
     fun buildShareIntent(item: TimelineItem): Intent? {
         if (item.isTextNote) {
             val body = item.contentText?.takeIf { it.isNotBlank() } ?: item.summary.orEmpty()
@@ -663,19 +677,22 @@ class MindSpaceCoordinator(
             return Intent(Intent.ACTION_SEND).apply {
                 type = "text/plain"
                 putExtra(Intent.EXTRA_SUBJECT, item.title)
+                putExtra(Intent.EXTRA_TITLE, item.title)
                 putExtra(Intent.EXTRA_TEXT, text)
             }
         }
         val uri = timelineRepository.shareUriFor(item) ?: return null
         val mime = when (item.type) {
             TimelineItemType.VOICE_NOTE -> item.audioMeta?.encoding?.mimeType ?: "audio/*"
-            TimelineItemType.SCREENSHOT, TimelineItemType.PHOTO -> "image/*"
+            TimelineItemType.SCREENSHOT, TimelineItemType.PHOTO -> resolveImageMimeType(uri, item)
             TimelineItemType.TEXT_NOTE -> "text/plain"
         }
         return Intent(Intent.ACTION_SEND).apply {
             type = mime
             putExtra(Intent.EXTRA_STREAM, uri)
             putExtra(Intent.EXTRA_SUBJECT, item.title)
+            putExtra(Intent.EXTRA_TITLE, item.title)
+            clipData = ClipData.newUri(app.contentResolver, item.title, uri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
     }
@@ -693,21 +710,29 @@ class MindSpaceCoordinator(
                 putExtra(Intent.EXTRA_TEXT, combined)
             }
         }
-        val uris = ArrayList<Uri>()
+        val uriItems = ArrayList<Pair<TimelineItem, Uri>>()
         items.forEach { item ->
-            timelineRepository.shareUriFor(item)?.let { uris.add(it) }
+            timelineRepository.shareUriFor(item)?.let { uriItems.add(item to it) }
         }
-        if (uris.isEmpty()) return null
-        val allAudio = items.all { it.isVoiceNote }
-        val allImages = items.all { it.isVisualMedia }
+        if (uriItems.isEmpty()) return null
+        val uris = ArrayList(uriItems.map { it.second })
+        val allAudio = uriItems.all { it.first.isVoiceNote }
+        val allImages = uriItems.all { it.first.isVisualMedia }
         val mime = when {
             allAudio -> "audio/*"
-            allImages -> "image/*"
+            allImages -> {
+                val distinctMimes = uriItems.map { (item, uri) -> resolveImageMimeType(uri, item) }.distinct()
+                if (distinctMimes.size == 1) distinctMimes.first() else "image/*"
+            }
             else -> "*/*"
+        }
+        val clip = ClipData.newUri(app.contentResolver, "Shared captures", uris.first()).apply {
+            uris.drop(1).forEach { addItem(ClipData.Item(it)) }
         }
         return Intent(Intent.ACTION_SEND_MULTIPLE).apply {
             type = mime
             putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
+            clipData = clip
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
     }

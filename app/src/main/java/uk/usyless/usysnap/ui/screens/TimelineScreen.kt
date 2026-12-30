@@ -2,6 +2,15 @@ package uk.usyless.usysnap.ui.screens
 
 import android.content.Intent
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutLinearInEasing
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
@@ -9,9 +18,11 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -26,6 +37,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
@@ -60,10 +72,13 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -71,9 +86,13 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -81,7 +100,10 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.isFinite
 import uk.usyless.usysnap.R
 import uk.usyless.usysnap.ai.IndexingPhase
 import uk.usyless.usysnap.ai.IndexingState
@@ -2196,365 +2218,600 @@ private fun ScreenshotThumbnailBox(
     }
 }
 
+private class LastDetailItemHolder(var item: TimelineItem? = null)
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun TimelineDetailDialog(
-    item: TimelineItem,
+    item: TimelineItem?,
     playbackState: PlaybackState,
-    thumbFile: File?,
-    localImageFile: File? = null,
+    thumbFileFor: (TimelineItem) -> File?,
+    localImageFileFor: (TimelineItem) -> File? = { null },
     onDismiss: () -> Unit,
-    onTogglePlay: () -> Unit,
-    onSeek: (Float) -> Unit,
+    onTogglePlay: (TimelineItem) -> Unit,
+    onSeek: (TimelineItem, Float) -> Unit,
     onCopyText: (String) -> Unit,
     onScheduleFeedback: (String) -> Unit = {},
-    onShare: () -> Unit,
-    onRename: () -> Unit,
-    onDelete: () -> Unit,
+    onShare: (TimelineItem) -> Unit,
+    onRename: (TimelineItem) -> Unit,
+    onDelete: (TimelineItem) -> Unit,
 ) {
-    val context = LocalContext.current
-    var fullBitmap by remember(item.id, localImageFile?.path, item.mediaUri) {
-        mutableStateOf(
-            if (item.isVisualMedia) {
-                ThumbnailLoader.getCachedBest(item.id, preferredMaxEdgePx = 1800)
-            } else {
-                null
-            },
-        )
+    val lastItemHolder = remember { LastDetailItemHolder() }
+    if (item != null) {
+        lastItemHolder.item = item
     }
-    var selectedTimeIndex by remember(item.id, item.signals.datesOrTimes) { mutableStateOf(0) }
+    val currentItem by rememberUpdatedState(item)
+    val visible = item != null
 
-    LaunchedEffect(item.id, localImageFile?.path, item.mediaUri) {
-        if (item.isVisualMedia && ThumbnailLoader.getCachedThumbnail(item.id, maxEdgePx = 1800) == null) {
-            ThumbnailLoader.loadFullImage(
-                context = context,
-                cacheKey = item.id,
-                localImageFile = localImageFile,
-                mediaUri = item.mediaUri,
-                fallbackThumbFile = thumbFile,
-            )?.let { fullBitmap = it }
-        }
-    }
+    BackHandler(enabled = visible, onBack = onDismiss)
 
-    val isCurrent = playbackState.noteId == item.id
-    val isPlaying = isCurrent && playbackState.isPlaying
+    val effectsSpec = MaterialTheme.motionScheme.fastEffectsSpec<Float>()
+    val spatialScaleSpec = MaterialTheme.motionScheme.fastSpatialSpec<Float>()
+    val spatialOffsetSpec = MaterialTheme.motionScheme.fastSpatialSpec<IntOffset>()
 
-    BackHandler(onBack = onDismiss)
-
-    val scrimInteraction = remember { MutableInteractionSource() }
-    val cardInteraction = remember { MutableInteractionSource() }
-
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(MaterialTheme.colorScheme.scrim.copy(alpha = 0.54f))
-            .clickable(
-                interactionSource = scrimInteraction,
-                indication = null,
-                onClick = onDismiss,
-            )
-            .safeDrawingPadding(),
-        contentAlignment = Alignment.Center,
+    AnimatedVisibility(
+        visible = visible,
+        enter = fadeIn(animationSpec = effectsSpec),
+        exit = fadeOut(animationSpec = effectsSpec),
+        modifier = Modifier.fillMaxSize(),
     ) {
-        Surface(
-            shape = RoundedCornerShape(28.dp),
-            color = MaterialTheme.colorScheme.surface,
-            tonalElevation = 6.dp,
-            shadowElevation = 12.dp,
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(16.dp)
-                .heightIn(max = 720.dp)
-                .clickable(
-                    interactionSource = cardInteraction,
-                    indication = null,
-                    onClick = {},
-                ),
+        val activeItem = item ?: lastItemHolder.item ?: return@AnimatedVisibility
+        DisposableEffect(Unit) {
+            onDispose {
+                if (currentItem == null) {
+                    lastItemHolder.item = null
+                }
+            }
+        }
+
+        val context = LocalContext.current
+        val thumbFile = thumbFileFor(activeItem)
+        val localImageFile = localImageFileFor(activeItem)
+        var fullBitmap by remember(activeItem.id, localImageFile?.path, activeItem.mediaUri) {
+            mutableStateOf(
+                if (activeItem.isVisualMedia) {
+                    ThumbnailLoader.getCachedBest(activeItem.id, preferredMaxEdgePx = 1800)
+                } else {
+                    null
+                },
+            )
+        }
+        var selectedTimeIndex by remember(activeItem.id, activeItem.signals.datesOrTimes) { mutableStateOf(0) }
+        var showFullscreenImage by remember(activeItem.id) { mutableStateOf(false) }
+
+        LaunchedEffect(visible) {
+            if (!visible) {
+                showFullscreenImage = false
+            }
+        }
+
+        LaunchedEffect(activeItem.id, localImageFile?.path, activeItem.mediaUri) {
+            if (activeItem.isVisualMedia && ThumbnailLoader.getCachedThumbnail(activeItem.id, maxEdgePx = 1800) == null) {
+                ThumbnailLoader.loadFullImage(
+                    context = context,
+                    cacheKey = activeItem.id,
+                    localImageFile = localImageFile,
+                    mediaUri = activeItem.mediaUri,
+                    fallbackThumbFile = thumbFile,
+                )?.let { fullBitmap = it }
+            }
+        }
+
+        val isCurrent = playbackState.noteId == activeItem.id
+        val isPlaying = isCurrent && playbackState.isPlaying
+
+        val scrimInteraction = remember { MutableInteractionSource() }
+        val cardInteraction = remember { MutableInteractionSource() }
+
+        Box(
+            modifier = Modifier.fillMaxSize(),
+            contentAlignment = Alignment.Center,
         ) {
-            Column(
+            Box(
                 modifier = Modifier
-                    .verticalScroll(rememberScrollState())
-                    .padding(18.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+                    .fillMaxSize()
+                    .background(MaterialTheme.colorScheme.scrim.copy(alpha = 0.54f))
+                    .clickable(
+                        enabled = visible && !showFullscreenImage,
+                        interactionSource = scrimInteraction,
+                        indication = null,
+                        onClick = onDismiss,
+                    )
+                    .safeDrawingPadding(),
+                contentAlignment = Alignment.Center,
             ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = item.title,
-                            style = MaterialTheme.typography.titleLarge,
-                            fontWeight = FontWeight.Bold,
-                        )
-                        Text(
-                            text = TIMELINE_FULL_DATE_FORMAT.format(
-                                Instant.ofEpochMilli(item.createdAtEpochMs).atZone(ZoneId.systemDefault()),
+                Surface(
+                    shape = RoundedCornerShape(28.dp),
+                    color = MaterialTheme.colorScheme.surface,
+                    tonalElevation = 6.dp,
+                    shadowElevation = 12.dp,
+                    modifier = Modifier
+                        .animateEnterExit(
+                            enter = scaleIn(
+                                initialScale = 0.94f,
+                                animationSpec = spatialScaleSpec,
+                            ) + slideInVertically(
+                                animationSpec = spatialOffsetSpec,
+                                initialOffsetY = { (it * 0.04f).toInt() },
                             ),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            exit = scaleOut(
+                                targetScale = 0.95f,
+                                animationSpec = tween(durationMillis = 150, easing = FastOutLinearInEasing),
+                            ) + slideOutVertically(
+                                animationSpec = tween(durationMillis = 150, easing = FastOutLinearInEasing),
+                                targetOffsetY = { (it * 0.03f).toInt() },
+                            ),
                         )
-                    }
-                    IconButton(onClick = onDismiss) {
-                        Icon(painter = painterResource(R.drawable.ic_close), contentDescription = "Close")
-                    }
-                }
-
-                if (item.isVisualMedia) {
-                    val bmp = fullBitmap
-                    if (bmp != null) {
-                        val aspect = (bmp.width.toFloat() / bmp.height.toFloat()).coerceIn(0.25f, 4f)
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(max = 360.dp)
-                                .clip(RoundedCornerShape(18.dp))
-                                .background(MaterialTheme.colorScheme.surfaceContainerHighest),
-                            contentAlignment = Alignment.Center,
+                        .fillMaxWidth()
+                        .padding(16.dp)
+                        .heightIn(max = 720.dp)
+                        .clickable(
+                            interactionSource = cardInteraction,
+                            indication = null,
+                            onClick = {},
+                        ),
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .verticalScroll(rememberScrollState())
+                            .padding(18.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Image(
-                                bitmap = bmp,
-                                contentDescription = item.title,
-                                contentScale = ContentScale.Fit,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .aspectRatio(aspect),
-                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = activeItem.title,
+                                    style = MaterialTheme.typography.titleLarge,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                                Text(
+                                    text = TIMELINE_FULL_DATE_FORMAT.format(
+                                        Instant.ofEpochMilli(activeItem.createdAtEpochMs).atZone(ZoneId.systemDefault()),
+                                    ),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            IconButton(onClick = onDismiss) {
+                                Icon(painter = painterResource(R.drawable.ic_close), contentDescription = "Close")
+                            }
                         }
-                    } else {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(260.dp)
-                                .clip(RoundedCornerShape(18.dp))
-                                .background(MaterialTheme.colorScheme.surfaceContainerHighest),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Icon(
-                                painter = painterResource(
-                                    if (item.isPhoto) R.drawable.ic_photo else R.drawable.ic_screenshot,
-                                ),
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(36.dp),
-                            )
-                        }
-                    }
-                } else if (item.isVoiceNote) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        FilledTonalButton(onClick = onTogglePlay) {
-                            Icon(
-                                painter = painterResource(if (isPlaying) R.drawable.ic_pause else R.drawable.ic_play),
-                                contentDescription = null,
-                                modifier = Modifier.size(18.dp),
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(if (isPlaying) "Pause" else "Play (${formatDuration(item.durationMs)})")
-                        }
-                        if (isCurrent && playbackState.durationMs > 0L) {
-                            Text(
-                                text = "${formatDuration(playbackState.positionMs)} / ${formatDuration(playbackState.durationMs)}",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.primary,
-                            )
-                        }
-                    }
-                }
 
-                if (!item.summary.isNullOrBlank()) {
-                    Surface(
-                        shape = RoundedCornerShape(16.dp),
-                        color = MaterialTheme.colorScheme.secondaryContainer,
-                        contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Text(
-                            text = item.summary,
-                            style = MaterialTheme.typography.bodyMedium,
-                            modifier = Modifier.padding(12.dp),
-                        )
-                    }
-                }
-
-                if (!item.contentText.isNullOrBlank()) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            text = when (item.type) {
-                                TimelineItemType.VOICE_NOTE -> "Gemma 4 Transcript"
-                                TimelineItemType.TEXT_NOTE -> "Note Message"
-                                TimelineItemType.SCREENSHOT, TimelineItemType.PHOTO -> "Extracted Text & Context"
-                            },
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                        TextButton(onClick = { onCopyText(item.contentText) }) {
-                            Icon(
-                                painter = painterResource(R.drawable.ic_copy),
-                                contentDescription = null,
-                                modifier = Modifier.size(16.dp),
-                            )
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text("Copy")
-                        }
-                    }
-                    Surface(
-                        shape = RoundedCornerShape(16.dp),
-                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Text(
-                            text = item.contentText,
-                            style = MaterialTheme.typography.bodyMedium,
-                            modifier = Modifier.padding(12.dp),
-                        )
-                    }
-                }
-
-                if (!item.signals.isEmpty) {
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        item.signals.actionItems.forEach { InfoBadge("To-Do: $it") }
-                        item.signals.datesOrTimes.forEach { time ->
-                            val label = DateTimeHintParser.formatDisplayHint(time, item.createdAtEpochMs) ?: time
-                            InfoBadge("Time: $label")
-                        }
-                        item.signals.locations.forEach { InfoBadge("Place: $it") }
-                        item.signals.ideas.forEach { InfoBadge("Idea: $it") }
-                    }
-                }
-
-                // Calendar Event & Google Tasks quick scheduling when dates/times were extracted
-                if (item.signals.datesOrTimes.isNotEmpty()) {
-                    val activeTime = item.signals.datesOrTimes.getOrElse(selectedTimeIndex) {
-                        item.signals.datesOrTimes.first()
-                    }
-                    val activeTimeDisplay = DateTimeHintParser.formatDisplayHint(activeTime, item.createdAtEpochMs)
-                        ?: activeTime
-                    Surface(
-                        shape = RoundedCornerShape(18.dp),
-                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                        contentColor = MaterialTheme.colorScheme.onSurface,
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(12.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Text(
-                                text = "Schedule ($activeTimeDisplay)",
-                                style = MaterialTheme.typography.labelLarge,
-                                fontWeight = FontWeight.SemiBold,
-                                color = MaterialTheme.colorScheme.primary,
-                            )
-                            if (item.signals.datesOrTimes.size > 1) {
-                                FlowRow(
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                        if (activeItem.isVisualMedia) {
+                            val bmp = fullBitmap
+                            if (bmp != null) {
+                                val aspect = (bmp.width.toFloat() / bmp.height.toFloat()).coerceIn(0.25f, 4f)
+                                BoxWithConstraints(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(max = 360.dp)
+                                        .clip(RoundedCornerShape(18.dp))
+                                        .background(MaterialTheme.colorScheme.surfaceContainerHighest)
+                                        .clickable { showFullscreenImage = true },
+                                    contentAlignment = Alignment.Center,
                                 ) {
-                                    item.signals.datesOrTimes.forEachIndexed { idx, timeStr ->
-                                        val chipLabel = DateTimeHintParser.formatDisplayHint(
-                                            timeStr,
-                                            item.createdAtEpochMs,
-                                        ) ?: timeStr
-                                        FilterChip(
-                                            selected = idx == selectedTimeIndex,
-                                            onClick = { selectedTimeIndex = idx },
-                                            colors = FilterChipDefaults.filterChipColors(
-                                                containerColor = MaterialTheme.colorScheme.surface,
-                                                labelColor = MaterialTheme.colorScheme.onSurface,
-                                                selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
-                                                selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                                            ),
-                                            label = { Text(chipLabel) },
+                                    val boxMaxW = maxWidth
+                                    val boxMaxH = if (maxHeight.isFinite) maxHeight else 360.dp
+                                    val fitHeight = (boxMaxW / aspect).coerceAtMost(boxMaxH)
+                                    val fitWidth = (fitHeight * aspect).coerceAtMost(boxMaxW)
+                                    Image(
+                                        bitmap = bmp,
+                                        contentDescription = activeItem.title,
+                                        contentScale = ContentScale.Fit,
+                                        modifier = Modifier.size(width = fitWidth, height = fitHeight),
+                                    )
+                                    Surface(
+                                        shape = CircleShape,
+                                        color = Color.Black.copy(alpha = 0.52f),
+                                        contentColor = Color.White,
+                                        modifier = Modifier
+                                            .align(Alignment.BottomEnd)
+                                            .padding(8.dp)
+                                            .size(28.dp),
+                                    ) {
+                                        Box(contentAlignment = Alignment.Center) {
+                                            Icon(
+                                                painter = painterResource(R.drawable.ic_open_in_new),
+                                                contentDescription = "View full screen",
+                                                modifier = Modifier.size(15.dp),
+                                            )
+                                        }
+                                    }
+                                }
+                            } else {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(260.dp)
+                                        .clip(RoundedCornerShape(18.dp))
+                                        .background(MaterialTheme.colorScheme.surfaceContainerHighest)
+                                        .clickable { showFullscreenImage = true },
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Icon(
+                                        painter = painterResource(
+                                            if (activeItem.isPhoto) R.drawable.ic_photo else R.drawable.ic_screenshot,
+                                        ),
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(36.dp),
+                                    )
+                                }
+                            }
+                        } else if (activeItem.isVoiceNote) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            FilledTonalButton(onClick = { onTogglePlay(activeItem) }) {
+                                Icon(
+                                    painter = painterResource(if (isPlaying) R.drawable.ic_pause else R.drawable.ic_play),
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(if (isPlaying) "Pause" else "Play (${formatDuration(activeItem.durationMs)})")
+                            }
+                            if (isCurrent && playbackState.durationMs > 0L) {
+                                Text(
+                                    text = "${formatDuration(playbackState.positionMs)} / ${formatDuration(playbackState.durationMs)}",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.primary,
+                                )
+                            }
+                        }
+                    }
+
+                    if (!activeItem.summary.isNullOrBlank()) {
+                        Surface(
+                            shape = RoundedCornerShape(16.dp),
+                            color = MaterialTheme.colorScheme.secondaryContainer,
+                            contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                text = activeItem.summary,
+                                style = MaterialTheme.typography.bodyMedium,
+                                modifier = Modifier.padding(12.dp),
+                            )
+                        }
+                    }
+
+                    if (!activeItem.contentText.isNullOrBlank()) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = when (activeItem.type) {
+                                    TimelineItemType.VOICE_NOTE -> "Gemma 4 Transcript"
+                                    TimelineItemType.TEXT_NOTE -> "Note Message"
+                                    TimelineItemType.SCREENSHOT, TimelineItemType.PHOTO -> "Extracted Text & Context"
+                                },
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            TextButton(onClick = { onCopyText(activeItem.contentText) }) {
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_copy),
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("Copy")
+                            }
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(16.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                text = activeItem.contentText,
+                                style = MaterialTheme.typography.bodyMedium,
+                                modifier = Modifier.padding(12.dp),
+                            )
+                        }
+                    }
+
+                    if (!activeItem.signals.isEmpty) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            activeItem.signals.actionItems.forEach { InfoBadge("To-Do: $it") }
+                            activeItem.signals.datesOrTimes.forEach { time ->
+                                val label = DateTimeHintParser.formatDisplayHint(time, activeItem.createdAtEpochMs) ?: time
+                                InfoBadge("Time: $label")
+                            }
+                            activeItem.signals.locations.forEach { InfoBadge("Place: $it") }
+                            activeItem.signals.ideas.forEach { InfoBadge("Idea: $it") }
+                        }
+                    }
+
+                    // Calendar Event & Google Tasks quick scheduling when dates/times were extracted
+                    if (activeItem.signals.datesOrTimes.isNotEmpty()) {
+                        val activeTime = activeItem.signals.datesOrTimes.getOrElse(selectedTimeIndex) {
+                            activeItem.signals.datesOrTimes.first()
+                        }
+                        val activeTimeDisplay = DateTimeHintParser.formatDisplayHint(activeTime, activeItem.createdAtEpochMs)
+                            ?: activeTime
+                        Surface(
+                            shape = RoundedCornerShape(18.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            contentColor = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text(
+                                    text = "Schedule ($activeTimeDisplay)",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.primary,
+                                )
+                                if (activeItem.signals.datesOrTimes.size > 1) {
+                                    FlowRow(
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                                    ) {
+                                        activeItem.signals.datesOrTimes.forEachIndexed { idx, timeStr ->
+                                            val chipLabel = DateTimeHintParser.formatDisplayHint(
+                                                timeStr,
+                                                activeItem.createdAtEpochMs,
+                                            ) ?: timeStr
+                                            FilterChip(
+                                                selected = idx == selectedTimeIndex,
+                                                onClick = { selectedTimeIndex = idx },
+                                                colors = FilterChipDefaults.filterChipColors(
+                                                    containerColor = MaterialTheme.colorScheme.surface,
+                                                    labelColor = MaterialTheme.colorScheme.onSurface,
+                                                    selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                                                    selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                                                ),
+                                                label = { Text(chipLabel) },
+                                            )
+                                        }
+                                    }
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    FilledTonalButton(
+                                        onClick = {
+                                            val ok = ScheduleIntentHelper.launchCalendarEvent(
+                                                context = context,
+                                                title = activeItem.title,
+                                                description = activeItem.summary?.takeIf { it.isNotBlank() }
+                                                    ?: activeItem.contentText?.take(300),
+                                                location = activeItem.signals.locations.firstOrNull(),
+                                                timeHint = activeTime,
+                                                referenceEpochMs = activeItem.createdAtEpochMs,
+                                            )
+                                            if (!ok) onScheduleFeedback("No Calendar app found")
+                                        },
+                                        modifier = Modifier.weight(1f),
+                                    ) {
+                                        Icon(
+                                            painter = painterResource(R.drawable.ic_calendar),
+                                            contentDescription = null,
+                                            modifier = Modifier.size(16.dp),
                                         )
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text("Calendar")
+                                    }
+                                    FilledTonalButton(
+                                        onClick = {
+                                            val ok = ScheduleIntentHelper.launchGoogleTask(
+                                                context = context,
+                                                title = activeItem.title,
+                                                details = activeItem.summary?.takeIf { it.isNotBlank() }
+                                                    ?: activeItem.contentText?.take(300),
+                                                timeHint = activeTime,
+                                                location = activeItem.signals.locations.firstOrNull(),
+                                                referenceEpochMs = activeItem.createdAtEpochMs,
+                                            )
+                                            if (!ok) onScheduleFeedback("No Tasks app found")
+                                        },
+                                        modifier = Modifier.weight(1f),
+                                    ) {
+                                        Icon(
+                                            painter = painterResource(R.drawable.ic_task),
+                                            contentDescription = null,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text("Task")
                                     }
                                 }
                             }
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                FilledTonalButton(
-                                    onClick = {
-                                        val ok = ScheduleIntentHelper.launchCalendarEvent(
-                                            context = context,
-                                            title = item.title,
-                                            description = item.summary?.takeIf { it.isNotBlank() }
-                                                ?: item.contentText?.take(300),
-                                            location = item.signals.locations.firstOrNull(),
-                                            timeHint = activeTime,
-                                            referenceEpochMs = item.createdAtEpochMs,
-                                        )
-                                        if (!ok) onScheduleFeedback("No Calendar app found")
-                                    },
-                                    modifier = Modifier.weight(1f),
-                                ) {
-                                    Icon(
-                                        painter = painterResource(R.drawable.ic_calendar),
-                                        contentDescription = null,
-                                        modifier = Modifier.size(16.dp),
-                                    )
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Text("Calendar")
-                                }
-                                FilledTonalButton(
-                                    onClick = {
-                                        val ok = ScheduleIntentHelper.launchGoogleTask(
-                                            context = context,
-                                            title = item.title,
-                                            details = item.summary?.takeIf { it.isNotBlank() }
-                                                ?: item.contentText?.take(300),
-                                            timeHint = activeTime,
-                                            location = item.signals.locations.firstOrNull(),
-                                            referenceEpochMs = item.createdAtEpochMs,
-                                        )
-                                        if (!ok) onScheduleFeedback("No Tasks app found")
-                                    },
-                                    modifier = Modifier.weight(1f),
-                                ) {
-                                    Icon(
-                                        painter = painterResource(R.drawable.ic_task),
-                                        contentDescription = null,
-                                        modifier = Modifier.size(16.dp),
-                                    )
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Text("Task")
-                                }
-                            }
+                        }
+                    }
+
+                    HorizontalDivider()
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            OutlinedButton(onClick = { onShare(activeItem) }) { Text("Share") }
+                            OutlinedButton(onClick = { onRename(activeItem) }) { Text("Rename") }
+                        }
+                        TextButton(onClick = { onDelete(activeItem) }) {
+                            Text(
+                                text = when {
+                                    activeItem.hasExternalMediaUri -> "Remove…"
+                                    activeItem.isPhoto -> "Remove"
+                                    else -> "Delete"
+                                },
+                                color = MaterialTheme.colorScheme.error,
+                            )
                         }
                     }
                 }
+            }
+            }
 
-                HorizontalDivider()
+            if (activeItem.isVisualMedia) {
+                FullscreenImageLightbox(
+                    visible = showFullscreenImage,
+                    item = activeItem,
+                    previewBitmap = fullBitmap,
+                    thumbFile = thumbFile,
+                    localImageFile = localImageFile,
+                    onDismiss = { showFullscreenImage = false },
+                )
+            }
+        }
+    }
+}
 
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        OutlinedButton(onClick = onShare) { Text("Share") }
-                        OutlinedButton(onClick = onRename) { Text("Rename") }
+@Composable
+private fun FullscreenImageLightbox(
+    visible: Boolean,
+    item: TimelineItem,
+    previewBitmap: ImageBitmap?,
+    thumbFile: File?,
+    localImageFile: File?,
+    onDismiss: () -> Unit,
+) {
+    BackHandler(enabled = visible, onBack = onDismiss)
+
+    val effectsSpec = MaterialTheme.motionScheme.fastEffectsSpec<Float>()
+    val spatialScaleSpec = MaterialTheme.motionScheme.fastSpatialSpec<Float>()
+
+    AnimatedVisibility(
+        visible = visible,
+        enter = fadeIn(animationSpec = effectsSpec),
+        exit = fadeOut(animationSpec = effectsSpec),
+        modifier = Modifier.fillMaxSize(),
+    ) {
+        val context = LocalContext.current
+        var highResBitmap by remember(item.id) { mutableStateOf<ImageBitmap?>(null) }
+        var scale by remember(item.id) { mutableFloatStateOf(1f) }
+        var offset by remember(item.id) { mutableStateOf(Offset.Zero) }
+        var containerSize by remember { mutableStateOf(IntSize.Zero) }
+
+        LaunchedEffect(item.id, localImageFile?.path, item.mediaUri) {
+            // Decode crisp native-resolution bitmap transiently without evicting cached timeline thumbnails
+            ThumbnailLoader.loadFullImage(
+                context = context,
+                cacheKey = null,
+                localImageFile = localImageFile,
+                mediaUri = item.mediaUri,
+                fallbackThumbFile = thumbFile,
+                maxEdgePx = 2800,
+            )?.let { highResBitmap = it }
+        }
+
+        val activeBmp = highResBitmap ?: previewBitmap
+
+        fun clampOffset(raw: Offset, targetScale: Float): Offset {
+            if (targetScale <= 1f || activeBmp == null || containerSize.width <= 0 || containerSize.height <= 0) {
+                return Offset.Zero
+            }
+            val boxW = containerSize.width.toFloat()
+            val boxH = containerSize.height.toFloat()
+            val imgAspect = (activeBmp.width.toFloat() / activeBmp.height.toFloat()).coerceAtLeast(0.01f)
+            val fitW = if (boxW / boxH > imgAspect) boxH * imgAspect else boxW
+            val fitH = if (boxW / boxH > imgAspect) boxH else boxW / imgAspect
+            val maxX = ((fitW * targetScale - boxW) / 2f).coerceAtLeast(0f)
+            val maxY = ((fitH * targetScale - boxH) / 2f).coerceAtLeast(0f)
+            return Offset(
+                x = raw.x.coerceIn(-maxX, maxX),
+                y = raw.y.coerceIn(-maxY, maxY),
+            )
+        }
+
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black)
+                .onSizeChanged { containerSize = it }
+                .pointerInput(item.id, activeBmp, containerSize) {
+                    detectTapGestures(
+                        onDoubleTap = { tap ->
+                            if (scale > 1.05f) {
+                                scale = 1f
+                                offset = Offset.Zero
+                            } else {
+                                val targetScale = 2.5f
+                                val center = Offset(containerSize.width / 2f, containerSize.height / 2f)
+                                val raw = (center - tap) * (targetScale - 1f)
+                                scale = targetScale
+                                offset = clampOffset(raw, targetScale)
+                            }
+                        },
+                    )
+                }
+                .pointerInput(item.id, activeBmp, containerSize) {
+                    detectTransformGestures { centroid, pan, zoom, _ ->
+                        val oldScale = scale
+                        val newScale = (oldScale * zoom).coerceIn(1f, 5f)
+                        val scaleRatio = newScale / oldScale
+                        val center = Offset(containerSize.width / 2f, containerSize.height / 2f)
+                        val focalDelta = centroid - center
+                        val raw = if (newScale <= 1f) {
+                            Offset.Zero
+                        } else {
+                            (offset - focalDelta) * scaleRatio + focalDelta + pan
+                        }
+                        scale = newScale
+                        offset = clampOffset(raw, newScale)
                     }
-                    TextButton(onClick = onDelete) {
-                        Text(
-                            text = when {
-                                item.hasExternalMediaUri -> "Remove…"
-                                item.isPhoto -> "Remove"
-                                else -> "Delete"
-                            },
-                            color = MaterialTheme.colorScheme.error,
+                },
+            contentAlignment = Alignment.Center,
+        ) {
+            if (activeBmp != null) {
+                Image(
+                    bitmap = activeBmp,
+                    contentDescription = item.title,
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier
+                        .animateEnterExit(
+                            enter = scaleIn(
+                                initialScale = 0.94f,
+                                animationSpec = spatialScaleSpec,
+                            ),
+                            exit = scaleOut(
+                                targetScale = 0.95f,
+                                animationSpec = tween(durationMillis = 150, easing = FastOutLinearInEasing),
+                            ),
                         )
-                    }
+                        .fillMaxSize()
+                        .graphicsLayer {
+                            scaleX = scale
+                            scaleY = scale
+                            translationX = offset.x
+                            translationY = offset.y
+                        },
+                )
+            }
+
+            Surface(
+                shape = CircleShape,
+                color = Color.Black.copy(alpha = 0.58f),
+                contentColor = Color.White,
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .statusBarsPadding()
+                    .padding(16.dp)
+                    .size(44.dp),
+            ) {
+                IconButton(onClick = onDismiss) {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_close),
+                        contentDescription = "Close full-screen image",
+                    )
                 }
             }
         }

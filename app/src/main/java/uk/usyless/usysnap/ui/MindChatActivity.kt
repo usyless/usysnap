@@ -136,6 +136,13 @@ class MindChatActivity : ComponentActivity() {
                     }
                 }
 
+                LaunchedEffect(timelineItems, selectedDetailItem) {
+                    val currentDetail = selectedDetailItem
+                    if (currentDetail != null && timelineItems.none { it.id == currentDetail.id }) {
+                        selectedDetailItem = null
+                    }
+                }
+
                 // Finish cleanly if restored after process death with no active chat session
                 LaunchedEffect(activeChat, searchState.isSearching) {
                     if ((activeChat == null || activeChat?.turns.isNullOrEmpty()) && !searchState.isSearching) {
@@ -197,40 +204,38 @@ class MindChatActivity : ComponentActivity() {
                     }
 
                     // Cited capture detail overlay (same Android Window -> zero window flash)
-                    selectedDetailItem?.let { detail ->
-                        val latest = timelineItems.find { it.id == detail.id } ?: detail
-                        TimelineDetailDialog(
-                            item = latest,
-                            playbackState = playbackState,
-                            thumbFile = coordinator.thumbFileFor(latest),
-                            localImageFile = coordinator.localImageFileFor(latest),
-                            onDismiss = { selectedDetailItem = null },
-                            onTogglePlay = { coordinator.togglePlay(latest) },
-                            onSeek = { coordinator.seekPlay(latest, it) },
-                            onCopyText = { text ->
-                                val cm = getSystemService(ClipboardManager::class.java)
-                                cm?.setPrimaryClip(ClipData.newPlainText("UsySnap text", text))
-                                coordinator.showMessage("Copied text")
-                            },
-                            onScheduleFeedback = coordinator::showMessage,
-                            onShare = {
-                                coordinator.buildShareIntent(latest)?.let { share ->
-                                    try {
-                                        startActivity(Intent.createChooser(share, "Share capture"))
-                                    } catch (_: Exception) {
-                                    }
-                                }
-                            },
-                            onRename = {
-                                selectedDetailItem = null
-                                itemToRename = latest
-                            },
-                            onDelete = {
-                                selectedDetailItem = null
-                                itemToDelete = latest
-                            },
-                        )
+                    val activeDetailItem = selectedDetailItem?.let { detail ->
+                        timelineItems.find { it.id == detail.id } ?: detail
                     }
+                    TimelineDetailDialog(
+                        item = activeDetailItem,
+                        playbackState = playbackState,
+                        thumbFileFor = coordinator::thumbFileFor,
+                        localImageFileFor = coordinator::localImageFileFor,
+                        onDismiss = { selectedDetailItem = null },
+                        onTogglePlay = coordinator::togglePlay,
+                        onSeek = coordinator::seekPlay,
+                        onCopyText = { text ->
+                            val cm = getSystemService(ClipboardManager::class.java)
+                            cm?.setPrimaryClip(ClipData.newPlainText("UsySnap text", text))
+                            coordinator.showMessage("Copied text")
+                        },
+                        onScheduleFeedback = coordinator::showMessage,
+                        onShare = { target ->
+                            coordinator.buildShareIntent(target)?.let { share ->
+                                try {
+                                    startActivity(Intent.createChooser(share, "Share capture"))
+                                } catch (_: Exception) {
+                                }
+                            }
+                        },
+                        onRename = { target ->
+                            itemToRename = target
+                        },
+                        onDelete = { target ->
+                            itemToDelete = target
+                        },
+                    )
                 }
 
                 // Rename dialog
@@ -275,6 +280,9 @@ class MindChatActivity : ComponentActivity() {
                                     FilledTonalButton(
                                         onClick = {
                                             coordinator.removeItemFromTimeline(target)
+                                            if (selectedDetailItem?.id == target.id) {
+                                                selectedDetailItem = null
+                                            }
                                             itemToDelete = null
                                         },
                                         modifier = Modifier.fillMaxWidth(),
@@ -328,6 +336,9 @@ class MindChatActivity : ComponentActivity() {
                                 TextButton(
                                     onClick = {
                                         coordinator.removeItemFromTimeline(target)
+                                        if (selectedDetailItem?.id == target.id) {
+                                            selectedDetailItem = null
+                                        }
                                         itemToDelete = null
                                     },
                                 ) {

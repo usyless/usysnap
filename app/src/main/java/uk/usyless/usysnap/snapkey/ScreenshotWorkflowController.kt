@@ -1,6 +1,7 @@
 package uk.usyless.usysnap.snapkey
 
 import android.accessibilityservice.AccessibilityService
+import android.content.ClipData
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
@@ -418,6 +419,8 @@ class ScreenshotWorkflowController(
         val sendIntent = Intent(Intent.ACTION_SEND).apply {
             type = MIME_PNG
             putExtra(Intent.EXTRA_STREAM, uri)
+            putExtra(Intent.EXTRA_TITLE, "Screenshot")
+            clipData = ClipData.newUri(context.contentResolver, "Screenshot", uri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         val chooser = Intent.createChooser(sendIntent, "Share screenshot").apply {

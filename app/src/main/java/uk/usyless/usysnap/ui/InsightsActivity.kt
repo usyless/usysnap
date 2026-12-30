@@ -184,15 +184,9 @@ class InsightsActivity : ComponentActivity() {
                         itemToRename = itemToRename,
                         itemToDelete = itemToDelete,
                         onDismissDetail = { selectedDetailItem = null },
-                        onStartRename = {
-                            selectedDetailItem = null
-                            itemToRename = it
-                        },
+                        onStartRename = { itemToRename = it },
                         onDismissRename = { itemToRename = null },
-                        onStartDelete = {
-                            selectedDetailItem = null
-                            itemToDelete = it
-                        },
+                        onStartDelete = { itemToDelete = it },
                         onDismissDelete = { itemToDelete = null },
                         onLaunchTrashRequest = { request -> trashScreenshotLauncher.launch(request) },
                     )
@@ -771,33 +765,39 @@ internal fun InsightSourceDialogsHost(
 ) {
     val context = LocalContext.current
 
-    selectedDetailItem?.let { detail ->
-        val latest = timelineItems.find { it.id == detail.id } ?: detail
-        TimelineDetailDialog(
-            item = latest,
-            playbackState = playbackState,
-            thumbFile = coordinator.thumbFileFor(latest),
-            localImageFile = coordinator.localImageFileFor(latest),
-            onDismiss = onDismissDetail,
-            onTogglePlay = { coordinator.togglePlay(latest) },
-            onSeek = { coordinator.seekPlay(latest, it) },
-            onCopyText = { text ->
-                val cm = context.getSystemService(ClipboardManager::class.java)
-                cm?.setPrimaryClip(ClipData.newPlainText("UsySnap text", text))
-                coordinator.showMessage("Copied text")
-            },
-            onScheduleFeedback = coordinator::showMessage,
-            onShare = {
-                coordinator.buildShareIntent(latest)?.let { share ->
-                    try {
-                        context.startActivity(Intent.createChooser(share, "Share capture"))
-                    } catch (_: Exception) {}
-                }
-            },
-            onRename = { onStartRename(latest) },
-            onDelete = { onStartDelete(latest) },
-        )
+    LaunchedEffect(timelineItems, selectedDetailItem) {
+        if (selectedDetailItem != null && timelineItems.none { it.id == selectedDetailItem.id }) {
+            onDismissDetail()
+        }
     }
+
+    val activeDetailItem = selectedDetailItem?.let { detail ->
+        timelineItems.find { it.id == detail.id } ?: detail
+    }
+    TimelineDetailDialog(
+        item = activeDetailItem,
+        playbackState = playbackState,
+        thumbFileFor = coordinator::thumbFileFor,
+        localImageFileFor = coordinator::localImageFileFor,
+        onDismiss = onDismissDetail,
+        onTogglePlay = coordinator::togglePlay,
+        onSeek = coordinator::seekPlay,
+        onCopyText = { text ->
+            val cm = context.getSystemService(ClipboardManager::class.java)
+            cm?.setPrimaryClip(ClipData.newPlainText("UsySnap text", text))
+            coordinator.showMessage("Copied text")
+        },
+        onScheduleFeedback = coordinator::showMessage,
+        onShare = { target ->
+            coordinator.buildShareIntent(target)?.let { share ->
+                try {
+                    context.startActivity(Intent.createChooser(share, "Share capture"))
+                } catch (_: Exception) {}
+            }
+        },
+        onRename = onStartRename,
+        onDelete = onStartDelete,
+    )
 
     itemToRename?.let { target ->
         var text by remember(target.id) { mutableStateOf(target.title) }
@@ -839,6 +839,9 @@ internal fun InsightSourceDialogsHost(
                         FilledTonalButton(
                             onClick = {
                                 coordinator.removeItemFromTimeline(target)
+                                if (selectedDetailItem?.id == target.id) {
+                                    onDismissDetail()
+                                }
                                 onDismissDelete()
                             },
                             modifier = Modifier.fillMaxWidth(),
@@ -890,6 +893,9 @@ internal fun InsightSourceDialogsHost(
                     TextButton(
                         onClick = {
                             coordinator.removeItemFromTimeline(target)
+                            if (selectedDetailItem?.id == target.id) {
+                                onDismissDetail()
+                            }
                             onDismissDelete()
                         },
                     ) {

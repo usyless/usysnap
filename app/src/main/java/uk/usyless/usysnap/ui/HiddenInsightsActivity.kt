@@ -159,15 +159,9 @@ class HiddenInsightsActivity : ComponentActivity() {
                         itemToRename = itemToRename,
                         itemToDelete = itemToDelete,
                         onDismissDetail = { selectedDetailItem = null },
-                        onStartRename = {
-                            selectedDetailItem = null
-                            itemToRename = it
-                        },
+                        onStartRename = { itemToRename = it },
                         onDismissRename = { itemToRename = null },
-                        onStartDelete = {
-                            selectedDetailItem = null
-                            itemToDelete = it
-                        },
+                        onStartDelete = { itemToDelete = it },
                         onDismissDelete = { itemToDelete = null },
                         onLaunchTrashRequest = { request -> trashScreenshotLauncher.launch(request) },
                     )

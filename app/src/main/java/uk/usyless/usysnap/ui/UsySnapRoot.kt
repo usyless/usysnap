@@ -109,6 +109,13 @@ fun UsySnapRoot(
         countUnindexedItems(timelineItems, settings)
     }
 
+    LaunchedEffect(timelineItems, selectedDetailItem) {
+        val currentDetail = selectedDetailItem
+        if (currentDetail != null && timelineItems.none { it.id == currentDetail.id }) {
+            selectedDetailItem = null
+        }
+    }
+
     LaunchedEffect(Unit) {
         viewModel.openTimelineEvents.collect {
             activeTab = AppTab.TIMELINE
@@ -273,39 +280,37 @@ fun UsySnapRoot(
         }
 
         // In-window full-screen modal detail overlay (same Android Window -> zero window flash)
-        selectedDetailItem?.let { detail ->
-            val latest = timelineItems.find { it.id == detail.id } ?: detail
-            TimelineDetailDialog(
-                item = latest,
-                playbackState = playbackState,
-                thumbFile = viewModel.thumbFileFor(latest),
-                localImageFile = viewModel.localImageFileFor(latest),
-                onDismiss = { selectedDetailItem = null },
-                onTogglePlay = { viewModel.togglePlay(latest) },
-                onSeek = { viewModel.seekPlay(latest, it) },
-                onCopyText = { text ->
-                    val cm = context.getSystemService(ClipboardManager::class.java)
-                    cm?.setPrimaryClip(ClipData.newPlainText("UsySnap text", text))
-                    viewModel.showMessage("Copied text")
-                },
-                onScheduleFeedback = viewModel::showMessage,
-                onShare = {
-                    viewModel.buildShareIntent(latest)?.let { share ->
-                        try {
-                            context.startActivity(Intent.createChooser(share, "Share capture"))
-                        } catch (_: Exception) {}
-                    }
-                },
-                onRename = {
-                    selectedDetailItem = null
-                    itemToRename = latest
-                },
-                onDelete = {
-                    selectedDetailItem = null
-                    itemToDelete = latest
-                },
-            )
+        val activeDetailItem = selectedDetailItem?.let { detail ->
+            timelineItems.find { it.id == detail.id } ?: detail
         }
+        TimelineDetailDialog(
+            item = activeDetailItem,
+            playbackState = playbackState,
+            thumbFileFor = viewModel::thumbFileFor,
+            localImageFileFor = viewModel::localImageFileFor,
+            onDismiss = { selectedDetailItem = null },
+            onTogglePlay = viewModel::togglePlay,
+            onSeek = viewModel::seekPlay,
+            onCopyText = { text ->
+                val cm = context.getSystemService(ClipboardManager::class.java)
+                cm?.setPrimaryClip(ClipData.newPlainText("UsySnap text", text))
+                viewModel.showMessage("Copied text")
+            },
+            onScheduleFeedback = viewModel::showMessage,
+            onShare = { target ->
+                viewModel.buildShareIntent(target)?.let { share ->
+                    try {
+                        context.startActivity(Intent.createChooser(share, "Share capture"))
+                    } catch (_: Exception) {}
+                }
+            },
+            onRename = { target ->
+                itemToRename = target
+            },
+            onDelete = { target ->
+                itemToDelete = target
+            },
+        )
 
         itemToRename?.let { target ->
             RenameTimelineItemDialog(
@@ -324,6 +329,9 @@ fun UsySnapRoot(
                 onDismiss = { itemToDelete = null },
                 onRemoveFromTimeline = {
                     viewModel.removeItemFromTimeline(target)
+                    if (selectedDetailItem?.id == target.id) {
+                        selectedDetailItem = null
+                    }
                     itemToDelete = null
                 },
                 onMoveToTrash = {
