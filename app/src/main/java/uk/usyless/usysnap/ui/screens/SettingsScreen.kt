@@ -129,18 +129,11 @@ fun SettingsScreen(
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
         item {
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(
-                    text = "Settings",
-                    style = MaterialTheme.typography.headlineLarge,
-                    fontWeight = FontWeight.Bold,
-                )
-                Text(
-                    text = "On-device LiteRT-LM models, raw AudioRecord capture & Snap Key timing",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
+            Text(
+                text = "Settings",
+                style = MaterialTheme.typography.headlineLarge,
+                fontWeight = FontWeight.Bold,
+            )
         }
 
         // On-Device AI Models (LiteRT-LM) Section
@@ -156,12 +149,12 @@ fun SettingsScreen(
                 ) {
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Text(
-                            text = "On-Device AI Models (LiteRT-LM)",
+                            text = "AI Models",
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.Bold,
                         )
                         Text(
-                            text = "100% offline with zero network permissions. All AI work runs in an isolated :ai process that exits when idle so Android reclaims 100% of GPU and native RAM while the Snap Key listener stays tiny. Changing either model purges the AI index to be recreated cleanly.",
+                            text = "Changing a model resets the AI index.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -202,7 +195,7 @@ fun SettingsScreen(
 
                     ModelSlotConfigBlock(
                         slot = ModelSlot.GEMMA_LLM,
-                        title = "Gemma 4 E4B (Transcription, Vision & Mind Space Q&A)",
+                        title = "Gemma 4 E4B",
                         selectedName = settings.gemmaModelName,
                         inspectedInfo = gemmaModelInfo,
                         selectedBackend = settings.gemmaBackend,
@@ -240,7 +233,7 @@ fun SettingsScreen(
 
                     ModelSlotConfigBlock(
                         slot = ModelSlot.EMBEDDING,
-                        title = "EmbeddingGemma 2 (Semantic Timeline Search)",
+                        title = "EmbeddingGemma 2",
                         selectedName = settings.embeddingModelName,
                         inspectedInfo = embeddingModelInfo,
                         selectedBackend = settings.embeddingBackend,
@@ -267,7 +260,7 @@ fun SettingsScreen(
 
                     // Transcription language quick chips
                     Text(
-                        text = "Transcription Language (Gemma 4 ASR Prompt)",
+                        text = "Transcription Language",
                         style = MaterialTheme.typography.labelLarge,
                         color = MaterialTheme.colorScheme.primary,
                     )
@@ -303,7 +296,7 @@ fun SettingsScreen(
                                 fontWeight = FontWeight.SemiBold,
                             )
                             Text(
-                                text = "Removes the picked .litertlm from Downloads once verified in app storage so it doesn't use double space.",
+                                text = "Remove source file after importing to save space.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -318,7 +311,7 @@ fun SettingsScreen(
 
                     // Direct drop folder hint for ADB / USB copy (avoids duplicating 3.65 GB)
                     Text(
-                        text = "Zero-Copy Models Folder (ADB / USB):",
+                        text = "Models Folder",
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.primary,
                     )
@@ -383,22 +376,14 @@ fun SettingsScreen(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
-                        Column(
+                        Text(
+                            text = "Indexing Reminders",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
                             modifier = Modifier
                                 .weight(1f)
                                 .padding(end = 12.dp),
-                        ) {
-                            Text(
-                                text = "Indexing Reminder Notifications",
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.Bold,
-                            )
-                            Text(
-                                text = "Reminds you periodically when unindexed captures are waiting. Skips re-sending if an unread reminder is still in your notification shade.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
+                        )
                         Switch(
                             checked = settings.indexingReminderEnabled,
                             onCheckedChange = onToggleIndexingReminder,
@@ -409,7 +394,7 @@ fun SettingsScreen(
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
 
                         Text(
-                            text = "Check Interval",
+                            text = "Interval",
                             style = MaterialTheme.typography.labelLarge,
                             color = MaterialTheme.colorScheme.primary,
                         )
@@ -431,19 +416,17 @@ fun SettingsScreen(
                         val startLabel = IndexingReminderScheduler.formatHourLabel(settings.indexingReminderStartHour)
                         val endLabel = IndexingReminderScheduler.formatHourLabel(settings.indexingReminderEndHour)
                         Text(
-                            text = "Allowed Hours Gate",
+                            text = "Allowed Hours",
                             style = MaterialTheme.typography.labelLarge,
                             color = MaterialTheme.colorScheme.primary,
                         )
-                        Text(
-                            text = if (settings.indexingReminderStartHour == settings.indexingReminderEndHour) {
-                                "Allowed 24 hours a day (no quiet hours)."
-                            } else {
-                                "Only send indexing reminders between $startLabel and $endLabel."
-                            },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
+                        if (settings.indexingReminderStartHour == settings.indexingReminderEndHour) {
+                            Text(
+                                text = "All day (24 hours)",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -479,12 +462,12 @@ fun SettingsScreen(
                 ) {
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Text(
-                            text = "Global Data Export & Import",
+                            text = "Backup & Restore",
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.Bold,
                         )
                         Text(
-                            text = "Exports all timeline items, voice recordings, imported photos, screenshots, AI transcripts/embeddings, saved chats, and settings into a single offline .zip archive (excludes multi-GB .litertlm model files).",
+                            text = "Exports timeline, media, chats, and settings to a .zip archive (excludes AI models).",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -563,14 +546,9 @@ fun SettingsScreen(
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Text(
-                        text = "AudioRecord Input Source",
+                        text = "Microphone Input",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold,
-                    )
-                    Text(
-                        text = "Try Unprocessed (Raw) or Camcorder on the Find X9 Pro to bypass low-bitrate voice-call mic filtering.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     Spacer(modifier = Modifier.height(4.dp))
 
@@ -639,13 +617,13 @@ fun SettingsScreen(
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     Text(
-                        text = "Output Format (AAC M4A & Lossless WAV)",
+                        text = "Audio Format",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold,
                     )
 
                     Text(
-                        text = "Sample Rate (hardware native: ${capabilities.nativeSampleRateHz / 1000} kHz)",
+                        text = "Sample Rate · ${capabilities.nativeSampleRateHz / 1000} kHz native",
                         style = MaterialTheme.typography.labelLarge,
                         color = MaterialTheme.colorScheme.primary,
                     )
@@ -758,14 +736,7 @@ fun SettingsScreen(
                             selected = settings.preferredInputDeviceId == null,
                             onClick = { onSelectInputDevice(null) },
                         )
-                        Column {
-                            Text("Auto (Recommended)", style = MaterialTheme.typography.titleSmall)
-                            Text(
-                                "Lets AudioRecord pick the best capsule for the selected source.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
+                        Text("Auto (Recommended)", style = MaterialTheme.typography.titleSmall)
                     }
 
                     capabilities.inputDevices.forEach { dev ->
@@ -839,7 +810,7 @@ fun SettingsScreen(
                             )
                         }
                         Text(
-                            text = "How long you hold the Snap Key before voice recording starts. Shorter presses trigger an instant screenshot on release.",
+                            text = "Hold duration before voice recording starts.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -878,7 +849,7 @@ fun SettingsScreen(
                             )
                         }
                         Text(
-                            text = "Max gap between clicks for double-press (flashlight) and triple-press (hands-free recording). Lower values make single-press screenshots snappier.",
+                            text = "Max gap between clicks for double and triple press.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -910,11 +881,11 @@ fun SettingsScreen(
                                 .padding(end = 12.dp),
                         ) {
                             Text(
-                                "Also Save Timeline Screenshots to Gallery",
+                                "Save Timeline Screenshots to Gallery",
                                 style = MaterialTheme.typography.titleSmall,
                             )
                             Text(
-                                "Off by default (Store in Timeline saves privately inside UsySnap only). Turn on to also save a lossless PNG copy to system Pictures/Screenshots/.",
+                                "Also save a copy to Pictures/Screenshots when storing in Timeline.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -937,7 +908,7 @@ fun SettingsScreen(
                         Column(modifier = Modifier.weight(1f)) {
                             Text("Recording Haptics", style = MaterialTheme.typography.titleSmall)
                             Text(
-                                "Crisp vibration tick when recording starts and double-tick when saved.",
+                                "Vibrate when recording starts and stops.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -960,7 +931,7 @@ fun SettingsScreen(
                         Column(modifier = Modifier.weight(1f)) {
                             Text("Snap Key Edge Popup", style = MaterialTheme.typography.titleSmall)
                             Text(
-                                "Shows a full-height live recording animation docked to the left bezel right next to the Find X9 Pro Snap Key (22.36% from top).",
+                                "Show recording indicator next to the Snap Key.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -993,7 +964,7 @@ fun SettingsScreen(
                                 Text("Vertical Fine-Tune", style = MaterialTheme.typography.titleSmall)
                                 Text(
                                     text = if (liveOffset == 0) {
-                                        "0 dp (Find X9 Pro default)"
+                                        "0 dp (Default)"
                                     } else if (liveOffset > 0) {
                                         "+$liveOffset dp (lower)"
                                     } else {
@@ -1015,7 +986,7 @@ fun SettingsScreen(
                             )
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 FilledTonalButton(onClick = { onPreviewPopup(liveOffset) }) {
-                                    Text("Preview Next to Key")
+                                    Text("Preview")
                                 }
                                 if (settings.popupVerticalOffsetDp != 0) {
                                     OutlinedButton(
@@ -1047,7 +1018,7 @@ fun SettingsScreen(
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Text(
-                        text = "OPPO Find X9 Pro Diagnostics",
+                        text = "Diagnostics",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold,
                     )
@@ -1057,7 +1028,7 @@ fun SettingsScreen(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     Text(
-                        text = "Dedicated logcat filter (zero wakeups when idle):",
+                        text = "Logcat filter",
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.primary,
                     )
@@ -1074,12 +1045,12 @@ fun SettingsScreen(
                     }
 
                     Text(
-                        text = "Hide ongoing notification:",
+                        text = "Notifications",
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.primary,
                     )
                     Text(
-                        text = "On Android 17 you can disable the \"Snap Key Listener\" channel (or all UsySnap notifications) without stopping background listening.",
+                        text = "Disable the \"Snap Key Listener\" channel to hide the ongoing notification.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -1090,13 +1061,13 @@ fun SettingsScreen(
                             } catch (_: Exception) {}
                         },
                     ) {
-                        Text("Open Notification Channels")
+                        Text("Notification Channels")
                     }
 
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
 
                     Text(
-                        text = "ADB permission command:",
+                        text = "ADB command",
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.primary,
                     )
@@ -1389,15 +1360,10 @@ private fun ModelSlotConfigBlock(
                 )
             }
         }
-        Text(
-            text = selectedBackend.detail,
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
 
-        // Direct 1-tap download links on Hugging Face (zero INTERNET permission needed)
+        // Direct download links on Hugging Face
         Text(
-            text = "1-Tap Direct Download (opens browser):",
+            text = "Download",
             style = MaterialTheme.typography.labelMedium,
             color = MaterialTheme.colorScheme.primary,
         )

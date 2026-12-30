@@ -153,7 +153,6 @@ fun UsySnapRoot(
                     setupStatus = setupStatus,
                     listenerStatus = listenerStatus,
                     recordingState = recordingState,
-                    timelineCount = timelineItems.size,
                     onStartListener = viewModel::startListener,
                     onStopListener = viewModel::stopListener,
                     onRestartListener = viewModel::restartListener,
@@ -166,7 +165,6 @@ fun UsySnapRoot(
                     onRequestNotificationPermission = onRequestNotificationPermission,
                     onConfirmNativeKeyOff = viewModel::setNativeKeyOffConfirmed,
                     onSkipBatteryStep = viewModel::setBatteryStepSkipped,
-                    onOpenTimeline = { activeTab = AppTab.TIMELINE },
                     onOpenSettings = { activeTab = AppTab.SETTINGS },
                     onCopyFeedback = viewModel::showMessage,
                 )

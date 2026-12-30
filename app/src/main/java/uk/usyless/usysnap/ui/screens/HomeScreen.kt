@@ -21,7 +21,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -65,7 +64,6 @@ fun HomeScreen(
     setupStatus: SetupStatus,
     listenerStatus: ListenerStatus,
     recordingState: LiveRecordingState,
-    timelineCount: Int,
     onStartListener: () -> Unit,
     onStopListener: () -> Unit,
     onRestartListener: () -> Unit,
@@ -78,7 +76,6 @@ fun HomeScreen(
     onRequestNotificationPermission: () -> Unit,
     onConfirmNativeKeyOff: (Boolean) -> Unit,
     onSkipBatteryStep: (Boolean) -> Unit,
-    onOpenTimeline: () -> Unit,
     onOpenSettings: () -> Unit,
     onCopyFeedback: (String) -> Unit,
 ) {
@@ -91,18 +88,11 @@ fun HomeScreen(
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
         item {
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(
-                    text = "UsySnap",
-                    style = MaterialTheme.typography.headlineLarge,
-                    fontWeight = FontWeight.Bold,
-                )
-                Text(
-                    text = "OPPO Find X9 Pro · Android 17 Snap Key",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
+            Text(
+                text = "UsySnap",
+                style = MaterialTheme.typography.headlineLarge,
+                fontWeight = FontWeight.Bold,
+            )
         }
 
         // Hero status card
@@ -173,7 +163,7 @@ fun HomeScreen(
                             modifier = Modifier.size(18.dp),
                         )
                         Text(
-                            text = "All permissions & Find X9 Pro setup complete",
+                            text = "Setup complete",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -198,7 +188,6 @@ fun HomeScreen(
         item {
             SinglePressActionCard(
                 accessibilityReady = setupStatus.hasAccessibility,
-                screenshotsTaken = listenerStatus.screenshotsTaken,
                 onTestScreenshot = onTestScreenshot,
                 onOpenAccessibility = {
                     try { context.startActivity(SetupChecker.accessibilitySettingsIntent()) } catch (_: Exception) {}
@@ -216,10 +205,8 @@ fun HomeScreen(
                 hasAudioPermission = setupStatus.hasRecordAudio,
                 recordingState = recordingState,
                 isHandsFreeRecording = listenerStatus.isHandsFreeRecording,
-                timelineCount = timelineCount,
                 onStartTestRecording = onStartTestRecording,
                 onStopTestRecording = onStopTestRecording,
-                onOpenTimeline = onOpenTimeline,
                 onOpenSettings = onOpenSettings,
             )
         }
@@ -314,8 +301,8 @@ private fun HeroStatusCard(
                                 "$secs · $src · $hint"
                             }
                             listenerStatus.isRunning -> listenerStatus.lastEventMessage
-                            setupStatus.hasReadLogs -> "Start from here so Android 17 grants log & mic access."
-                            else -> "Grant READ_LOGS via ADB and enable Screenshot Trigger below."
+                            setupStatus.hasReadLogs -> "Tap Start Listening to activate."
+                            else -> "Complete the setup steps below."
                         },
                         style = MaterialTheme.typography.bodyMedium,
                         color = contentColor.copy(alpha = 0.85f),
@@ -497,7 +484,7 @@ private fun SetupGuideCard(
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             Text(
-                text = "Find X9 Pro Setup Checklist",
+                text = "Setup Checklist",
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.Bold,
             )
@@ -508,9 +495,9 @@ private fun SetupGuideCard(
                 title = "Grant Log Reading via PC (ADB)",
                 done = setupStatus.hasReadLogs,
                 summary = if (setupStatus.hasReadLogs) {
-                    "Granted. UsySnap reads only uid=1000 KEYCODE_ACTION_BUTTON_CLICK."
+                    "Granted."
                 } else {
-                    "UsySnap uses no internet or wireless debugging permissions. Grant READ_LOGS once from your PC:"
+                    "Grant READ_LOGS once from your PC:"
                 },
             ) {
                 if (!setupStatus.hasReadLogs) {
@@ -554,10 +541,10 @@ private fun SetupGuideCard(
             // Step 2: Accessibility service for lossless PNG screenshots & overlays
             SetupStepBlock(
                 number = 2,
-                title = "Lossless PNG Screenshot & Overlay Service",
+                title = "Screenshot & Overlay Service",
                 done = setupStatus.hasAccessibility,
                 summary = if (setupStatus.hasAccessibility) {
-                    "Enabled. Single-press saves lossless PNGs with a floating preview; subscribes to zero accessibility events and reads zero window content."
+                    "Enabled."
                 } else {
                     "Enable \"UsySnap Screenshot & Edge Pill\" in Downloaded apps under Accessibility. If greyed out for a sideloaded APK, open App Info → ⋮ → Allow restricted settings first."
                 },
@@ -582,9 +569,9 @@ private fun SetupGuideCard(
                 title = "Microphone Access",
                 done = setupStatus.hasRecordAudio,
                 summary = if (setupStatus.hasRecordAudio) {
-                    "Granted. Ready for press-and-hold raw AudioRecord capture (works on lock screen too)."
+                    "Granted."
                 } else {
-                    "Required for press-and-hold high-quality voice recording. The green mic dot only lights up while you hold the Snap Key."
+                    "Required for voice note recording."
                 },
             ) {
                 if (!setupStatus.hasRecordAudio) {
@@ -602,7 +589,7 @@ private fun SetupGuideCard(
                 title = "Keep Alive on ColorOS",
                 done = setupStatus.isBatteryUnrestricted,
                 summary = if (setupStatus.isBatteryUnrestricted) {
-                    "Unrestricted battery active. Tip: also lock UsySnap in Recent Apps."
+                    "Unrestricted battery active."
                 } else {
                     "Exempt UsySnap from battery optimization, set Battery usage → Allow background activity / No restrictions, and lock UsySnap in Recents."
                 },
@@ -626,7 +613,7 @@ private fun SetupGuideCard(
                 number = 5,
                 title = "Optional Permissions",
                 done = setupStatus.hasReadMediaImages && setupStatus.hasNotifications,
-                summary = "New UsySnap PNG screenshots work without Photos permission. Allow Photos only for older ColorOS screenshots in Timeline, and Notifications only if you want reboot resume prompts.",
+                summary = "Photos is only needed for older gallery screenshots; Notifications for reboot prompts.",
             ) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     if (!setupStatus.hasReadMediaImages) {
@@ -699,7 +686,6 @@ private fun SetupStepBlock(
 @Composable
 private fun SinglePressActionCard(
     accessibilityReady: Boolean,
-    screenshotsTaken: Int,
     onTestScreenshot: () -> Unit,
     onOpenAccessibility: () -> Unit,
 ) {
@@ -729,14 +715,9 @@ private fun SinglePressActionCard(
                         color = MaterialTheme.colorScheme.primary,
                     )
                     Text(
-                        text = "Lossless PNG Screenshot",
+                        text = "Screenshot",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold,
-                    )
-                    Text(
-                        text = "Fires when unlocked. Tap Store in Timeline to save privately inside UsySnap only; otherwise it saves as a lossless PNG to Pictures/Screenshots (with Share and ColorOS Photos editing).",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
             }
@@ -752,12 +733,6 @@ private fun SinglePressActionCard(
                     FilledTonalButton(onClick = onOpenAccessibility) {
                         Text("Enable Service")
                     }
-                }
-                if (screenshotsTaken > 0) {
-                    AssistChip(
-                        onClick = {},
-                        label = { Text("$screenshotsTaken taken") },
-                    )
                 }
             }
         }
@@ -795,11 +770,6 @@ private fun DoublePressFlashlightCard(
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.SemiBold,
                 )
-                Text(
-                    text = "Works even with the screen off. Zero extra permissions required.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
             }
         }
     }
@@ -811,10 +781,8 @@ private fun PressAndHoldActionCard(
     hasAudioPermission: Boolean,
     recordingState: LiveRecordingState,
     isHandsFreeRecording: Boolean,
-    timelineCount: Int,
     onStartTestRecording: () -> Unit,
     onStopTestRecording: () -> Unit,
-    onOpenTimeline: () -> Unit,
     onOpenSettings: () -> Unit,
 ) {
     Card(
@@ -838,17 +806,17 @@ private fun PressAndHoldActionCard(
                 }
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "Press & Hold (${settings.holdThresholdMs} ms) · Triple Press (Hands-Free)",
+                        text = "Press & Hold · Triple Press",
                         style = MaterialTheme.typography.labelLarge,
                         color = MaterialTheme.colorScheme.primary,
                     )
                     Text(
-                        text = if (isHandsFreeRecording) "Voice Note (Hands-Free Active)" else "Studio Voice Note",
+                        text = if (isHandsFreeRecording) "Voice Note (Hands-Free)" else "Voice Note",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold,
                     )
                     Text(
-                        text = "${settings.audioSource.label} · ${settings.sampleRate.label} · ${settings.encoding.shortLabel} · ${settings.channelMode.label}. Triple-press to start hands-free, press once to stop.",
+                        text = "${settings.audioSource.label} · ${settings.sampleRate.label} · ${settings.encoding.shortLabel} · ${settings.channelMode.label}",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -906,12 +874,6 @@ private fun PressAndHoldActionCard(
 
                 TextButton(onClick = onOpenSettings) {
                     Text("Input")
-                }
-
-                if (timelineCount > 0) {
-                    TextButton(onClick = onOpenTimeline) {
-                        Text("$timelineCount in Timeline")
-                    }
                 }
             }
         }

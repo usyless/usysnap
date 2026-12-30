@@ -260,9 +260,9 @@ private fun SavedChatsScreenContent(
                     )
                     Text(
                         text = if (trimmedQuery.isNotEmpty()) {
-                            "No saved chat titles, questions, or answers matched \"$trimmedQuery\"."
+                            "No saved chats matched \"$trimmedQuery\"."
                         } else {
-                            "Mind Space chats are temporary by default. Tap Save on any chat to keep it here and continue later."
+                            "Tap Save on any chat to keep it here."
                         },
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,

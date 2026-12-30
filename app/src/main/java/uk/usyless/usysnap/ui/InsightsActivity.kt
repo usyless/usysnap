@@ -76,7 +76,6 @@ import uk.usyless.usysnap.ai.IndexingPhase
 import uk.usyless.usysnap.ai.IndexingState
 import uk.usyless.usysnap.audio.PlaybackState
 import uk.usyless.usysnap.data.SuggestionCategory
-import uk.usyless.usysnap.data.TimelineDatabase
 import uk.usyless.usysnap.data.TimelineItem
 import uk.usyless.usysnap.data.TimelineItemType
 import uk.usyless.usysnap.data.TimelineSuggestion
@@ -393,10 +392,10 @@ private fun InsightsScreenContent(
                     )
                     Text(
                         text = when {
-                            !hasGemma -> "Add Gemma 4 E4B in Settings and index your captures to generate Mind Space insights."
-                            !hasIndexedItems -> "Index your voice notes, screenshots, photos, or text notes from the Timeline first."
-                            hiddenCount > 0 -> "Every recent highlight has been hidden. Hidden insights stay suppressed for ${TimelineDatabase.SUGGESTION_RETENTION_DAYS} days so they won't reappear on future runs."
-                            else -> "Tap Refresh to scan your recent captures from the last 14 days for tasks, upcoming events, places, and ideas."
+                            !hasGemma -> "Add Gemma 4 E4B in Settings to generate insights."
+                            !hasIndexedItems -> "Index your captures from the Timeline first."
+                            hiddenCount > 0 -> "All recent insights are hidden."
+                            else -> "Tap Refresh to scan recent captures for highlights."
                         },
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -451,26 +450,6 @@ private fun InsightsScreenContent(
                         onOpenSourceItem = onOpenSourceItem,
                         onScheduleFeedback = onScheduleFeedback,
                     )
-                }
-
-                item(key = "retention_footer", contentType = "footer") {
-                    Surface(
-                        shape = RoundedCornerShape(18.dp),
-                        color = MaterialTheme.colorScheme.surfaceContainerLow,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(top = 4.dp),
-                    ) {
-                        Text(
-                            text = "New captures add insights incrementally without replacing existing ones. " +
-                                "Active insights (up to ${TimelineDatabase.MAX_ACTIVE_SUGGESTIONS}) and hidden insights " +
-                                "(up to ${TimelineDatabase.MAX_HIDDEN_SUGGESTIONS}) auto-expire after " +
-                                "${TimelineDatabase.SUGGESTION_RETENTION_DAYS} days.",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(14.dp),
-                        )
-                    }
                 }
             }
         }

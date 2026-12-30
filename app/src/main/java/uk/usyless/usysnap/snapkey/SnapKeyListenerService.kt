@@ -37,8 +37,6 @@ data class ListenerStatus(
     val hasMicForegroundCapability: Boolean = false,
     val isHandsFreeRecording: Boolean = false,
     val isTorchOn: Boolean = false,
-    val screenshotsTaken: Int = 0,
-    val recordingsSaved: Int = 0,
     val lastEventMessage: String = "Idle",
 )
 
@@ -189,7 +187,7 @@ class SnapKeyListenerService : Service() {
             _statusFlow.value = _statusFlow.value.copy(
                 isRunning = true,
                 hasMicForegroundCapability = hasMicCap,
-                lastEventMessage = "Listening for Find X9 Pro Snap Key",
+                lastEventMessage = "Listening for Snap Key",
             )
 
             val thread = Thread({
@@ -245,10 +243,8 @@ class SnapKeyListenerService : Service() {
             ),
         )
         if (ok) {
-            val count = _statusFlow.value.screenshotsTaken + 1
             _statusFlow.value = _statusFlow.value.copy(
-                screenshotsTaken = count,
-                lastEventMessage = "Capturing lossless PNG screenshot…",
+                lastEventMessage = "Capturing screenshot…",
             )
         } else {
             _statusFlow.value = _statusFlow.value.copy(
@@ -321,17 +317,15 @@ class SnapKeyListenerService : Service() {
             vibrateStop()
         }
         if (saved != null) {
-            val count = _statusFlow.value.recordingsSaved + 1
             val secs = "%.1fs".format(saved.durationMs / 1000.0)
             _statusFlow.value = _statusFlow.value.copy(
                 isHandsFreeRecording = false,
-                recordingsSaved = count,
                 lastEventMessage = "Saved voice note ($secs)",
             )
         } else {
             _statusFlow.value = _statusFlow.value.copy(
                 isHandsFreeRecording = false,
-                lastEventMessage = "Listening for Find X9 Pro Snap Key",
+                lastEventMessage = "Listening for Snap Key",
             )
         }
     }

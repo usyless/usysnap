@@ -15,37 +15,37 @@ enum class AudioSourceOption(
         sourceId = MediaRecorder.AudioSource.UNPROCESSED,
         label = "Unprocessed (Raw)",
         shortLabel = "RAW",
-        description = "Direct raw microphone signal without AGC, noise suppression, or voice-band filtering. Best fidelity when supported.",
+        description = "Raw mic signal without processing",
     ),
     CAMCORDER(
         sourceId = MediaRecorder.AudioSource.CAMCORDER,
         label = "Camcorder (Wideband)",
         shortLabel = "CAMCORDER",
-        description = "Video-capture microphone path. Often engages OPPO's higher-SNR wide-frequency mics with richer audio.",
+        description = "Wideband video microphone path",
     ),
     VOICE_PERFORMANCE(
         sourceId = MediaRecorder.AudioSource.VOICE_PERFORMANCE,
         label = "Voice Performance",
         shortLabel = "VOCAL",
-        description = "Low-latency vocal capture path tuned for natural singing and close-mic clarity.",
+        description = "Low-latency close-mic vocal capture",
     ),
     VOICE_RECOGNITION(
         sourceId = MediaRecorder.AudioSource.VOICE_RECOGNITION,
         label = "Voice Recognition",
         shortLabel = "SPEECH",
-        description = "Speech-optimized input with reduced aggressive gain pumping; great for future transcription.",
+        description = "Tuned for speech and transcription",
     ),
     MIC(
         sourceId = MediaRecorder.AudioSource.MIC,
         label = "Standard Microphone",
         shortLabel = "MIC",
-        description = "Default primary microphone with system speech processing enabled.",
+        description = "Primary microphone with system processing",
     ),
     DEFAULT(
         sourceId = MediaRecorder.AudioSource.DEFAULT,
         label = "System Default",
         shortLabel = "DEFAULT",
-        description = "Standard Android fallback input source.",
+        description = "System default input",
     ),
 }
 
@@ -55,10 +55,10 @@ enum class SampleRateOption(
     val label: String,
     val detail: String,
 ) {
-    HZ_48000(48_000, "48 kHz", "Native Android hardware rate (zero resampling)"),
-    HZ_96000(96_000, "96 kHz", "Hi-Res capture (falls back to 48 kHz if unsupported)"),
-    HZ_44100(44_100, "44.1 kHz", "CD-standard sample rate"),
-    HZ_16000(16_000, "16 kHz", "Compact speech rate (native for Whisper/ASR)"),
+    HZ_48000(48_000, "48 kHz", "Native hardware rate"),
+    HZ_96000(96_000, "96 kHz", "Hi-Res (falls back to 48 kHz if unsupported)"),
+    HZ_44100(44_100, "44.1 kHz", "CD standard"),
+    HZ_16000(16_000, "16 kHz", "Compact speech rate"),
 }
 
 @Serializable
@@ -82,7 +82,7 @@ enum class AudioEncodingOption(
         aacBitrateBps = 256_000,
         label = "AAC 256 kbps (M4A)",
         shortLabel = "AAC 256k",
-        detail = "Transparent studio-grade compressed audio (~1.9 MB/min), universal playback",
+        detail = "High bitrate (~1.9 MB/min)",
     ),
     AAC_192(
         audioFormat = AudioFormat.ENCODING_PCM_16BIT,
@@ -93,7 +93,7 @@ enum class AudioEncodingOption(
         aacBitrateBps = 192_000,
         label = "AAC 192 kbps (M4A)",
         shortLabel = "AAC 192k",
-        detail = "High-quality compressed audio (~1.4 MB/min), great quality/size balance",
+        detail = "Balanced quality and size (~1.4 MB/min)",
     ),
     AAC_128(
         audioFormat = AudioFormat.ENCODING_PCM_16BIT,
@@ -104,7 +104,7 @@ enum class AudioEncodingOption(
         aacBitrateBps = 128_000,
         label = "AAC 128 kbps (M4A)",
         shortLabel = "AAC 128k",
-        detail = "Compact crisp voice notes (~0.95 MB/min)",
+        detail = "Compact voice notes (~0.95 MB/min)",
     ),
     PCM_FLOAT_32(
         audioFormat = AudioFormat.ENCODING_PCM_FLOAT,
@@ -115,7 +115,7 @@ enum class AudioEncodingOption(
         aacBitrateBps = 0,
         label = "32-bit Float WAV",
         shortLabel = "32f WAV",
-        detail = "Lossless, maximum dynamic range & zero digital clipping",
+        detail = "Lossless 32-bit float",
     ),
     PCM_24(
         audioFormat = AudioFormat.ENCODING_PCM_24BIT_PACKED,
@@ -126,7 +126,7 @@ enum class AudioEncodingOption(
         aacBitrateBps = 0,
         label = "24-bit PCM WAV",
         shortLabel = "24-bit WAV",
-        detail = "Lossless high-resolution studio integer PCM",
+        detail = "Lossless 24-bit PCM",
     ),
     PCM_16(
         audioFormat = AudioFormat.ENCODING_PCM_16BIT,
@@ -137,7 +137,7 @@ enum class AudioEncodingOption(
         aacBitrateBps = 0,
         label = "16-bit PCM WAV",
         shortLabel = "16-bit WAV",
-        detail = "Lossless uncompressed WAV compatible with all players",
+        detail = "Lossless 16-bit PCM",
     );
 
     val isCompressedAac: Boolean
@@ -155,13 +155,13 @@ enum class ChannelModeOption(
         channelMask = AudioFormat.CHANNEL_IN_MONO,
         channelCount = 1,
         label = "Mono",
-        detail = "Focused voice capture, half the file size",
+        detail = "Single channel, smaller files",
     ),
     STEREO(
         channelMask = AudioFormat.CHANNEL_IN_STEREO,
         channelCount = 2,
         label = "Stereo",
-        detail = "Captures multi-microphone spatial audio when supported",
+        detail = "Dual channel when supported",
     ),
 }
 

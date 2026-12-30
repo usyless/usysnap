@@ -21,7 +21,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -49,7 +48,6 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import uk.usyless.usysnap.R
 import uk.usyless.usysnap.UsySnapApp
-import uk.usyless.usysnap.data.TimelineDatabase
 import uk.usyless.usysnap.data.TimelineItem
 import uk.usyless.usysnap.data.TimelineSuggestion
 import uk.usyless.usysnap.ui.theme.UsySnapTheme
@@ -218,7 +216,7 @@ private fun HiddenInsightsScreenContent(
                         fontWeight = FontWeight.Bold,
                     )
                     Text(
-                        text = "${hiddenSuggestions.size} hidden · kept ${TimelineDatabase.SUGGESTION_RETENTION_DAYS} days (max ${TimelineDatabase.MAX_HIDDEN_SUGGESTIONS})",
+                        text = "${hiddenSuggestions.size} hidden",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -256,7 +254,7 @@ private fun HiddenInsightsScreenContent(
                         fontWeight = FontWeight.SemiBold,
                     )
                     Text(
-                        text = "When you hide an insight, it moves here and stays suppressed across future Insights runs for ${TimelineDatabase.SUGGESTION_RETENTION_DAYS} days (capped at ${TimelineDatabase.MAX_HIDDEN_SUGGESTIONS} entries).",
+                        text = "Hidden insights appear here and won't be suggested again.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -286,23 +284,6 @@ private fun HiddenInsightsScreenContent(
                         onOpenSourceItem = onOpenSourceItem,
                         onScheduleFeedback = onScheduleFeedback,
                     )
-                }
-
-                item(key = "hidden_info_footer", contentType = "footer") {
-                    Surface(
-                        shape = RoundedCornerShape(18.dp),
-                        color = MaterialTheme.colorScheme.surfaceContainerLow,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(top = 4.dp),
-                    ) {
-                        Text(
-                            text = "Hidden insights are automatically pruned after ${TimelineDatabase.SUGGESTION_RETENTION_DAYS} days or once more than ${TimelineDatabase.MAX_HIDDEN_SUGGESTIONS} are stored. Deleting an entry allows Gemma 4 to suggest it again if its capture is still in the 14-day window.",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(14.dp),
-                        )
-                    }
                 }
             }
         }

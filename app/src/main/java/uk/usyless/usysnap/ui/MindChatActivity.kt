@@ -600,7 +600,7 @@ private fun MindChatScreenContent(
                                 fontWeight = FontWeight.Bold,
                             )
                             Text(
-                                text = "This conversation has filled Gemma 4's ${session.contextMaxTokens}-token on-device context window. You can save it for later or start a new chat to keep asking questions.",
+                                text = "Save this chat or start a new one to continue.",
                                 style = MaterialTheme.typography.bodySmall,
                             )
                             Button(

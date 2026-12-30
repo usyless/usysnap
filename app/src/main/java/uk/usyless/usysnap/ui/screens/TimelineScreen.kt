@@ -845,7 +845,7 @@ fun TimelineScreen(
                                         isTextFilterActive ->
                                             "No titles, transcripts, OCR text, or tags matched \"${searchState.query.trim()}\"."
                                         items.isEmpty() ->
-                                            "Tap the Snap Key to capture screenshots, or press & hold / triple-press to record voice notes. Then run Index whenever you want Gemma 4 & EmbeddingGemma 2 to transcribe and index them."
+                                            "Use the Snap Key to capture screenshots or voice notes, or add one above."
                                         else -> "Switch filters above to see your other captures."
                                     },
                                     style = MaterialTheme.typography.bodyMedium,
@@ -958,7 +958,7 @@ fun TimelineScreen(
                         value = noteTitle,
                         onValueChange = { noteTitle = it },
                         singleLine = true,
-                        label = { Text("Title (optional — Gemma 4 can name it)") },
+                        label = { Text("Title (optional)") },
                         modifier = Modifier.fillMaxWidth(),
                     )
                     OutlinedTextField(
@@ -1255,8 +1255,8 @@ private fun ManualIndexingBar(
                             isCancelling -> "Cancelling indexing…"
                             indexingState.isRunning -> indexingState.phase.label
                             hasError -> "Indexing stopped with error"
-                            !modelsReady -> "On-Device AI Models Not Set"
-                            totalItems == 0 -> "Manual Indexing Ready"
+                            !modelsReady -> "AI Models Not Set"
+                            totalItems == 0 -> "Ready to index"
                             pendingCount > 0 -> "$pendingCount of $totalItems pending indexing"
                             else -> "All $totalItems captures indexed"
                         },
@@ -1264,20 +1264,22 @@ private fun ManualIndexingBar(
                         fontWeight = FontWeight.Bold,
                         color = contentColor,
                     )
-                    Text(
-                        text = when {
-                            isCancelling -> indexingState.currentDetail.ifBlank { "Stopping active model & freeing memory…" }
-                            indexingState.isRunning -> indexingState.currentDetail
-                            hasError -> indexingState.lastError.orEmpty()
-                            !modelsReady -> "Add Gemma 4 E4B & EmbeddingGemma 2 in Settings (100% offline, zero idle battery)."
-                            !hasGemma -> "EmbeddingGemma 2 ready · Add Gemma 4 E4B for transcription & Q&A."
-                            !hasEmbed -> "Gemma 4 E4B ready · Add EmbeddingGemma 2 for semantic search."
-                            pendingCount == 0 && totalItems > 0 -> "Up to date. Tap Insights to scan recent captures for new highlights."
-                            else -> "Runs only when you toggle it on. Models unload automatically when finished."
-                        },
-                        style = MaterialTheme.typography.bodySmall,
-                        color = secondaryContentColor,
-                    )
+                    val subtitle = when {
+                        isCancelling -> indexingState.currentDetail.ifBlank { "Stopping active model…" }
+                        indexingState.isRunning -> indexingState.currentDetail
+                        hasError -> indexingState.lastError.orEmpty()
+                        !modelsReady -> "Add models in Settings to enable indexing."
+                        !hasGemma -> "EmbeddingGemma 2 ready · Add Gemma 4 E4B for transcription & Q&A."
+                        !hasEmbed -> "Gemma 4 E4B ready · Add EmbeddingGemma 2 for semantic search."
+                        else -> ""
+                    }
+                    if (subtitle.isNotBlank()) {
+                        Text(
+                            text = subtitle,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = secondaryContentColor,
+                        )
+                    }
                 }
 
                 if (!modelsReady) {
@@ -1406,8 +1408,8 @@ private fun MindSpaceSearchBar(
                     Text(
                         when {
                             aiBlockedByIndex -> "AI search & chat paused while indexing…"
-                            isTextMode -> "Filter timeline text (instant, no AI)…"
-                            isStandaloneMode -> "Chat directly with Gemma 4 (no timeline context)…"
+                            isTextMode -> "Filter timeline text…"
+                            isStandaloneMode -> "Ask Gemma 4…"
                             else -> "Search captures or ask Mind Space…"
                         },
                     )

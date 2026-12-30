@@ -304,7 +304,7 @@ class ModelStorageManager(private val context: Context) {
         val GEMMA_DOWNLOAD_LINKS: List<ModelDownloadOption> = listOf(
             ModelDownloadOption(
                 title = "Gemma 4 E4B (LiteRT-LM)",
-                subtitle = "Direct .litertlm · Multimodal audio + vision + text (~3.65 GB)",
+                subtitle = "Audio + vision + text (~3.65 GB)",
                 url = "https://huggingface.co/litert-community/gemma-4-E4B-it-litert-lm/resolve/main/gemma-4-E4B-it.litertlm?download=true",
                 repoUrl = "https://huggingface.co/litert-community/gemma-4-E4B-it-litert-lm",
             ),
@@ -313,25 +313,25 @@ class ModelStorageManager(private val context: Context) {
         val EMBEDDING_DOWNLOAD_LINKS: List<ModelDownloadOption> = listOf(
             ModelDownloadOption(
                 title = "EmbeddingGemma 2 Text + Vision 440M · MT6993 NPU (Recommended)",
-                subtitle = "Direct .litertlm · MediaTek Dimensity 9500 NPU text + vision embeddings (FP16-safe)",
+                subtitle = "Dimensity 9500 NPU · Text + vision",
                 url = "https://huggingface.co/usyless/embeddinggemma-2-mt6993-npu/resolve/main/embeddinggemma-2-text-vision-440m_MT6993_FP16SAFE.litertlm?download=true",
                 repoUrl = "https://huggingface.co/usyless/embeddinggemma-2-mt6993-npu/blob/main/embeddinggemma-2-text-vision-440m_MT6993_FP16SAFE.litertlm",
             ),
             ModelDownloadOption(
                 title = "EmbeddingGemma 2 Text + Vision 440M (GPU / CPU)",
-                subtitle = "Direct .litertlm · Multimodal text & screenshot embeddings (~517 MB)",
+                subtitle = "Text + vision (~517 MB)",
                 url = "https://huggingface.co/litert-community/embeddinggemma-2-text-vision-440m-litert-lm/resolve/main/embeddinggemma-2-text-vision-440m.litertlm?download=true",
                 repoUrl = "https://huggingface.co/litert-community/embeddinggemma-2-text-vision-440m-litert-lm",
             ),
             ModelDownloadOption(
                 title = "EmbeddingGemma 2 Text 270M",
-                subtitle = "Direct .litertlm · Fastest & lightest text-only embeddings (~230 MB)",
+                subtitle = "Text only (~230 MB)",
                 url = "https://huggingface.co/litert-community/embeddinggemma-2-text-270m-litert-lm/resolve/main/embeddinggemma-2-text-270m.litertlm?download=true",
                 repoUrl = "https://huggingface.co/litert-community/embeddinggemma-2-text-270m-litert-lm",
             ),
             ModelDownloadOption(
                 title = "EmbeddingGemma 2 Multimodal 740M",
-                subtitle = "Direct .litertlm · Full multimodal unified vector space (~614 MB)",
+                subtitle = "Text + vision (~614 MB)",
                 url = "https://huggingface.co/litert-community/embeddinggemma-2-740m-litert-lm/resolve/main/embeddinggemma-2-740m.litertlm?download=true",
                 repoUrl = "https://huggingface.co/litert-community/embeddinggemma-2-740m-litert-lm",
             ),
