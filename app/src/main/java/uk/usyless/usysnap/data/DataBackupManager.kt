@@ -480,16 +480,14 @@ class DataBackupManager(
                 error("Backup manifest could not be parsed: ${err.message}")
             }
 
-            onProgress("Restoring media files…")
-            replaceDirectoryContents(stagedRecordings, timelineRepository.recordingsDir)
-            replaceDirectoryContents(stagedPhotos, timelineRepository.photosDir)
-            replaceDirectoryContents(stagedThumbs, timelineRepository.thumbsDir)
-
+            // Prepare all media inside stagingRoot BEFORE modifying SQLite or touching live
+            // directories so a failed DB restore never destroys existing user media.
             // For screenshots whose original MediaStore URI isn't readable on this device, promote
-            // the bundled screenshot copy into photosDir so the image remains fully intact & searchable.
+            // the bundled screenshot copy into stagedPhotos so the image remains intact & searchable.
+            onProgress("Preparing staged media…")
             val restoredItems = payload.items.map { dto ->
                 var resolvedLocalImage = dto.localImageFileName?.takeIf {
-                    File(timelineRepository.photosDir, it).exists()
+                    File(stagedPhotos, it).exists()
                 }
                 if (dto.type == TimelineItemType.SCREENSHOT && resolvedLocalImage == null) {
                     val mediaReadable = !dto.mediaUri.isNullOrBlank() && runCatching {
@@ -501,8 +499,10 @@ class DataBackupManager(
                     if (!mediaReadable && !bundledName.isNullOrBlank()) {
                         val bundledFile = File(stagedScreenshots, bundledName)
                         if (bundledFile.exists()) {
-                            val targetFile = File(timelineRepository.photosDir, bundledName)
-                            bundledFile.copyTo(targetFile, overwrite = true)
+                            val targetFile = File(stagedPhotos, bundledName)
+                            if (!bundledFile.renameTo(targetFile)) {
+                                bundledFile.copyTo(targetFile, overwrite = true)
+                            }
                             resolvedLocalImage = bundledName
                         }
                     }
@@ -528,11 +528,23 @@ class DataBackupManager(
 
             val restoredSuggestions = payload.suggestions.map { it.toDomain() }
 
+            // Restore SQLite inside an atomic transaction first; only swap live media directories
+            // once the database commit succeeds (and before publishing the new StateFlows to UI).
             timelineRepository.replaceAllFromBackup(
                 items = restoredItems,
                 chunks = restoredChunks,
                 suggestions = restoredSuggestions,
                 savedChats = payload.savedChats,
+                beforePublish = {
+                    onProgress("Restoring media files…")
+                    swapMediaDirectoriesAtomically(
+                        listOf(
+                            stagedRecordings to timelineRepository.recordingsDir,
+                            stagedPhotos to timelineRepository.photosDir,
+                            stagedThumbs to timelineRepository.thumbsDir,
+                        ),
+                    )
+                },
             )
 
             onProgress("Restoring preferences…")
@@ -564,16 +576,52 @@ class DataBackupManager(
         }
     }
 
-    private fun replaceDirectoryContents(sourceDir: File, targetDir: File) {
-        targetDir.mkdirs()
-        targetDir.listFiles()?.forEach { it.deleteRecursively() }
-        sourceDir.listFiles()?.forEach { src ->
-            if (src.isFile) {
-                val dst = File(targetDir, src.name)
-                if (!src.renameTo(dst)) {
-                    src.copyTo(dst, overwrite = true)
+    private fun swapMediaDirectoriesAtomically(pairs: List<Pair<File, File>>) {
+        val stamp = System.currentTimeMillis()
+        val swapped = ArrayList<Triple<File, File?, Boolean>>(pairs.size)
+        try {
+            for ((index, pair) in pairs.withIndex()) {
+                val (stagedDir, targetDir) = pair
+                val parent = targetDir.parentFile ?: error("Missing parent directory for ${targetDir.path}")
+                parent.mkdirs()
+                val backupDir = File(parent, "${targetDir.name}.backup_${stamp}_$index")
+                if (backupDir.exists()) backupDir.deleteRecursively()
+
+                val hadExisting = targetDir.exists()
+                if (hadExisting && !targetDir.renameTo(backupDir)) {
+                    error("Could not stage backup of existing directory ${targetDir.name}")
                 }
+                swapped.add(Triple(targetDir, if (hadExisting) backupDir else null, hadExisting))
+
+                if (!stagedDir.renameTo(targetDir)) {
+                    targetDir.mkdirs()
+                    stagedDir.listFiles()?.forEach { src ->
+                        if (src.isFile) {
+                            src.copyTo(File(targetDir, src.name), overwrite = true)
+                        }
+                    }
+                }
+                targetDir.mkdirs()
             }
+            swapped.forEach { (_, backupDir, _) ->
+                backupDir?.deleteRecursively()
+            }
+        } catch (t: Throwable) {
+            for ((targetDir, backupDir, hadExisting) in swapped.asReversed()) {
+                try {
+                    if (targetDir.exists()) targetDir.deleteRecursively()
+                    if (hadExisting && backupDir != null && backupDir.exists()) {
+                        if (!backupDir.renameTo(targetDir)) {
+                            targetDir.mkdirs()
+                            backupDir.copyRecursively(targetDir, overwrite = true)
+                            backupDir.deleteRecursively()
+                        }
+                    } else {
+                        targetDir.mkdirs()
+                    }
+                } catch (_: Throwable) {}
+            }
+            throw t
         }
     }
 

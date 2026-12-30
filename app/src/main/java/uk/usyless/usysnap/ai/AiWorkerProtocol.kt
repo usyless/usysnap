@@ -29,6 +29,7 @@ object AiWorkerProtocol {
     const val MSG_INSPECT_RESULT = 106
     const val MSG_WORKER_ERROR = 107
     const val MSG_SEARCH_CANCELLED = 108
+    const val MSG_SHUTDOWN_ACK = 109
 
     const val KEY_PAYLOAD_JSON = "payload_json"
     const val KEY_REQUEST_ID = "request_id"

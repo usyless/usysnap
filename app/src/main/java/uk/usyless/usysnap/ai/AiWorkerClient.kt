@@ -25,6 +25,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import uk.usyless.usysnap.data.AppSettings
@@ -70,6 +71,7 @@ class AiWorkerClient(
     private val pendingSearches = ConcurrentHashMap<String, CompletableDeferred<SearchResultPayload>>()
     private val searchProgressCallbacks = ConcurrentHashMap<String, (String) -> Unit>()
     private val pendingInspections = ConcurrentHashMap<String, CompletableDeferred<InspectedModelInfo?>>()
+    private val pendingShutdownAcks = ConcurrentHashMap<String, CompletableDeferred<Unit>>()
 
     private val incomingHandler = object : Handler(Looper.getMainLooper()) {
         override fun handleMessage(msg: Message) {
@@ -166,6 +168,16 @@ class AiWorkerClient(
                         }
                         pendingInspections.remove(reqId)?.complete(parsed)
                         scheduleShutdownIfIdle(delayMs = POST_INDEX_SHUTDOWN_DELAY_MS)
+                    }
+                }
+
+                AiWorkerProtocol.MSG_SHUTDOWN_ACK -> {
+                    if (reqId != null) {
+                        pendingShutdownAcks.remove(reqId)?.complete(Unit)
+                    } else {
+                        pendingShutdownAcks.keys.toList().forEach { key ->
+                            pendingShutdownAcks.remove(key)?.complete(Unit)
+                        }
                     }
                 }
 
@@ -440,9 +452,18 @@ class AiWorkerClient(
      */
     fun shutdownWorkerNow() {
         scope.launch {
-            idleShutdownJob?.cancel()
-            shutdownLocked()
+            shutdownWorkerAndWait()
         }
+    }
+
+    /**
+     * Immediately shuts down `:ai` and suspends until `:ai` acknowledges that all native models
+     * are unloaded and its SQLite database connection is closed (or disconnects / times out),
+     * then unbinds so `:ai` exits cleanly without racing main-process DB operations.
+     */
+    suspend fun shutdownWorkerAndWait() {
+        idleShutdownJob?.cancel()
+        shutdownLocked()
     }
 
     private fun scheduleShutdownIfIdle(delayMs: Long) {
@@ -462,9 +483,22 @@ class AiWorkerClient(
         bindMutex.withLock {
             val remote = remoteMessenger
             if (remote != null) {
-                try {
-                    sendRemote(remote, AiWorkerProtocol.MSG_SHUTDOWN, null)
-                } catch (_: Exception) {}
+                val reqId = UUID.randomUUID().toString()
+                val ack = CompletableDeferred<Unit>()
+                pendingShutdownAcks[reqId] = ack
+                val sent = try {
+                    sendRemote(remote, AiWorkerProtocol.MSG_SHUTDOWN, null, requestId = reqId)
+                    true
+                } catch (_: Exception) {
+                    pendingShutdownAcks.remove(reqId)
+                    false
+                }
+                if (sent) {
+                    withTimeoutOrNull(SHUTDOWN_ACK_TIMEOUT_MS) {
+                        ack.await()
+                    }
+                    pendingShutdownAcks.remove(reqId)
+                }
             }
             if (isBound) {
                 try {
@@ -546,11 +580,15 @@ class AiWorkerClient(
         pendingInspections.keys.toList().forEach { id ->
             pendingInspections.remove(id)?.completeExceptionally(err)
         }
+        pendingShutdownAcks.keys.toList().forEach { id ->
+            pendingShutdownAcks.remove(id)?.complete(Unit)
+        }
     }
 
     companion object {
         private const val TAG = "AiWorkerClient"
         private const val POST_INDEX_SHUTDOWN_DELAY_MS = 1_500L
+        private const val SHUTDOWN_ACK_TIMEOUT_MS = 5_000L
         /** Keeps the last search/chat model warm in `:ai` for follow-ups while the app is open. */
         private const val SEARCH_KEEP_ALIVE_MS = 90_000L
     }

@@ -16,6 +16,7 @@ import uk.usyless.usysnap.data.VoiceNote
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -25,6 +26,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileOutputStream
@@ -143,66 +145,81 @@ class HighQualityAudioRecorder(
         return true
     }
 
-    suspend fun stopAndSave(): VoiceNote? = mutex.withLock {
-        val record = activeRecord ?: return null
-        val file = activeFile ?: return null
-        val config = activeConfig ?: return null
-        val job = writerJob
-        val startedAt = activeStartedAtMs
+    suspend fun stopAndSave(): VoiceNote? = withContext(Dispatchers.IO + NonCancellable) {
+        mutex.withLock {
+            val record = activeRecord ?: return@withLock null
+            val file = activeFile ?: return@withLock null
+            val config = activeConfig ?: return@withLock null
+            val job = writerJob
+            val startedAt = activeStartedAtMs
 
-        activeRecord = null
-        activeFile = null
-        activeConfig = null
-        writerJob = null
+            activeRecord = null
+            activeFile = null
+            activeConfig = null
+            writerJob = null
 
-        try { record.stop() } catch (_: Exception) {}
-        job?.cancelAndJoin()
-        try { record.release() } catch (_: Exception) {}
+            try { record.stop() } catch (_: Exception) {}
+            job?.cancelAndJoin()
+            try { record.release() } catch (_: Exception) {}
 
-        val bytesWritten = totalBytesWritten
-        val bytesPerSecond = config.sampleRateHz.toLong() *
-            config.channelMode.channelCount.toLong() *
-            (config.encoding.bitsPerSample / 8).toLong()
-        val durationMs = if (bytesPerSecond > 0L) (bytesWritten * 1000L) / bytesPerSecond else 0L
+            val bytesWritten = totalBytesWritten
+            val bytesPerSecond = config.sampleRateHz.toLong() *
+                config.channelMode.channelCount.toLong() *
+                (config.encoding.bitsPerSample / 8).toLong()
+            val durationMs = if (bytesPerSecond > 0L) (bytesWritten * 1000L) / bytesPerSecond else 0L
 
-        val peaksSnapshot = synchronized(collectedPeaks) { downsamplePeaks(collectedPeaks, TARGET_WAVEFORM_BARS) }
+            val peaksSnapshot = synchronized(collectedPeaks) { downsamplePeaks(collectedPeaks, TARGET_WAVEFORM_BARS) }
 
-        _state.value = LiveRecordingState(isRecording = false)
+            _state.value = LiveRecordingState(isRecording = false)
 
-        // Discard tiny accidental clicks under 150ms
-        if (bytesWritten <= 0L || durationMs < MIN_VALID_RECORDING_MS) {
-            file.delete()
-            return null
+            // Discard tiny accidental clicks under 150ms
+            if (bytesWritten <= 0L || durationMs < MIN_VALID_RECORDING_MS) {
+                file.delete()
+                return@withLock null
+            }
+
+            if (!config.encoding.isCompressedAac) {
+                try {
+                    WavHeaderWriter.finalizeHeader(
+                        file = file,
+                        sampleRateHz = config.sampleRateHz,
+                        channels = config.channelMode.channelCount,
+                        encoding = config.encoding,
+                        dataSizeBytes = bytesWritten,
+                    )
+                } catch (_: Exception) {}
+            }
+
+            val titleStamp = TITLE_STAMP_FORMAT.format(Instant.ofEpochMilli(startedAt).atZone(ZoneId.systemDefault()))
+            val note = VoiceNote(
+                id = UUID.randomUUID().toString(),
+                title = "Voice Note · $titleStamp",
+                fileName = file.name,
+                createdAtEpochMs = startedAt,
+                durationMs = durationMs,
+                fileSizeBytes = file.length(),
+                audioSource = config.source,
+                sampleRateHz = config.sampleRateHz,
+                channelCount = config.channelMode.channelCount,
+                encoding = config.encoding,
+                waveformPeaks = peaksSnapshot,
+            )
+            repository.addVoiceNote(note)
+            note
         }
+    }
 
-        if (!config.encoding.isCompressedAac) {
-            try {
-                WavHeaderWriter.finalizeHeader(
-                    file = file,
-                    sampleRateHz = config.sampleRateHz,
-                    channels = config.channelMode.channelCount,
-                    encoding = config.encoding,
-                    dataSizeBytes = bytesWritten,
-                )
-            } catch (_: Exception) {}
+    /**
+     * Stops and saves any active recording on the recorder's own process-scoped coroutine scope
+     * so service teardown (`onDestroy()`) cannot cancel finalization or orphan an open [AudioRecord].
+     * Safe to invoke unconditionally (no-op when idle).
+     */
+    fun stopAndSaveAsync(onSaved: ((VoiceNote?) -> Unit)? = null) {
+        if (!_state.value.isRecording && activeRecord == null) return
+        scope.launch {
+            val saved = stopAndSave()
+            onSaved?.invoke(saved)
         }
-
-        val titleStamp = TITLE_STAMP_FORMAT.format(Instant.ofEpochMilli(startedAt).atZone(ZoneId.systemDefault()))
-        val note = VoiceNote(
-            id = UUID.randomUUID().toString(),
-            title = "Voice Note · $titleStamp",
-            fileName = file.name,
-            createdAtEpochMs = startedAt,
-            durationMs = durationMs,
-            fileSizeBytes = file.length(),
-            audioSource = config.source,
-            sampleRateHz = config.sampleRateHz,
-            channelCount = config.channelMode.channelCount,
-            encoding = config.encoding,
-            waveformPeaks = peaksSnapshot,
-        )
-        repository.addVoiceNote(note)
-        return note
     }
 
     private fun captureLoop(

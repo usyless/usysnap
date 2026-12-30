@@ -42,7 +42,7 @@ data class ListenerStatus(
 
 /**
  * Foreground service dedicated exclusively to the OPPO Find X9 Pro Snap Key:
- * - Single press (screen on only): triggers native OPPO screenshot.
+ * - Single press (screen on only, including lock screen): captures a lossless PNG screenshot via [SnapScreenshotService].
  * - Double press: toggles rear flashlight (zero extra permissions, works screen-off).
  * - Triple press: toggles hands-free high-quality recording (press once to stop & save).
  * - Press & hold: records while held and saves on release.
@@ -94,17 +94,26 @@ class SnapKeyListenerService : Service() {
         when (intent?.action) {
             ACTION_STOP -> {
                 stopRequested = true
-                if (isHandsFreeRecording) {
-                    serviceScope.launch { handleRecordingEnd() }
+                gestureController?.cancelAll()
+                val recordingActive = isHandsFreeRecording || appContainer.audioRecorder.state.value.isRecording
+                isHandsFreeRecording = false
+                if (recordingActive) {
+                    serviceScope.launch {
+                        try {
+                            handleRecordingEnd()
+                        } finally {
+                            stopSelf()
+                        }
+                    }
                 } else {
-                    gestureController?.forceStopHold()
+                    stopSelf()
                 }
-                stopSelf()
                 return START_NOT_STICKY
             }
 
             ACTION_STOP_RECORDING -> {
-                if (isHandsFreeRecording) {
+                if (isHandsFreeRecording || appContainer.audioRecorder.state.value.isRecording) {
+                    gestureController?.cancelAll()
                     serviceScope.launch { handleRecordingEnd() }
                 } else {
                     gestureController?.forceStopHold()
@@ -225,6 +234,7 @@ class SnapKeyListenerService : Service() {
     }
 
     private suspend fun handleSinglePress() {
+        // Lock-screen screenshots are intentionally allowed; only ignore when the display is off.
         val powerManager = getSystemService(PowerManager::class.java)
         if (powerManager?.isInteractive != true) {
             _statusFlow.value = _statusFlow.value.copy(
@@ -387,6 +397,10 @@ class SnapKeyListenerService : Service() {
         logProcess = null
         readerThread = null
         serviceScope.cancel()
+        // Ensure any active recording (hands-free or hold) is cleanly stopped, saved, and
+        // released on the recorder's own process-scoped coroutine scope so AudioRecord and
+        // the floating edge pill are never orphaned if stopService() jumps straight to onDestroy().
+        appContainer.audioRecorder.stopAndSaveAsync()
         _statusFlow.value = _statusFlow.value.copy(
             isRunning = false,
             hasMicForegroundCapability = false,
@@ -419,6 +433,17 @@ class SnapKeyListenerService : Service() {
         }
 
         fun stop(context: Context) {
+            if (isRunning) {
+                val stopIntent = Intent(context, SnapKeyListenerService::class.java).apply {
+                    action = ACTION_STOP
+                }
+                try {
+                    context.startService(stopIntent)
+                    return
+                } catch (_: Exception) {
+                    // Fall back to stopService if background service start is restricted
+                }
+            }
             context.stopService(Intent(context, SnapKeyListenerService::class.java))
         }
 

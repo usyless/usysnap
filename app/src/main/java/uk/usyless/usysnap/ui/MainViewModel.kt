@@ -310,10 +310,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _backupTransferState.value = BackupTransferState(
                 isRunning = true,
                 isExporting = false,
-                statusText = "Preparing restore…",
+                statusText = "Stopping AI worker…",
             )
             container.audioPlayer.stop()
-            container.aiWorkerClient.shutdownWorkerNow()
+            container.aiWorkerClient.shutdownWorkerAndWait()
+            _backupTransferState.value = _backupTransferState.value.copy(
+                statusText = "Preparing restore…",
+            )
             runCatching {
                 container.dataBackupManager.importFromUri(sourceUri) { progress ->
                     _backupTransferState.value = _backupTransferState.value.copy(statusText = progress)
@@ -587,7 +590,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             ModelSlot.EMBEDDING -> current.embeddingModelSignature
         }
 
-        container.aiWorkerClient.shutdownWorkerNow()
+        container.aiWorkerClient.shutdownWorkerAndWait()
         when (slot) {
             ModelSlot.GEMMA_LLM -> {
                 lastInspectedGemmaPath = info.file.absolutePath
@@ -635,7 +638,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         viewModelScope.launch {
-            container.aiWorkerClient.shutdownWorkerNow()
+            container.aiWorkerClient.shutdownWorkerAndWait()
             when (slot) {
                 ModelSlot.GEMMA_LLM -> container.settingsRepository.setGemmaModel(null, null, null)
                 ModelSlot.EMBEDDING -> container.settingsRepository.setEmbeddingModel(null, null, null)
@@ -652,7 +655,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         viewModelScope.launch {
-            container.aiWorkerClient.shutdownWorkerNow()
+            container.aiWorkerClient.shutdownWorkerAndWait()
             container.timelineRepository.purgeAllAiIndex()
             coordinator.resetSearchForModelChange()
             coordinator.showMessage("AI index, embeddings, and suggestions purged.")

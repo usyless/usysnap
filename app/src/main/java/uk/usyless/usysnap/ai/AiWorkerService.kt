@@ -17,12 +17,14 @@ import android.os.Messenger
 import android.os.Process
 import android.util.Log
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import uk.usyless.usysnap.R
@@ -30,6 +32,7 @@ import uk.usyless.usysnap.data.TimelineDatabase
 import uk.usyless.usysnap.data.TimelineRepository
 import uk.usyless.usysnap.ui.MainActivity
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Isolated Android service (`android:process=":ai"`) that owns ALL LiteRT-LM native execution.
@@ -43,6 +46,10 @@ import java.io.File
 class AiWorkerService : Service() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    // Dedicated scope for teardown/unloading so serviceScope.cancel() in onDestroy() never aborts cleanup.
+    private val shutdownScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val shutdownInitiated = AtomicBoolean(false)
+    private val shutdownCleanupDone = CompletableDeferred<Unit>()
     private val json = Json {
         ignoreUnknownKeys = true
         encodeDefaults = true
@@ -105,7 +112,7 @@ class AiWorkerService : Service() {
                 }
 
                 AiWorkerProtocol.MSG_SHUTDOWN -> {
-                    handleShutdown()
+                    handleShutdown(requestId, reply)
                 }
             }
         }
@@ -115,6 +122,7 @@ class AiWorkerService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        cancelPendingProcessKill()
         Log.i(TAG, "Starting isolated :ai worker process (pid=${Process.myPid()})")
         database = TimelineDatabase(this)
         repository = TimelineRepository(this, database)
@@ -370,25 +378,49 @@ class AiWorkerService : Service() {
         }
     }
 
-    private fun handleShutdown() {
+    private fun handleShutdown(requestId: String? = null, replyTo: Messenger? = null) {
         shutdownRequested = true
-        serviceScope.launch {
+        val target = replyTo ?: activeReplyTo
+        // Give the client time to receive MSG_SHUTDOWN_ACK and unbind before force-killing
+        // (onDestroy() tightens the kill delay to 50ms as soon as unbind completes).
+        val killDelayMs = if (target != null && requestId != null) 500L else 150L
+        startShutdownCleanup(forceKillAfterMs = killDelayMs)
+        if (target != null && requestId != null) {
+            shutdownScope.launch {
+                shutdownCleanupDone.await()
+                sendToMessenger(
+                    target = target,
+                    what = AiWorkerProtocol.MSG_SHUTDOWN_ACK,
+                    payloadJson = null,
+                    requestId = requestId,
+                )
+            }
+        }
+    }
+
+    private fun startShutdownCleanup(forceKillAfterMs: Long) {
+        if (!shutdownInitiated.compareAndSet(false, true)) return
+        shutdownScope.launch {
             Log.i(TAG, "Shutting down :ai process so Linux reclaims all native/GPU memory")
             try {
+                indexObserverJob?.cancel()
+                runtimeObserverJob?.cancel()
+                itemsObserverJob?.cancel()
+                activeSearchJob?.cancel()
                 // Only call stopIndexing() if a run is still active; preserve terminal ERROR / DONE states
                 if (indexer.state.value.isRunning) {
                     indexer.stopIndexing()
                 }
-                modelManager.unloadAll()
+                modelManager.cancelActiveInference()
+                withTimeoutOrNull(UNLOAD_TIMEOUT_MS) {
+                    modelManager.unloadAll()
+                }
             } catch (_: Throwable) {}
             demoteFromForeground()
             try { database.close() } catch (_: Throwable) {}
+            shutdownCleanupDone.complete(Unit)
             stopSelf()
-            // Schedule kill on the main Looper so serviceScope.cancel() in onDestroy() cannot abort it.
-            Handler(Looper.getMainLooper()).postDelayed(
-                { Process.killProcess(Process.myPid()) },
-                150L,
-            )
+            scheduleProcessKill(forceKillAfterMs)
         }
     }
 
@@ -494,27 +526,58 @@ class AiWorkerService : Service() {
     }
 
     override fun onDestroy() {
+        val indexingActive = isInForeground || indexer.state.value.isRunning
         demoteFromForeground()
         indexObserverJob?.cancel()
         runtimeObserverJob?.cancel()
         itemsObserverJob?.cancel()
         serviceScope.cancel()
-        try { database.close() } catch (_: Throwable) {}
         super.onDestroy()
-        if (shutdownRequested) {
-            Handler(Looper.getMainLooper()).postDelayed(
-                { Process.killProcess(Process.myPid()) },
-                150L,
-            )
+
+        // Unconditionally unload models, close SQLite, and kill :ai on destroy unless indexing
+        // foreground is active — prevents unbind/MSG_SHUTDOWN races from leaving :ai cached
+        // holding OpenCL/mmap allocations, without relying on the cancelled serviceScope.
+        if (!indexingActive || shutdownRequested) {
+            if (shutdownInitiated.get()) {
+                shutdownScope.launch {
+                    shutdownCleanupDone.await()
+                    scheduleProcessKill(POST_DESTROY_KILL_DELAY_MS)
+                }
+            } else {
+                startShutdownCleanup(forceKillAfterMs = POST_DESTROY_KILL_DELAY_MS)
+            }
+        } else {
+            try { database.close() } catch (_: Throwable) {}
         }
     }
 
     companion object {
         private const val TAG = "AiWorkerService"
+        private const val UNLOAD_TIMEOUT_MS = 4_000L
+        private const val POST_DESTROY_KILL_DELAY_MS = 50L
         const val ACTION_START_FOREGROUND_INDEXING = "uk.usyless.usysnap.action.START_FOREGROUND_INDEXING"
         const val ACTION_CANCEL_INDEXING = "uk.usyless.usysnap.action.CANCEL_INDEXING"
         const val CHANNEL_INDEXING = "usysnap_indexing_progress"
         private const val NOTIFICATION_ID_INDEXING = 1003
+
+        private val mainHandler = Handler(Looper.getMainLooper())
+        private var pendingKillRunnable: Runnable? = null
+
+        private fun cancelPendingProcessKill() {
+            mainHandler.post {
+                pendingKillRunnable?.let { mainHandler.removeCallbacks(it) }
+                pendingKillRunnable = null
+            }
+        }
+
+        private fun scheduleProcessKill(delayMs: Long) {
+            mainHandler.post {
+                pendingKillRunnable?.let { mainHandler.removeCallbacks(it) }
+                val runnable = Runnable { Process.killProcess(Process.myPid()) }
+                pendingKillRunnable = runnable
+                mainHandler.postDelayed(runnable, delayMs)
+            }
+        }
 
         fun ensureIndexingChannel(context: Context) {
             val nm = context.getSystemService(NotificationManager::class.java) ?: return

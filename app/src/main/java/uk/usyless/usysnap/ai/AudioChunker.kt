@@ -4,7 +4,6 @@ import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import uk.usyless.usysnap.audio.WavHeaderWriter
-import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
@@ -25,6 +24,7 @@ object AudioChunker {
     const val MAX_CHUNK_SECONDS = 30
     private const val MIN_SPLIT_SEARCH_SECONDS = 24
     private const val WINDOW_MS = 200
+    private const val STREAM_BLOCK_BYTES = 64 * 1024
 
     fun decodeAndChunkToWav(file: File, maxChunkSeconds: Int = MAX_CHUNK_SECONDS): List<ByteArray> {
         val mono16k = if (file.name.endsWith(".wav", ignoreCase = true)) {
@@ -151,63 +151,90 @@ object AudioChunker {
 
     private fun decodeWavToMono16k(file: File): ShortArray {
         val info = WavHeaderWriter.parseHeader(file) ?: return ShortArray(0)
-        if (info.dataSizeBytes <= 0L || info.bytesPerFrame <= 0) return ShortArray(0)
+        if (info.dataSizeBytes <= 0L || info.bytesPerFrame <= 0 || info.sampleRateHz <= 0 || info.channels <= 0) {
+            return ShortArray(0)
+        }
 
-        val frameCount = (info.dataSizeBytes / info.bytesPerFrame.toLong()).toInt()
-        if (frameCount <= 0) return ShortArray(0)
+        val isFloat32 = info.formatTag == 3 && info.bitsPerSample == 32
+        val isPcm24 = info.formatTag == 1 && info.bitsPerSample == 24
+        val isPcm16 = info.formatTag == 1 && info.bitsPerSample == 16
+        if (!isFloat32 && !isPcm24 && !isPcm16) return ShortArray(0)
 
-        val monoFloat = FloatArray(frameCount)
-        val channels = info.channels.coerceAtLeast(1)
+        val totalFrames = info.dataSizeBytes / info.bytesPerFrame.toLong()
+        if (totalFrames <= 0L) return ShortArray(0)
+
+        val channels = info.channels
+        val invChannels = 1f / channels.toFloat()
+        val expectedOutLen = ((totalFrames.toDouble() * TARGET_SAMPLE_RATE_HZ.toDouble() / info.sampleRateHz.toDouble())
+            .toLong()).coerceIn(1L, Int.MAX_VALUE.toLong()).toInt()
+        val resampler = StreamingMonoResampler(
+            sourceRateHz = info.sampleRateHz,
+            targetRateHz = TARGET_SAMPLE_RATE_HZ,
+            initialCapacity = expectedOutLen,
+        )
+
+        val framesPerChunk = (STREAM_BLOCK_BYTES / info.bytesPerFrame).coerceAtLeast(1)
+        val rawBuf = ByteArray(framesPerChunk * info.bytesPerFrame)
+        val bb = ByteBuffer.wrap(rawBuf).order(ByteOrder.LITTLE_ENDIAN)
 
         RandomAccessFile(file, "r").use { raf ->
             raf.seek(info.dataOffset)
-            val raw = ByteArray(info.dataSizeBytes.toInt())
-            raf.readFully(raw)
+            var remainingFrames = totalFrames
 
-            when {
-                info.formatTag == 3 && info.bitsPerSample == 32 -> {
-                    val fb = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer()
-                    for (f in 0 until frameCount) {
-                        var sum = 0f
-                        for (c in 0 until channels) {
-                            sum += fb.get(f * channels + c)
+            while (remainingFrames > 0L) {
+                val batchFrames = minOf(remainingFrames, framesPerChunk.toLong()).toInt()
+                val bytesToRead = batchFrames * info.bytesPerFrame
+                raf.readFully(rawBuf, 0, bytesToRead)
+
+                when {
+                    isFloat32 -> {
+                        var offset = 0
+                        for (f in 0 until batchFrames) {
+                            var sum = 0f
+                            for (c in 0 until channels) {
+                                sum += bb.getFloat(offset)
+                                offset += 4
+                            }
+                            resampler.pushSample(sum * invChannels)
                         }
-                        monoFloat[f] = sum / channels
+                    }
+
+                    isPcm24 -> {
+                        var offset = 0
+                        for (f in 0 until batchFrames) {
+                            var sum = 0f
+                            for (c in 0 until channels) {
+                                val b0 = rawBuf[offset].toInt() and 0xFF
+                                val b1 = rawBuf[offset + 1].toInt() and 0xFF
+                                val b2 = rawBuf[offset + 2].toInt()
+                                val sample24 = (b2 shl 16) or (b1 shl 8) or b0
+                                sum += sample24 / 8_388_608f
+                                offset += 3
+                            }
+                            resampler.pushSample(sum * invChannels)
+                        }
+                    }
+
+                    else -> {
+                        var offset = 0
+                        for (f in 0 until batchFrames) {
+                            var sum = 0f
+                            for (c in 0 until channels) {
+                                val lo = rawBuf[offset].toInt() and 0xFF
+                                val hi = rawBuf[offset + 1].toInt()
+                                val sample16 = (hi shl 8) or lo
+                                sum += sample16 / 32768f
+                                offset += 2
+                            }
+                            resampler.pushSample(sum * invChannels)
+                        }
                     }
                 }
-
-                info.formatTag == 1 && info.bitsPerSample == 24 -> {
-                    var offset = 0
-                    for (f in 0 until frameCount) {
-                        var sum = 0f
-                        for (c in 0 until channels) {
-                            val b0 = raw[offset].toInt() and 0xFF
-                            val b1 = raw[offset + 1].toInt() and 0xFF
-                            val b2 = raw[offset + 2].toInt()
-                            val sample24 = (b2 shl 16) or (b1 shl 8) or b0
-                            sum += sample24 / 8_388_608f
-                            offset += 3
-                        }
-                        monoFloat[f] = sum / channels
-                    }
-                }
-
-                info.formatTag == 1 && info.bitsPerSample == 16 -> {
-                    val sb = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
-                    for (f in 0 until frameCount) {
-                        var sum = 0f
-                        for (c in 0 until channels) {
-                            sum += sb.get(f * channels + c) / 32768f
-                        }
-                        monoFloat[f] = sum / channels
-                    }
-                }
-
-                else -> return ShortArray(0)
+                remainingFrames -= batchFrames.toLong()
             }
         }
 
-        return resampleLinear(monoFloat, info.sampleRateHz, TARGET_SAMPLE_RATE_HZ)
+        return resampler.finish()
     }
 
     private fun decodeCompressedToMono16k(file: File): ShortArray {
@@ -232,12 +259,28 @@ object AudioChunker {
             val mime = trackFormat.getString(MediaFormat.KEY_MIME) ?: return ShortArray(0)
             var sampleRate = trackFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE)
             var channels = trackFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+            val durationUs = if (trackFormat.containsKey(MediaFormat.KEY_DURATION)) {
+                runCatching { trackFormat.getLong(MediaFormat.KEY_DURATION) }.getOrDefault(0L)
+            } else {
+                0L
+            }
+            val estimatedShorts = if (durationUs > 0L) {
+                ((durationUs.toDouble() / 1_000_000.0) * TARGET_SAMPLE_RATE_HZ.toDouble())
+                    .toLong()
+                    .coerceIn(TARGET_SAMPLE_RATE_HZ.toLong(), 64_000_000L)
+                    .toInt()
+            } else {
+                TARGET_SAMPLE_RATE_HZ * 30
+            }
 
             codec = MediaCodec.createDecoderByType(mime)
             codec.configure(trackFormat, null, null, 0)
             codec.start()
 
-            val pcmBytes = ByteArrayOutputStream()
+            val blockBuf = ByteArray(STREAM_BLOCK_BYTES)
+            var carryLen = 0
+            var resampler: StreamingMonoResampler? = null
+
             val bufferInfo = MediaCodec.BufferInfo()
             var inputDone = false
             var outputDone = false
@@ -268,12 +311,46 @@ object AudioChunker {
                 when {
                     outIndex >= 0 -> {
                         val outBuf = codec.getOutputBuffer(outIndex)
-                        if (outBuf != null && bufferInfo.size > 0) {
-                            val chunk = ByteArray(bufferInfo.size)
+                        if (outBuf != null && bufferInfo.size > 0 && sampleRate > 0) {
+                            val ch = channels.coerceAtLeast(1)
+                            val frameBytes = ch * 2
+                            val invCh = 1f / ch.toFloat()
+                            val activeResampler = resampler ?: StreamingMonoResampler(
+                                sourceRateHz = sampleRate,
+                                targetRateHz = TARGET_SAMPLE_RATE_HZ,
+                                initialCapacity = estimatedShorts,
+                            ).also { resampler = it }
+
                             outBuf.position(bufferInfo.offset)
                             outBuf.limit(bufferInfo.offset + bufferInfo.size)
-                            outBuf.get(chunk)
-                            pcmBytes.write(chunk)
+
+                            while (outBuf.hasRemaining()) {
+                                val space = blockBuf.size - carryLen
+                                val toRead = minOf(outBuf.remaining(), space)
+                                outBuf.get(blockBuf, carryLen, toRead)
+                                val totalBytes = carryLen + toRead
+                                val completeFrames = totalBytes / frameBytes
+                                val consumedBytes = completeFrames * frameBytes
+
+                                var offset = 0
+                                for (f in 0 until completeFrames) {
+                                    var sum = 0f
+                                    for (c in 0 until ch) {
+                                        val lo = blockBuf[offset].toInt() and 0xFF
+                                        val hi = blockBuf[offset + 1].toInt()
+                                        val sample16 = (hi shl 8) or lo
+                                        sum += sample16 / 32768f
+                                        offset += 2
+                                    }
+                                    activeResampler.pushSample(sum * invCh)
+                                }
+
+                                val leftover = totalBytes - consumedBytes
+                                if (leftover > 0) {
+                                    System.arraycopy(blockBuf, consumedBytes, blockBuf, 0, leftover)
+                                }
+                                carryLen = leftover
+                            }
                         }
                         codec.releaseOutputBuffer(outIndex, false)
                         if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
@@ -293,25 +370,93 @@ object AudioChunker {
                 }
             }
 
-            val raw = pcmBytes.toByteArray()
-            if (raw.size < 2) return ShortArray(0)
-            val totalShorts = raw.size / 2
-            val ch = channels.coerceAtLeast(1)
-            val frames = totalShorts / ch
-            val sb = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
-            val monoFloat = FloatArray(frames)
-            for (f in 0 until frames) {
-                var sum = 0f
-                for (c in 0 until ch) {
-                    sum += sb.get(f * ch + c) / 32768f
-                }
-                monoFloat[f] = sum / ch
-            }
-            return resampleLinear(monoFloat, sampleRate, TARGET_SAMPLE_RATE_HZ)
+            return resampler?.finish() ?: ShortArray(0)
         } finally {
             try { codec?.stop() } catch (_: Exception) {}
             try { codec?.release() } catch (_: Exception) {}
             try { extractor.release() } catch (_: Exception) {}
+        }
+    }
+
+    /**
+     * Incrementally downsamples (or upsamples) mono float samples directly into a 16-bit
+     * [ShortArray] with O(1) working memory instead of buffering the full source PCM in heap.
+     */
+    internal class StreamingMonoResampler(
+        private val sourceRateHz: Int,
+        private val targetRateHz: Int = TARGET_SAMPLE_RATE_HZ,
+        initialCapacity: Int = TARGET_SAMPLE_RATE_HZ,
+    ) {
+        private var out = ShortArray(initialCapacity.coerceAtLeast(1024))
+        private var size = 0
+        private val ratio = sourceRateHz.toDouble() / targetRateHz.toDouble()
+        private val isPassthrough = sourceRateHz == targetRateHz
+
+        private var globalFrameIndex = 0L
+        private var hasPrevSample = false
+        private var prevSample = 0f
+        private var nextOutIdx = 0L
+
+        fun pushSample(sample: Float) {
+            if (isPassthrough) {
+                append(floatToShort(sample))
+                globalFrameIndex += 1L
+                nextOutIdx += 1L
+                return
+            }
+
+            val currIdx = globalFrameIndex
+            if (!hasPrevSample) {
+                prevSample = sample
+                hasPrevSample = true
+                globalFrameIndex = 1L
+                return
+            }
+
+            while (true) {
+                val srcPos = nextOutIdx * ratio
+                val idx0 = srcPos.toLong()
+                if (idx0 < currIdx) {
+                    val frac = (srcPos - idx0).toFloat()
+                    val interp = prevSample * (1f - frac) + sample * frac
+                    append(floatToShort(interp))
+                    nextOutIdx += 1L
+                } else {
+                    break
+                }
+            }
+
+            prevSample = sample
+            globalFrameIndex = currIdx + 1L
+        }
+
+        fun finish(): ShortArray {
+            if (globalFrameIndex == 0L) return ShortArray(0)
+            if (!isPassthrough) {
+                val expectedOutLen = ((globalFrameIndex.toDouble() / ratio).toLong())
+                    .coerceIn(1L, Int.MAX_VALUE.toLong())
+                    .toInt()
+                val tail = floatToShort(prevSample)
+                while (nextOutIdx < expectedOutLen.toLong()) {
+                    append(tail)
+                    nextOutIdx += 1L
+                }
+                if (size > expectedOutLen) {
+                    size = expectedOutLen
+                }
+            }
+            return if (size == out.size) out else out.copyOf(size)
+        }
+
+        private fun append(sample: Short) {
+            if (size == out.size) {
+                val nextCap = (out.size.toLong() * 2L)
+                    .coerceAtMost(Int.MAX_VALUE.toLong())
+                    .coerceAtLeast(size.toLong() + 1L)
+                    .toInt()
+                out = out.copyOf(nextCap)
+            }
+            out[size++] = sample
         }
     }
 
