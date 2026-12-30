@@ -102,7 +102,12 @@ class UsySnapApp : Application() {
         )
 
         appScope.launch {
-            container.timelineRepository.load(recoverInterrupted = true)
+            val aiRunning = container.aiWorkerClient.isAiProcessRunning()
+            // Avoid resetting actively-indexing PROCESSING rows if `:ai` survived a main-process restart
+            container.timelineRepository.load(recoverInterrupted = !aiRunning)
+            if (aiRunning) {
+                container.aiWorkerClient.reattachIfWorkerRunning()
+            }
             var lastReminderKey: List<Int>? = null
             combine(
                 container.timelineRepository.items,

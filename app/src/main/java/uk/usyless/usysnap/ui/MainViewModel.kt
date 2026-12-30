@@ -6,6 +6,7 @@ import android.net.Uri
 import androidx.activity.result.IntentSenderRequest
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -104,7 +105,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val searchState: StateFlow<SearchUiState> = coordinator.searchState
     val activeChat: StateFlow<ActiveChatSession?> = coordinator.activeChat
     val messages: SharedFlow<String> = coordinator.messages
-    val openChatEvents: SharedFlow<Unit> = coordinator.openChatEvents
+    val pendingOpenChatSessionId: StateFlow<String?> = coordinator.pendingOpenChatSessionId
+
+    fun consumePendingOpenChat(sessionId: String) = coordinator.consumePendingOpenChat(sessionId)
 
     private val _timelineFilter = MutableStateFlow(TimelineFilter.ALL)
     val timelineFilter: StateFlow<TimelineFilter> = _timelineFilter.asStateFlow()
@@ -199,11 +202,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _hardwareCapabilities = MutableStateFlow(AudioDeviceInspector.inspect(app))
     val hardwareCapabilities: StateFlow<AudioHardwareCapabilities> = _hardwareCapabilities.asStateFlow()
 
-    private val _modelImportState = MutableStateFlow(ModelImportState())
-    val modelImportState: StateFlow<ModelImportState> = _modelImportState.asStateFlow()
+    val modelImportState: StateFlow<ModelImportState> = coordinator.modelImportState
+    val backupTransferState: StateFlow<BackupTransferState> = coordinator.backupTransferState
 
-    private val _backupTransferState = MutableStateFlow(BackupTransferState())
-    val backupTransferState: StateFlow<BackupTransferState> = _backupTransferState.asStateFlow()
+    private val testMicMutex = Mutex()
+    @Volatile
+    private var testMicHeld = false
+    @Volatile
+    private var testMicGeneration = 0L
 
     private val _openTimelineEvents = kotlinx.coroutines.flow.MutableSharedFlow<Unit>(extraBufferCapacity = 2)
     val openTimelineEvents: SharedFlow<Unit> = _openTimelineEvents
@@ -297,7 +303,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         lazyInspectMutex.withLock {
             if (indexingState.value.isRunning ||
                 searchState.value.isSearching ||
-                _modelImportState.value.isImporting
+                coordinator.isMaintenanceRunning
             ) {
                 return
             }
@@ -318,9 +324,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         _gemmaModelInfo.value = cached
                     } else if (lastLazyInspectAttemptGemmaKey != gKey) {
                         lastLazyInspectAttemptGemmaKey = gKey
-                        val inspected = runCatching {
+                        val inspected = try {
                             container.aiWorkerClient.inspectModelInWorker(gPath, current.gemmaModelName)
-                        }.getOrNull()
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (_: Throwable) {
+                            null
+                        }
                         if (inspected != null && settings.value.gemmaModelPath == gPath) {
                             _gemmaModelInfo.value = inspected
                             container.settingsRepository.setGemmaModelInfoJson(encodeModelInfo(inspected))
@@ -345,9 +355,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         _embeddingModelInfo.value = cached
                     } else if (lastLazyInspectAttemptEmbedKey != eKey) {
                         lastLazyInspectAttemptEmbedKey = eKey
-                        val inspected = runCatching {
+                        val inspected = try {
                             container.aiWorkerClient.inspectModelInWorker(ePath, current.embeddingModelName)
-                        }.getOrNull()
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (_: Throwable) {
+                            null
+                        }
                         if (inspected != null && settings.value.embeddingModelPath == ePath) {
                             _embeddingModelInfo.value = inspected
                             container.settingsRepository.setEmbeddingModelInfoJson(encodeModelInfo(inspected))
@@ -395,66 +409,74 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     // --- Global Data Backup Export / Import ---
 
     fun exportAllData(destinationUri: Uri) {
-        if (_backupTransferState.value.isRunning) {
-            coordinator.showMessage("A backup operation is already running.")
+        if (!coordinator.tryAcquireMaintenanceLock()) {
+            coordinator.showMessage("Another backup or model operation is already running.")
             return
         }
-        viewModelScope.launch {
-            _backupTransferState.value = BackupTransferState(
-                isRunning = true,
-                isExporting = true,
-                statusText = "Starting export…",
-            )
-            runCatching {
-                container.dataBackupManager.exportToUri(destinationUri) { progress ->
-                    _backupTransferState.value = _backupTransferState.value.copy(statusText = progress)
+        // Run on process-scoped appScope so rotating or backing out of MainActivity never aborts I/O
+        app.appScope.launch {
+            coordinator.updateBackupTransferState {
+                BackupTransferState(
+                    isRunning = true,
+                    isExporting = true,
+                    statusText = "Starting export…",
+                )
+            }
+            try {
+                val summary = container.dataBackupManager.exportToUri(destinationUri) { progress ->
+                    coordinator.updateBackupTransferState { it.copy(statusText = progress) }
                 }
-            }.onSuccess { summary ->
-                _backupTransferState.value = BackupTransferState()
                 coordinator.showMessage(
                     "Exported ${summary.itemCount} items, ${summary.mediaFileCount} media files, ${summary.savedChatCount} chats.",
                 )
-            }.onFailure { err ->
-                _backupTransferState.value = BackupTransferState()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (err: Throwable) {
                 coordinator.showMessage("Export failed: ${err.message ?: err.javaClass.simpleName}")
+            } finally {
+                coordinator.updateBackupTransferState { BackupTransferState() }
+                coordinator.releaseMaintenanceLock()
             }
         }
     }
 
     fun importAllData(sourceUri: Uri) {
-        if (_backupTransferState.value.isRunning) {
-            coordinator.showMessage("A backup operation is already running.")
-            return
-        }
         if (indexingState.value.isRunning || searchState.value.isSearching || recordingState.value.isRecording) {
             coordinator.showMessage("Stop active recording, indexing, or search before importing a backup.")
             return
         }
-        viewModelScope.launch {
-            _backupTransferState.value = BackupTransferState(
-                isRunning = true,
-                isExporting = false,
-                statusText = "Stopping AI worker…",
-            )
-            container.audioPlayer.stop()
-            container.aiWorkerClient.shutdownWorkerAndWait()
-            _backupTransferState.value = _backupTransferState.value.copy(
-                statusText = "Preparing restore…",
-            )
-            runCatching {
-                container.dataBackupManager.importFromUri(sourceUri) { progress ->
-                    _backupTransferState.value = _backupTransferState.value.copy(statusText = progress)
+        if (!coordinator.tryAcquireMaintenanceLock()) {
+            coordinator.showMessage("Another backup or model operation is already running.")
+            return
+        }
+        // Run on process-scoped appScope so exiting MainActivity mid-restore never leaves partial state
+        app.appScope.launch {
+            coordinator.updateBackupTransferState {
+                BackupTransferState(
+                    isRunning = true,
+                    isExporting = false,
+                    statusText = "Stopping AI worker…",
+                )
+            }
+            try {
+                container.audioPlayer.stop()
+                container.aiWorkerClient.shutdownWorkerAndWait()
+                coordinator.updateBackupTransferState { it.copy(statusText = "Preparing restore…") }
+                val summary = container.dataBackupManager.importFromUri(sourceUri) { progress ->
+                    coordinator.updateBackupTransferState { it.copy(statusText = progress) }
                 }
-            }.onSuccess { summary ->
-                _backupTransferState.value = BackupTransferState()
                 coordinator.resetSearchForModelChange()
                 refreshSystemState()
                 coordinator.showMessage(
                     "Restored ${summary.itemCount} items, ${summary.savedChatCount} chats, and settings.",
                 )
-            }.onFailure { err ->
-                _backupTransferState.value = BackupTransferState()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (err: Throwable) {
                 coordinator.showMessage("Import failed: ${err.message ?: err.javaClass.simpleName}")
+            } finally {
+                coordinator.updateBackupTransferState { BackupTransferState() }
+                coordinator.releaseMaintenanceLock()
             }
         }
     }
@@ -480,7 +502,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             scanModelsDirectory()
         }
         viewModelScope.launch {
-            container.timelineRepository.load(recoverInterrupted = !indexingState.value.isRunning)
+            val aiBusy = indexingState.value.isRunning || container.aiWorkerClient.isAiProcessRunning()
+            container.timelineRepository.load(recoverInterrupted = !aiBusy)
         }
     }
 
@@ -534,21 +557,33 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun startTestRecording() {
+        testMicHeld = true
+        val gen = ++testMicGeneration
         viewModelScope.launch {
-            container.audioPlayer.stop()
-            val ok = container.audioRecorder.start(settings.value)
-            if (!ok) {
-                coordinator.showMessage(container.audioRecorder.state.value.lastError ?: "Could not start recording.")
+            testMicMutex.withLock {
+                if (!testMicHeld || gen != testMicGeneration) return@withLock
+                container.audioPlayer.stop()
+                if (!testMicHeld || gen != testMicGeneration) return@withLock
+                val ok = container.audioRecorder.start(settings.value)
+                if (!ok) {
+                    testMicHeld = false
+                    coordinator.showMessage(container.audioRecorder.state.value.lastError ?: "Could not start recording.")
+                }
             }
         }
     }
 
     fun stopTestRecording() {
-        viewModelScope.launch {
-            val saved = container.audioRecorder.stopAndSave()
-            if (saved != null) {
-                val secs = "%.1fs".format(saved.durationMs / 1000.0)
-                coordinator.showMessage("Saved voice note ($secs)")
+        testMicHeld = false
+        testMicGeneration += 1
+        // Use appScope so releasing the pill during Activity/ViewModel teardown still saves & releases AudioRecord
+        app.appScope.launch {
+            testMicMutex.withLock {
+                val saved = container.audioRecorder.stopAndSave()
+                if (saved != null) {
+                    val secs = "%.1fs".format(saved.durationMs / 1000.0)
+                    coordinator.showMessage("Saved voice note ($secs)")
+                }
             }
         }
     }
@@ -610,70 +645,77 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     // --- Model Selection & Purge-on-Change ---
 
     fun importModelFromUri(uri: Uri, slot: ModelSlot) {
-        if (_modelImportState.value.isImporting) {
-            coordinator.showMessage("Another model import is already in progress.")
-            return
-        }
         if (indexingState.value.isRunning || searchState.value.isSearching) {
             coordinator.showMessage("Stop indexing or wait for search before changing models.")
             return
         }
-        viewModelScope.launch {
-            _modelImportState.value = ModelImportState(
-                activeSlot = slot,
-                isImporting = true,
-                statusText = "Copying ${slot.label} into app storage…",
-            )
-            val stagedResult = container.modelStorageManager.copyModelUriToStaging(uri, slot) { copied, total ->
-                _modelImportState.value = _modelImportState.value.copy(
-                    copiedBytes = copied,
-                    totalBytes = total,
+        if (!coordinator.tryAcquireMaintenanceLock()) {
+            coordinator.showMessage("Another model or backup operation is already in progress.")
+            return
+        }
+        // Run on process-scoped appScope so exiting MainActivity mid-copy never leaves multi-GB orphans
+        app.appScope.launch {
+            coordinator.updateModelImportState {
+                ModelImportState(
+                    activeSlot = slot,
+                    isImporting = true,
+                    statusText = "Copying ${slot.label} into app storage…",
                 )
             }
-            val (stagedFile, displayName) = stagedResult.getOrElse { err ->
-                _modelImportState.value = ModelImportState()
-                coordinator.showMessage(err.message ?: "Failed to copy model file")
-                return@launch
-            }
-
-            _modelImportState.value = _modelImportState.value.copy(
-                statusText = "Validating ${slot.label} in isolated :ai worker…",
-            )
-            val inspected = runCatching {
-                container.aiWorkerClient.inspectModelInWorker(stagedFile.absolutePath, displayName)
-            }.getOrElse { err ->
-                stagedFile.delete()
-                _modelImportState.value = ModelImportState()
-                coordinator.showMessage("Validation failed: ${err.message ?: err.javaClass.simpleName}")
-                return@launch
-            }
-            if (inspected == null) {
-                stagedFile.delete()
-                _modelImportState.value = ModelImportState()
-                coordinator.showMessage("Could not read .litertlm model metadata.")
-                return@launch
-            }
-
-            val finalized = container.modelStorageManager.finalizeStagedModel(
-                stagedFile = stagedFile,
-                finalDisplayName = displayName,
-                slot = slot,
-                inspected = inspected,
-            )
-            _modelImportState.value = ModelImportState()
-            finalized.onSuccess { info ->
-                val deletedOriginal = if (settings.value.deleteOriginalModelAfterImport) {
-                    container.modelStorageManager.deleteOriginalDocumentIfSupported(uri)
-                } else {
-                    false
+            var stagedFile: File? = null
+            try {
+                val stagedResult = container.modelStorageManager.copyModelUriToStaging(uri, slot) { copied, total ->
+                    coordinator.updateModelImportState {
+                        it.copy(copiedBytes = copied, totalBytes = total)
+                    }
                 }
-                applyNewModelAndPurge(
+                val (copiedFile, displayName) = stagedResult.getOrElse { err ->
+                    coordinator.showMessage(err.message ?: "Failed to copy model file")
+                    return@launch
+                }
+                stagedFile = copiedFile
+
+                coordinator.updateModelImportState {
+                    it.copy(statusText = "Validating ${slot.label} in isolated :ai worker…")
+                }
+                val inspected = try {
+                    container.aiWorkerClient.inspectModelInWorker(copiedFile.absolutePath, displayName)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (err: Throwable) {
+                    coordinator.showMessage("Validation failed: ${err.message ?: err.javaClass.simpleName}")
+                    return@launch
+                }
+                if (inspected == null) {
+                    coordinator.showMessage("Could not read .litertlm model metadata.")
+                    return@launch
+                }
+
+                val finalized = container.modelStorageManager.finalizeStagedModel(
+                    stagedFile = copiedFile,
+                    finalDisplayName = displayName,
                     slot = slot,
-                    info = info,
-                    extraSuffix = if (deletedOriginal) " Original download removed." else "",
+                    inspected = inspected,
                 )
-            }.onFailure { err ->
-                coordinator.showMessage(err.message ?: "Failed to import model")
+                stagedFile = null // Consumed or deleted by finalizeStagedModel
+                finalized.onSuccess { info ->
+                    val deletedOriginal = if (settings.value.deleteOriginalModelAfterImport) {
+                        container.modelStorageManager.deleteOriginalDocumentIfSupported(uri)
+                    } else {
+                        false
+                    }
+                    applyNewModelAndPurge(
+                        slot = slot,
+                        info = info,
+                        extraSuffix = if (deletedOriginal) " Original download removed." else "",
+                    )
+                }.onFailure { err ->
+                    coordinator.showMessage(err.message ?: "Failed to import model")
+                }
+            } finally {
+                stagedFile?.delete()
+                coordinator.updateModelImportState { ModelImportState() }
+                coordinator.releaseMaintenanceLock()
             }
         }
     }
@@ -683,23 +725,41 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             coordinator.showMessage("Stop indexing or wait for search before changing models.")
             return
         }
-        viewModelScope.launch {
-            val displayName = file.name.substringAfter("${slot.prefix}__", file.name)
-            val inspected = runCatching {
-                container.aiWorkerClient.inspectModelInWorker(file.absolutePath, displayName)
-            }.getOrElse { err ->
-                coordinator.showMessage("Validation failed: ${err.message ?: err.javaClass.simpleName}")
-                return@launch
+        if (!coordinator.tryAcquireMaintenanceLock()) {
+            coordinator.showMessage("Another model or backup operation is already in progress.")
+            return
+        }
+        app.appScope.launch {
+            coordinator.updateModelImportState {
+                ModelImportState(
+                    activeSlot = slot,
+                    isImporting = true,
+                    statusText = "Validating ${slot.label} in isolated :ai worker…",
+                )
             }
-            if (inspected == null) {
-                coordinator.showMessage("Could not inspect model file.")
-                return@launch
+            try {
+                val displayName = file.name.substringAfter("${slot.prefix}__", file.name)
+                val inspected = try {
+                    container.aiWorkerClient.inspectModelInWorker(file.absolutePath, displayName)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (err: Throwable) {
+                    coordinator.showMessage("Validation failed: ${err.message ?: err.javaClass.simpleName}")
+                    return@launch
+                }
+                if (inspected == null) {
+                    coordinator.showMessage("Could not inspect model file.")
+                    return@launch
+                }
+                container.modelStorageManager.validateForSlot(slot, inspected)?.let { validationError ->
+                    coordinator.showMessage(validationError)
+                    return@launch
+                }
+                applyNewModelAndPurge(slot, inspected)
+            } finally {
+                coordinator.updateModelImportState { ModelImportState() }
+                coordinator.releaseMaintenanceLock()
             }
-            container.modelStorageManager.validateForSlot(slot, inspected)?.let { validationError ->
-                coordinator.showMessage(validationError)
-                return@launch
-            }
-            applyNewModelAndPurge(slot, inspected)
         }
     }
 
@@ -764,15 +824,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             coordinator.showMessage("Stop active AI work first.")
             return
         }
-        viewModelScope.launch {
-            container.aiWorkerClient.shutdownWorkerAndWait()
-            when (slot) {
-                ModelSlot.GEMMA_LLM -> container.settingsRepository.setGemmaModel(null, null, null)
-                ModelSlot.EMBEDDING -> container.settingsRepository.setEmbeddingModel(null, null, null)
+        if (!coordinator.tryAcquireMaintenanceLock()) {
+            coordinator.showMessage("Wait for the active backup or model operation to finish first.")
+            return
+        }
+        app.appScope.launch {
+            try {
+                container.aiWorkerClient.shutdownWorkerAndWait()
+                when (slot) {
+                    ModelSlot.GEMMA_LLM -> container.settingsRepository.setGemmaModel(null, null, null)
+                    ModelSlot.EMBEDDING -> container.settingsRepository.setEmbeddingModel(null, null, null)
+                }
+                container.timelineRepository.purgeAllAiIndex()
+                coordinator.resetSearchForModelChange()
+                coordinator.showMessage("${slot.label} cleared and AI index purged.")
+            } finally {
+                coordinator.releaseMaintenanceLock()
             }
-            container.timelineRepository.purgeAllAiIndex()
-            coordinator.resetSearchForModelChange()
-            coordinator.showMessage("${slot.label} cleared and AI index purged.")
         }
     }
 
@@ -781,15 +849,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             coordinator.showMessage("Stop active AI work first.")
             return
         }
-        viewModelScope.launch {
-            container.aiWorkerClient.shutdownWorkerAndWait()
-            container.timelineRepository.purgeAllAiIndex()
-            coordinator.resetSearchForModelChange()
-            coordinator.showMessage("AI index, embeddings, and suggestions purged.")
+        if (!coordinator.tryAcquireMaintenanceLock()) {
+            coordinator.showMessage("Wait for the active backup or model operation to finish first.")
+            return
+        }
+        app.appScope.launch {
+            try {
+                container.aiWorkerClient.shutdownWorkerAndWait()
+                container.timelineRepository.purgeAllAiIndex()
+                coordinator.resetSearchForModelChange()
+                coordinator.showMessage("AI index, embeddings, and suggestions purged.")
+            } finally {
+                coordinator.releaseMaintenanceLock()
+            }
         }
     }
 
     fun setGemmaBackend(backend: AcceleratorBackend) {
+        if (indexingState.value.isRunning || searchState.value.isSearching || coordinator.isMaintenanceRunning) {
+            coordinator.showMessage("Stop active AI work before changing accelerator backend.")
+            return
+        }
         viewModelScope.launch {
             container.aiWorkerClient.shutdownWorkerNow()
             container.settingsRepository.setGemmaBackend(backend)
@@ -797,6 +877,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setEmbeddingBackend(backend: AcceleratorBackend) {
+        if (indexingState.value.isRunning || searchState.value.isSearching || coordinator.isMaintenanceRunning) {
+            coordinator.showMessage("Stop active AI work before changing accelerator backend.")
+            return
+        }
         viewModelScope.launch {
             container.aiWorkerClient.shutdownWorkerNow()
             container.settingsRepository.setEmbeddingBackend(backend)
@@ -880,8 +964,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     override fun onCleared() {
         container.audioPlayer.stopAsync()
+        if (testMicHeld) {
+            testMicHeld = false
+            testMicGeneration += 1
+            container.audioRecorder.stopAndSaveAsync()
+        }
         if (!container.aiWorkerClient.indexingState.value.isRunning &&
-            !searchState.value.isSearching
+            !searchState.value.isSearching &&
+            !coordinator.isMaintenanceRunning
         ) {
             container.aiWorkerClient.shutdownWorkerNow()
         }

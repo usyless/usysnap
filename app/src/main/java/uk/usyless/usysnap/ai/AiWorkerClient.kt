@@ -1,5 +1,6 @@
 package uk.usyless.usysnap.ai
 
+import android.app.ActivityManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -57,12 +58,19 @@ class AiWorkerClient(
     private val _runtimeStatus = MutableStateFlow(ModelRuntimeStatus())
     val runtimeStatus: StateFlow<ModelRuntimeStatus> = _runtimeStatus.asStateFlow()
 
+    @Volatile
     private var remoteMessenger: Messenger? = null
+    @Volatile
     private var isBound = false
+    @Volatile
     private var pendingConnect: CompletableDeferred<Messenger>? = null
+    @Volatile
     private var idleShutdownJob: Job? = null
+    @Volatile
     private var cancelWatchdogJob: Job? = null
+    @Volatile
     private var searchCancelWatchdogJob: Job? = null
+    @Volatile
     private var timelineReloadJob: Job? = null
 
     @Volatile
@@ -194,18 +202,18 @@ class AiWorkerClient(
                 }
 
                 AiWorkerProtocol.MSG_WORKER_ERROR -> {
-                    searchCancelWatchdogJob?.cancel()
-                    searchCancelWatchdogJob = null
                     val err = IllegalStateException(payload ?: "AI worker error")
                     if (reqId != null) {
+                        searchCancelWatchdogJob?.cancel()
+                        searchCancelWatchdogJob = null
                         if (activeSearchRequestId == reqId) activeSearchRequestId = null
                         pendingSearches.remove(reqId)?.completeExceptionally(err)
                         searchProgressCallbacks.remove(reqId)
                         pendingInspections.remove(reqId)?.completeExceptionally(err)
-                    }
-                    if (_indexingState.value.isRunning) {
+                    } else if (_indexingState.value.isRunning) {
                         _indexingState.value = _indexingState.value.copy(
                             isRunning = false,
+                            isCancelling = false,
                             phase = IndexingPhase.ERROR,
                             lastError = err.message,
                         )
@@ -339,21 +347,28 @@ class AiWorkerClient(
         pendingSearches[reqId] = deferred
         searchProgressCallbacks[reqId] = onProgress
 
-        val payload = RunSearchPayload(
-            query = query,
-            modePreference = modePreference,
-            settings = AiSettingsPayload.from(settings),
-            chatSessionId = chatSessionId,
-            priorTurns = priorTurns,
-        )
-        sendRemote(
-            remote = remote,
-            what = AiWorkerProtocol.MSG_RUN_SEARCH,
-            payloadJson = json.encodeToString(payload),
-            requestId = reqId,
-        )
-
-        val wire = deferred.await()
+        val wire = try {
+            val payload = RunSearchPayload(
+                query = query,
+                modePreference = modePreference,
+                settings = AiSettingsPayload.from(settings),
+                chatSessionId = chatSessionId,
+                priorTurns = priorTurns,
+            )
+            sendRemote(
+                remote = remote,
+                what = AiWorkerProtocol.MSG_RUN_SEARCH,
+                payloadJson = json.encodeToString(payload),
+                requestId = reqId,
+            )
+            deferred.await()
+        } finally {
+            pendingSearches.remove(reqId)
+            searchProgressCallbacks.remove(reqId)
+            if (activeSearchRequestId == reqId) {
+                activeSearchRequestId = null
+            }
+        }
         val itemsById = timelineRepository.items.value.associateBy { it.id }
 
         val hits = wire.hits.mapNotNull { h ->
@@ -451,17 +466,49 @@ class AiWorkerClient(
         val deferred = CompletableDeferred<InspectedModelInfo?>()
         pendingInspections[reqId] = deferred
 
-        val payload = InspectModelPayload(
-            modelPath = modelPath,
-            displayNameOverride = displayNameOverride,
-        )
-        sendRemote(
-            remote = remote,
-            what = AiWorkerProtocol.MSG_INSPECT_MODEL,
-            payloadJson = json.encodeToString(payload),
-            requestId = reqId,
-        )
-        return deferred.await()
+        return try {
+            val payload = InspectModelPayload(
+                modelPath = modelPath,
+                displayNameOverride = displayNameOverride,
+            )
+            sendRemote(
+                remote = remote,
+                what = AiWorkerProtocol.MSG_INSPECT_MODEL,
+                payloadJson = json.encodeToString(payload),
+                requestId = reqId,
+            )
+            deferred.await()
+        } finally {
+            pendingInspections.remove(reqId)
+        }
+    }
+
+    /**
+     * Returns true if the isolated `:ai` process is currently alive (for example, continuing a
+     * foreground indexing run after Android killed and recreated the cached main process).
+     */
+    fun isAiProcessRunning(): Boolean {
+        val am = context.getSystemService(ActivityManager::class.java) ?: return false
+        val target = "${context.packageName}:ai"
+        return runCatching {
+            am.runningAppProcesses?.any { it.processName == target } == true
+        }.getOrDefault(false)
+    }
+
+    /**
+     * Re-binds to an already-running `:ai` process (e.g. after main process recreation during
+     * foreground indexing) and syncs its live indexing/runtime status back to the UI.
+     */
+    fun reattachIfWorkerRunning() {
+        if (!isAiProcessRunning()) return
+        scope.launch {
+            try {
+                val remote = ensureConnected()
+                sendRemote(remote, AiWorkerProtocol.MSG_SYNC_STATE, null)
+            } catch (_: Throwable) {
+                // Worker exited before reattach completed
+            }
+        }
     }
 
     /**
@@ -480,25 +527,35 @@ class AiWorkerClient(
      */
     suspend fun shutdownWorkerAndWait() {
         idleShutdownJob?.cancel()
-        shutdownLocked()
+        shutdownLocked(onlyIfIdle = false)
     }
 
     private fun scheduleShutdownIfIdle(delayMs: Long) {
         idleShutdownJob?.cancel()
         idleShutdownJob = scope.launch {
             delay(delayMs)
-            if (!_indexingState.value.isRunning &&
-                pendingSearches.isEmpty() &&
-                pendingInspections.isEmpty()
-            ) {
-                shutdownLocked()
-            }
+            shutdownLocked(onlyIfIdle = true)
         }
     }
 
-    private suspend fun shutdownLocked() {
+    private suspend fun shutdownLocked(onlyIfIdle: Boolean = false) {
         bindMutex.withLock {
-            val remote = remoteMessenger
+            if (onlyIfIdle && (
+                    _indexingState.value.isRunning ||
+                        pendingSearches.isNotEmpty() ||
+                        pendingInspections.isNotEmpty()
+                    )
+            ) {
+                return@withLock
+            }
+
+            // If a forced shutdown is requested while `:ai` is still alive from before a main-process
+            // restart (unbound), bind first so we cleanly stop indexing & close its SQLite handle.
+            var remote = remoteMessenger
+            if (remote == null && !onlyIfIdle && isAiProcessRunning()) {
+                remote = runCatching { connectLocked() }.getOrNull()
+            }
+
             if (remote != null) {
                 val reqId = UUID.randomUUID().toString()
                 val ack = CompletableDeferred<Unit>()
@@ -525,11 +582,40 @@ class AiWorkerClient(
             isBound = false
             remoteMessenger = null
             _runtimeStatus.value = ModelRuntimeStatus()
+
+            // Forced shutdown must never leave UI state wedged on an active indexing/search/inspect
+            if (!onlyIfIdle) {
+                cancelWatchdogJob?.cancel()
+                cancelWatchdogJob = null
+                searchCancelWatchdogJob?.cancel()
+                searchCancelWatchdogJob = null
+                activeSearchRequestId = null
+                if (_indexingState.value.isRunning) {
+                    _indexingState.value = IndexingState(
+                        isRunning = false,
+                        isCancelling = false,
+                        phase = IndexingPhase.CANCELLED,
+                        currentDetail = "Indexing stopped.",
+                    )
+                }
+                val cancelErr = CancellationException("AI worker shut down")
+                pendingSearches.keys.toList().forEach { id ->
+                    pendingSearches.remove(id)?.completeExceptionally(cancelErr)
+                    searchProgressCallbacks.remove(id)
+                }
+                pendingInspections.keys.toList().forEach { id ->
+                    pendingInspections.remove(id)?.completeExceptionally(cancelErr)
+                }
+            }
         }
     }
 
     private suspend fun ensureConnected(): Messenger = bindMutex.withLock {
-        remoteMessenger?.let { return@withLock it }
+        connectLocked()
+    }
+
+    private suspend fun connectLocked(): Messenger {
+        remoteMessenger?.let { return it }
         val deferred = CompletableDeferred<Messenger>()
         pendingConnect = deferred
 
@@ -539,8 +625,20 @@ class AiWorkerClient(
             pendingConnect = null
             error("Unable to bind to isolated :ai worker service.")
         }
-        withTimeout(10_000L) {
-            deferred.await()
+        return try {
+            withTimeout(10_000L) {
+                deferred.await()
+            }
+        } catch (t: Throwable) {
+            if (pendingConnect === deferred) {
+                pendingConnect = null
+            }
+            try {
+                context.unbindService(connection)
+            } catch (_: Exception) {}
+            isBound = false
+            remoteMessenger = null
+            throw t
         }
     }
 

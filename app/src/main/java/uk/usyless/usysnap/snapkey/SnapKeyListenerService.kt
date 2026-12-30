@@ -19,10 +19,15 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import uk.usyless.usysnap.R
 import uk.usyless.usysnap.UsySnapApp
 import uk.usyless.usysnap.data.AppSettings
@@ -48,6 +53,7 @@ data class ListenerStatus(
 class SnapKeyListenerService : Service() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val recordingActionMutex = Mutex()
     private var logProcess: Process? = null
     private var readerThread: Thread? = null
     private var gestureController: SnapKeyGestureController? = null
@@ -75,7 +81,23 @@ class SnapKeyListenerService : Service() {
 
         serviceScope.launch {
             torch.isTorchOn.collect { on ->
-                _statusFlow.value = _statusFlow.value.copy(isTorchOn = on)
+                _statusFlow.update { it.copy(isTorchOn = on) }
+            }
+        }
+        serviceScope.launch {
+            appContainer.audioRecorder.state.collect { recState ->
+                if (!recState.isRecording && (isHandsFreeRecording || _statusFlow.value.isHandsFreeRecording)) {
+                    val err = recState.lastError
+                    if (err != null) {
+                        isHandsFreeRecording = false
+                        _statusFlow.update {
+                            it.copy(
+                                isHandsFreeRecording = false,
+                                lastEventMessage = err,
+                            )
+                        }
+                    }
+                }
             }
         }
         serviceScope.launch {
@@ -84,7 +106,7 @@ class SnapKeyListenerService : Service() {
             }
         }
         appContainer.screenshotWorkflowController.setStatusCallback { message ->
-            _statusFlow.value = _statusFlow.value.copy(lastEventMessage = message)
+            _statusFlow.update { it.copy(lastEventMessage = message) }
         }
     }
 
@@ -100,11 +122,11 @@ class SnapKeyListenerService : Service() {
                         try {
                             handleRecordingEnd()
                         } finally {
-                            stopSelf()
+                            stopSelf(startId)
                         }
                     }
                 } else {
-                    stopSelf()
+                    stopSelf(startId)
                 }
                 return START_NOT_STICKY
             }
@@ -119,6 +141,8 @@ class SnapKeyListenerService : Service() {
                 return START_NOT_STICKY
             }
         }
+
+        stopRequested = false
 
         val hasMicPermission = checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
             PackageManager.PERMISSION_GRANTED
@@ -164,9 +188,9 @@ class SnapKeyListenerService : Service() {
         if (logProcess == null) {
             startLogListener(hasMicForegroundCap)
         } else {
-            _statusFlow.value = _statusFlow.value.copy(
-                hasMicForegroundCapability = hasMicForegroundCap,
-            )
+            _statusFlow.update {
+                it.copy(hasMicForegroundCapability = hasMicForegroundCap)
+            }
         }
 
         return START_NOT_STICKY
@@ -197,11 +221,13 @@ class SnapKeyListenerService : Service() {
                 .start()
             logProcess = process
 
-            _statusFlow.value = _statusFlow.value.copy(
-                isRunning = true,
-                hasMicForegroundCapability = hasMicCap,
-                lastEventMessage = "Listening for Snap Key",
-            )
+            _statusFlow.update {
+                it.copy(
+                    isRunning = true,
+                    hasMicForegroundCapability = hasMicCap,
+                    lastEventMessage = "Listening for Snap Key",
+                )
+            }
 
             val thread = Thread({
                 try {
@@ -228,10 +254,12 @@ class SnapKeyListenerService : Service() {
             thread.start()
             readerThread = thread
         } catch (e: Exception) {
-            _statusFlow.value = _statusFlow.value.copy(
-                isRunning = false,
-                lastEventMessage = "Log reader failed: ${e.message ?: e.javaClass.simpleName}",
-            )
+            _statusFlow.update {
+                it.copy(
+                    isRunning = false,
+                    lastEventMessage = "Log reader failed: ${e.message ?: e.javaClass.simpleName}",
+                )
+            }
             showResumeNotification(this)
             stopSelf()
         }
@@ -241,21 +269,15 @@ class SnapKeyListenerService : Service() {
         // Lock-screen screenshots are intentionally allowed; only ignore when the display is off.
         val powerManager = getSystemService(PowerManager::class.java)
         if (powerManager?.isInteractive != true) {
-            _statusFlow.value = _statusFlow.value.copy(
-                lastEventMessage = "Ignored screenshot (screen off)",
-            )
+            _statusFlow.update { it.copy(lastEventMessage = "Ignored screenshot (screen off)") }
             return
         }
 
         val ok = appContainer.screenshotWorkflowController.triggerScreenshot()
         if (ok) {
-            _statusFlow.value = _statusFlow.value.copy(
-                lastEventMessage = "Capturing screenshot…",
-            )
+            _statusFlow.update { it.copy(lastEventMessage = "Capturing screenshot…") }
         } else {
-            _statusFlow.value = _statusFlow.value.copy(
-                lastEventMessage = "Screenshot failed — enable Accessibility Service",
-            )
+            _statusFlow.update { it.copy(lastEventMessage = "Screenshot failed — enable Accessibility Service") }
         }
     }
 
@@ -265,58 +287,78 @@ class SnapKeyListenerService : Service() {
             if (latestSettings.hapticsEnabled) {
                 vibrateTick()
             }
-            _statusFlow.value = _statusFlow.value.copy(
-                isTorchOn = newState,
-                lastEventMessage = if (newState) "Flashlight turned on" else "Flashlight turned off",
-            )
+            _statusFlow.update {
+                it.copy(
+                    isTorchOn = newState,
+                    lastEventMessage = if (newState) "Flashlight turned on" else "Flashlight turned off",
+                )
+            }
         } else {
-            _statusFlow.value = _statusFlow.value.copy(
-                lastEventMessage = "Flashlight unavailable (camera in use)",
-            )
+            _statusFlow.update { it.copy(lastEventMessage = "Flashlight unavailable (camera in use)") }
         }
     }
 
-    private suspend fun handleTriplePress() {
+    private suspend fun handleTriplePress() = recordingActionMutex.withLock {
         if (isHandsFreeRecording) {
-            handleRecordingEnd()
-            return
+            stopRecordingLocked()
+            return@withLock
         }
-        val settings = appContainer.settingsRepository.current()
-        if (settings.hapticsEnabled) {
-            vibrateStart()
-        }
-        val started = appContainer.audioRecorder.start(settings)
-        if (started) {
-            isHandsFreeRecording = true
-            _statusFlow.value = _statusFlow.value.copy(
-                isHandsFreeRecording = true,
-                lastEventMessage = "Hands-free recording (${settings.audioSource.shortLabel}) · press key to stop",
-            )
-        } else {
-            val err = appContainer.audioRecorder.state.value.lastError ?: "Could not start recording"
-            _statusFlow.value = _statusFlow.value.copy(lastEventMessage = err)
+        // Mark hands-free immediately so a rapid 4th tap routes to onHandsFreeStop()
+        // and queues behind this mutex instead of triggering a screenshot.
+        isHandsFreeRecording = true
+        try {
+            val settings = appContainer.settingsRepository.current()
+            if (settings.hapticsEnabled) {
+                vibrateStart()
+            }
+            val started = appContainer.audioRecorder.start(settings)
+            if (started) {
+                _statusFlow.update {
+                    it.copy(
+                        isHandsFreeRecording = true,
+                        lastEventMessage = "Hands-free recording (${settings.audioSource.shortLabel}) · press key to stop",
+                    )
+                }
+            } else {
+                isHandsFreeRecording = false
+                val err = appContainer.audioRecorder.state.value.lastError ?: "Could not start recording"
+                _statusFlow.update { it.copy(isHandsFreeRecording = false, lastEventMessage = err) }
+            }
+        } catch (t: Throwable) {
+            isHandsFreeRecording = false
+            _statusFlow.update { it.copy(isHandsFreeRecording = false) }
+            throw t
         }
     }
 
-    private suspend fun handleHoldStart() {
+    private suspend fun handleHoldStart() = recordingActionMutex.withLock {
+        currentCoroutineContext().ensureActive()
         val settings = appContainer.settingsRepository.current()
+        currentCoroutineContext().ensureActive()
         if (settings.hapticsEnabled) {
             vibrateStart()
         }
+        currentCoroutineContext().ensureActive()
         val started = appContainer.audioRecorder.start(settings)
         if (started) {
             isHandsFreeRecording = false
-            _statusFlow.value = _statusFlow.value.copy(
-                isHandsFreeRecording = false,
-                lastEventMessage = "Recording (${settings.audioSource.shortLabel} · ${settings.sampleRate.label})…",
-            )
+            _statusFlow.update {
+                it.copy(
+                    isHandsFreeRecording = false,
+                    lastEventMessage = "Recording (${settings.audioSource.shortLabel} · ${settings.sampleRate.label})…",
+                )
+            }
         } else {
             val err = appContainer.audioRecorder.state.value.lastError ?: "Could not start recording"
-            _statusFlow.value = _statusFlow.value.copy(lastEventMessage = err)
+            _statusFlow.update { it.copy(lastEventMessage = err) }
         }
     }
 
-    private suspend fun handleRecordingEnd() {
+    private suspend fun handleRecordingEnd() = recordingActionMutex.withLock {
+        stopRecordingLocked()
+    }
+
+    private suspend fun stopRecordingLocked() {
         isHandsFreeRecording = false
         val saved = appContainer.audioRecorder.stopAndSave()
         if (latestSettings.hapticsEnabled) {
@@ -324,15 +366,19 @@ class SnapKeyListenerService : Service() {
         }
         if (saved != null) {
             val secs = "%.1fs".format(saved.durationMs / 1000.0)
-            _statusFlow.value = _statusFlow.value.copy(
-                isHandsFreeRecording = false,
-                lastEventMessage = "Saved voice note ($secs)",
-            )
+            _statusFlow.update {
+                it.copy(
+                    isHandsFreeRecording = false,
+                    lastEventMessage = "Saved voice note ($secs)",
+                )
+            }
         } else {
-            _statusFlow.value = _statusFlow.value.copy(
-                isHandsFreeRecording = false,
-                lastEventMessage = "Listening for Snap Key",
-            )
+            _statusFlow.update {
+                it.copy(
+                    isHandsFreeRecording = false,
+                    lastEventMessage = "Listening for Snap Key",
+                )
+            }
         }
     }
 
@@ -397,11 +443,13 @@ class SnapKeyListenerService : Service() {
         // released on the recorder's own process-scoped coroutine scope so AudioRecord and
         // the floating edge pill are never orphaned if stopService() jumps straight to onDestroy().
         appContainer.audioRecorder.stopAndSaveAsync()
-        _statusFlow.value = _statusFlow.value.copy(
-            isRunning = false,
-            hasMicForegroundCapability = false,
-            isHandsFreeRecording = false,
-        )
+        _statusFlow.update {
+            it.copy(
+                isRunning = false,
+                hasMicForegroundCapability = false,
+                isHandsFreeRecording = false,
+            )
+        }
         super.onDestroy()
     }
 

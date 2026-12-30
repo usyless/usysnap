@@ -41,6 +41,7 @@ import uk.usyless.usysnap.data.TimelineRepository
 import uk.usyless.usysnap.data.TimelineSuggestion
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Process-scoped coordinator for Timeline search, Mind Space Chat, Saved Chats, and item actions.
@@ -79,8 +80,46 @@ class MindSpaceCoordinator(
     private val _messages = MutableSharedFlow<String>(extraBufferCapacity = 8)
     val messages: SharedFlow<String> = _messages.asSharedFlow()
 
-    private val _openChatEvents = MutableSharedFlow<Unit>(extraBufferCapacity = 2)
-    val openChatEvents: SharedFlow<Unit> = _openChatEvents.asSharedFlow()
+    // StateFlow instead of replay=0 SharedFlow so a chat finishing while MainActivity is
+    // backgrounded or rotating is never silently dropped.
+    private val _pendingOpenChatSessionId = MutableStateFlow<String?>(null)
+    val pendingOpenChatSessionId: StateFlow<String?> = _pendingOpenChatSessionId.asStateFlow()
+
+    // Process-scoped maintenance/transfer states so rotating or backing out of MainActivity
+    // never cancels an in-flight backup restore or multi-GB model import, and AI indexing/search
+    // cannot race them.
+    private val _modelImportState = MutableStateFlow(ModelImportState())
+    val modelImportState: StateFlow<ModelImportState> = _modelImportState.asStateFlow()
+
+    private val _backupTransferState = MutableStateFlow(BackupTransferState())
+    val backupTransferState: StateFlow<BackupTransferState> = _backupTransferState.asStateFlow()
+
+    private val maintenanceLock = AtomicBoolean(false)
+
+    val isMaintenanceRunning: Boolean
+        get() = maintenanceLock.get() ||
+            _backupTransferState.value.isRunning ||
+            _modelImportState.value.isImporting
+
+    fun tryAcquireMaintenanceLock(): Boolean = maintenanceLock.compareAndSet(false, true)
+
+    fun releaseMaintenanceLock() {
+        maintenanceLock.set(false)
+    }
+
+    fun updateModelImportState(transform: (ModelImportState) -> ModelImportState) {
+        _modelImportState.value = transform(_modelImportState.value)
+    }
+
+    fun updateBackupTransferState(transform: (BackupTransferState) -> BackupTransferState) {
+        _backupTransferState.value = transform(_backupTransferState.value)
+    }
+
+    fun consumePendingOpenChat(sessionId: String) {
+        if (_pendingOpenChatSessionId.value == sessionId) {
+            _pendingOpenChatSessionId.value = null
+        }
+    }
 
     private var activeSearchJob: Job? = null
     private var textFilterJob: Job? = null
@@ -192,6 +231,10 @@ class MindSpaceCoordinator(
 
         if (query.isEmpty()) {
             if (!continueActiveChat) clearSearch()
+            return
+        }
+        if (isMaintenanceRunning) {
+            _messages.tryEmit("Wait for the active backup or model operation to finish first.")
             return
         }
         if (indexingState.value.isRunning) {
@@ -327,7 +370,7 @@ class MindSpaceCoordinator(
                         result = result,
                     )
                     if (isNewChat) {
-                        _openChatEvents.tryEmit(Unit)
+                        _pendingOpenChatSessionId.value = updatedSession.id
                     }
                 } else {
                     if (!continueActiveChat) {
@@ -389,9 +432,16 @@ class MindSpaceCoordinator(
         _searchState.value = SearchUiState(modePreference = _searchState.value.modePreference)
     }
 
-    fun clearActiveChat() {
+    fun clearActiveChat(expectedSessionId: String? = null) {
         if (_searchState.value.isSearching) return
+        val current = _activeChat.value
+        if (expectedSessionId != null && current != null && current.id != expectedSessionId) {
+            return
+        }
         _activeChat.value = null
+        if (expectedSessionId == null || _pendingOpenChatSessionId.value == expectedSessionId) {
+            _pendingOpenChatSessionId.value = null
+        }
         if (_searchState.value.result?.structuredAnswer != null) {
             _searchState.value = SearchUiState(modePreference = _searchState.value.modePreference)
         }
@@ -400,6 +450,7 @@ class MindSpaceCoordinator(
     fun resetSearchForModelChange() {
         textFilterJob?.cancel()
         _activeChat.value = null
+        _pendingOpenChatSessionId.value = null
         _searchState.value = SearchUiState(modePreference = _searchState.value.modePreference)
     }
 
@@ -504,6 +555,10 @@ class MindSpaceCoordinator(
             if (!indexingState.value.isCancelling) {
                 aiWorkerClient.stopIndexing()
             }
+            return
+        }
+        if (isMaintenanceRunning) {
+            _messages.tryEmit("Wait for the active backup or model operation to finish first.")
             return
         }
         if (_searchState.value.isSearching) {

@@ -8,7 +8,10 @@ import com.google.ai.edge.litertlm.BackendType
 import com.google.ai.edge.litertlm.Modality
 import com.google.ai.edge.litertlm.ModelInfo
 import com.google.ai.edge.litertlm.ModelType
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
@@ -82,7 +85,8 @@ class ModelStorageManager(private val context: Context) {
         slot: ModelSlot,
         onProgress: (copiedBytes: Long, totalBytes: Long) -> Unit = { _, _ -> },
     ): Result<Pair<File, String>> = withContext(Dispatchers.IO) {
-        runCatching {
+        var tmpFile: File? = null
+        try {
             val (rawName, expectedSize) = queryDisplayNameAndSize(uri)
             val safeBase = sanitizeFileName(rawName ?: "${slot.prefix}_model.litertlm")
             val finalName = if (safeBase.endsWith(".litertlm", ignoreCase = true)) {
@@ -91,14 +95,16 @@ class ModelStorageManager(private val context: Context) {
                 "$safeBase.litertlm"
             }
 
-            val tmpFile = File(modelsDir, "${slot.prefix}__importing.tmp")
+            val staging = File(modelsDir, "${slot.prefix}__importing.tmp")
+            tmpFile = staging
 
             context.contentResolver.openInputStream(uri)?.use { input ->
-                FileOutputStream(tmpFile).use { output ->
+                FileOutputStream(staging).use { output ->
                     val buffer = ByteArray(256 * 1024)
                     var copied = 0L
                     var lastReport = 0L
                     while (true) {
+                        currentCoroutineContext().ensureActive()
                         val read = input.read(buffer)
                         if (read <= 0) break
                         output.write(buffer, 0, read)
@@ -113,7 +119,13 @@ class ModelStorageManager(private val context: Context) {
                 }
             } ?: error("Could not open selected file.")
 
-            tmpFile to finalName
+            Result.success(staging to finalName)
+        } catch (ce: CancellationException) {
+            tmpFile?.delete()
+            throw ce
+        } catch (t: Throwable) {
+            tmpFile?.delete()
+            Result.failure(t)
         }
     }
 

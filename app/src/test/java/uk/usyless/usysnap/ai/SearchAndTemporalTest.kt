@@ -2,8 +2,10 @@ package uk.usyless.usysnap.ai
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import uk.usyless.usysnap.data.DataBackupManager
 import uk.usyless.usysnap.data.TimelineDatabase
 import java.time.LocalDateTime
 import java.time.ZoneId
@@ -157,6 +159,38 @@ class SearchAndTemporalTest {
         val expr = TimelineDatabase.buildFts5MatchQuery("not working OR near café")
         assertEquals("\"not\"* OR \"working\"* OR \"or\"* OR \"near\"* OR \"café\"*", expr)
         assertEquals(null, TimelineDatabase.buildFts5MatchQuery("a ! ?"))
+    }
+
+    @Test
+    fun fts5AndSearchTokensPreserveKeywordsInLongNaturalLanguageQuestions() {
+        val q = "Can you tell me where I saved my notes about the dentist appointment?"
+        val expr = TimelineDatabase.buildFts5MatchQuery(q)
+        assertNotNull(expr)
+        assertTrue("Expected dentist in FTS5 query: $expr", expr!!.contains("\"dentist\"*"))
+        assertTrue("Expected appointment in FTS5 query: $expr", expr.contains("\"appointment\"*"))
+
+        val terms = TimelineDatabase.extractSearchTokens(q)
+        assertEquals(listOf("dentist", "appointment"), terms)
+
+        // Stop-word-only queries fall back cleanly instead of returning empty
+        val fallbackTerms = TimelineDatabase.extractSearchTokens("where did it go")
+        assertTrue(fallbackTerms.isNotEmpty())
+    }
+
+    @Test
+    fun backupFilenameSanitizerBlocksPathTraversalAndSpecialSegments() {
+        assertEquals(
+            "snap_20261230_abc123.m4a",
+            DataBackupManager.sanitizeSingleSegmentFileName("snap_20261230_abc123.m4a"),
+        )
+        assertNull(DataBackupManager.sanitizeSingleSegmentFileName(null))
+        assertNull(DataBackupManager.sanitizeSingleSegmentFileName(""))
+        assertNull(DataBackupManager.sanitizeSingleSegmentFileName("."))
+        assertNull(DataBackupManager.sanitizeSingleSegmentFileName(".."))
+        assertNull(DataBackupManager.sanitizeSingleSegmentFileName("../../databases/usysnap_timeline.db"))
+        assertNull(DataBackupManager.sanitizeSingleSegmentFileName("sub/file.wav"))
+        assertNull(DataBackupManager.sanitizeSingleSegmentFileName("sub\\file.wav"))
+        assertNull(DataBackupManager.sanitizeSingleSegmentFileName("file\u0000.wav"))
     }
 
     @Test

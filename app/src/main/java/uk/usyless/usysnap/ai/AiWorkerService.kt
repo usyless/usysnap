@@ -9,6 +9,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Bundle
+import android.os.DeadObjectException
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
@@ -33,6 +34,7 @@ import uk.usyless.usysnap.data.TimelineRepository
 import uk.usyless.usysnap.ui.MainActivity
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Isolated Android service (`android:process=":ai"`) that owns ALL LiteRT-LM native execution.
@@ -71,11 +73,13 @@ class AiWorkerService : Service() {
     @Volatile
     private var shutdownRequested: Boolean = false
 
+    private var instanceGeneration: Long = 0L
+
     private var activeSearchJob: Job? = null
     @Volatile
     private var activeSearchRequestId: String? = null
     @Volatile
-    private var searchCancelRequested: Boolean = false
+    private var cancelledSearchRequestId: String? = null
 
     private var indexObserverJob: Job? = null
     private var runtimeObserverJob: Job? = null
@@ -89,6 +93,19 @@ class AiWorkerService : Service() {
             }
             val payloadJson = msg.data?.getString(AiWorkerProtocol.KEY_PAYLOAD_JSON)
             val requestId = msg.data?.getString(AiWorkerProtocol.KEY_REQUEST_ID)
+
+            // If this service instance is already tearing down, reject new work instead of hanging callers
+            if (shutdownInitiated.get() && msg.what != AiWorkerProtocol.MSG_SHUTDOWN) {
+                if (msg.what == AiWorkerProtocol.MSG_RUN_SEARCH || msg.what == AiWorkerProtocol.MSG_INSPECT_MODEL) {
+                    sendToMessenger(
+                        target = reply ?: activeReplyTo,
+                        what = AiWorkerProtocol.MSG_WORKER_ERROR,
+                        payloadJson = "AI worker is restarting — please try again.",
+                        requestId = requestId,
+                    )
+                }
+                return
+            }
 
             when (msg.what) {
                 AiWorkerProtocol.MSG_START_INDEXING -> {
@@ -114,6 +131,19 @@ class AiWorkerService : Service() {
                 AiWorkerProtocol.MSG_SHUTDOWN -> {
                     handleShutdown(requestId, reply)
                 }
+
+                AiWorkerProtocol.MSG_SYNC_STATE -> {
+                    sendToMessenger(
+                        target = reply ?: activeReplyTo,
+                        what = AiWorkerProtocol.MSG_INDEX_STATE,
+                        payloadJson = json.encodeToString(IndexingStatePayload.from(indexer.state.value)),
+                    )
+                    sendToMessenger(
+                        target = reply ?: activeReplyTo,
+                        what = AiWorkerProtocol.MSG_RUNTIME_STATUS,
+                        payloadJson = json.encodeToString(RuntimeStatusPayload.from(modelManager.runtimeStatus.value)),
+                    )
+                }
             }
         }
     }
@@ -122,6 +152,7 @@ class AiWorkerService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        instanceGeneration = serviceInstanceGeneration.incrementAndGet()
         cancelPendingProcessKill()
         Log.i(TAG, "Starting isolated :ai worker process (pid=${Process.myPid()})")
         database = TimelineDatabase(this)
@@ -202,6 +233,16 @@ class AiWorkerService : Service() {
 
     override fun onBind(intent: Intent?): IBinder = serviceMessenger.binder
 
+    override fun onUnbind(intent: Intent?): Boolean {
+        activeReplyTo = null
+        // If no foreground indexing or search is active when the last client unbinds, reclaim :ai
+        // promptly even if the service was previously started via startForegroundService().
+        if (!indexer.state.value.isRunning && activeSearchJob?.isActive != true) {
+            handleShutdown()
+        }
+        return false
+    }
+
     private fun handleStartIndexing(payloadJson: String) {
         serviceScope.launch {
             try {
@@ -231,7 +272,7 @@ class AiWorkerService : Service() {
     }
 
     private fun handleRunSearch(payloadJson: String, requestId: String?, replyTo: Messenger?) {
-        searchCancelRequested = false
+        cancelledSearchRequestId = null
         activeSearchRequestId = requestId
         activeSearchJob = serviceScope.launch {
             try {
@@ -246,7 +287,7 @@ class AiWorkerService : Service() {
                     chatSessionId = req.chatSessionId,
                     priorTurns = req.priorTurns,
                     onProgress = { progressMsg ->
-                        if (!searchCancelRequested) {
+                        if (cancelledSearchRequestId != requestId) {
                             sendToMessenger(
                                 target = replyTo ?: activeReplyTo,
                                 what = AiWorkerProtocol.MSG_SEARCH_PROGRESS,
@@ -256,7 +297,7 @@ class AiWorkerService : Service() {
                         }
                     },
                 )
-                if (searchCancelRequested) {
+                if (cancelledSearchRequestId == requestId) {
                     throw CancellationException("Query cancelled")
                 }
                 val wire = SearchResultPayload(
@@ -293,8 +334,8 @@ class AiWorkerService : Service() {
                 )
             } catch (_: CancellationException) {
                 Log.i(TAG, "Search cancelled in :ai (reqId=$requestId)")
-                // Cancellation reply is sent either here or by handleCancelSearch
-                if (!searchCancelRequested) {
+                // Cancellation reply is sent either here or by handleCancelSearch for this exact reqId
+                if (cancelledSearchRequestId != requestId) {
                     sendToMessenger(
                         target = replyTo ?: activeReplyTo,
                         what = AiWorkerProtocol.MSG_SEARCH_CANCELLED,
@@ -303,7 +344,7 @@ class AiWorkerService : Service() {
                     )
                 }
             } catch (t: Throwable) {
-                if (searchCancelRequested) {
+                if (cancelledSearchRequestId == requestId) {
                     Log.i(TAG, "Search interrupted during cancel in :ai (reqId=$requestId)")
                 } else {
                     Log.e(TAG, "Search failed in :ai", t)
@@ -324,20 +365,44 @@ class AiWorkerService : Service() {
     }
 
     private fun handleCancelSearch(requestId: String?, replyTo: Messenger?) {
-        val targetReqId = requestId ?: activeSearchRequestId
-        Log.i(TAG, "Cancelling active search in :ai (reqId=$targetReqId)")
-        searchCancelRequested = true
-        modelManager.cancelActiveInference()
+        val activeId = activeSearchRequestId
         val job = activeSearchJob
-        job?.cancel()
+        // Ignore stale cancellation requests for a search that already completed while a newer
+        // search is active so we never cancel or hang the newer search.
+        if (requestId != null && activeId != null && requestId != activeId) {
+            Log.i(TAG, "Ignoring stale cancel for reqId=$requestId (active=$activeId)")
+            sendToMessenger(
+                target = replyTo ?: activeReplyTo,
+                what = AiWorkerProtocol.MSG_SEARCH_CANCELLED,
+                payloadJson = null,
+                requestId = requestId,
+            )
+            return
+        }
+        val targetReqId = requestId ?: activeId
+        if (job == null || !job.isActive) {
+            sendToMessenger(
+                target = replyTo ?: activeReplyTo,
+                what = AiWorkerProtocol.MSG_SEARCH_CANCELLED,
+                payloadJson = null,
+                requestId = targetReqId,
+            )
+            return
+        }
+        Log.i(TAG, "Cancelling active search in :ai (reqId=$targetReqId)")
+        cancelledSearchRequestId = targetReqId
+        modelManager.cancelActiveInference()
+        job.cancel()
         serviceScope.launch {
             try {
-                job?.join()
+                job.join()
             } catch (_: Throwable) {}
             try {
                 modelManager.unloadAll()
             } catch (_: Throwable) {}
-            searchCancelRequested = false
+            if (cancelledSearchRequestId == targetReqId) {
+                cancelledSearchRequestId = null
+            }
             sendToMessenger(
                 target = replyTo ?: activeReplyTo,
                 what = AiWorkerProtocol.MSG_SEARCH_CANCELLED,
@@ -420,7 +485,7 @@ class AiWorkerService : Service() {
             try { database.close() } catch (_: Throwable) {}
             shutdownCleanupDone.complete(Unit)
             stopSelf()
-            scheduleProcessKill(forceKillAfterMs)
+            scheduleProcessKill(forceKillAfterMs, expectedGen = instanceGeneration)
         }
     }
 
@@ -520,6 +585,10 @@ class AiWorkerService : Service() {
         }
         try {
             dest.send(msg)
+        } catch (_: DeadObjectException) {
+            if (activeReplyTo === dest) {
+                activeReplyTo = null
+            }
         } catch (_: Exception) {
             // Client disconnected
         }
@@ -527,6 +596,8 @@ class AiWorkerService : Service() {
 
     override fun onDestroy() {
         val indexingActive = isInForeground || indexer.state.value.isRunning
+        val myGen = instanceGeneration
+        activeReplyTo = null
         demoteFromForeground()
         indexObserverJob?.cancel()
         runtimeObserverJob?.cancel()
@@ -541,7 +612,7 @@ class AiWorkerService : Service() {
             if (shutdownInitiated.get()) {
                 shutdownScope.launch {
                     shutdownCleanupDone.await()
-                    scheduleProcessKill(POST_DESTROY_KILL_DELAY_MS)
+                    scheduleProcessKill(POST_DESTROY_KILL_DELAY_MS, expectedGen = myGen)
                 }
             } else {
                 startShutdownCleanup(forceKillAfterMs = POST_DESTROY_KILL_DELAY_MS)
@@ -560,6 +631,7 @@ class AiWorkerService : Service() {
         const val CHANNEL_INDEXING = "usysnap_indexing_progress"
         private const val NOTIFICATION_ID_INDEXING = 1003
 
+        private val serviceInstanceGeneration = AtomicLong(0L)
         private val mainHandler = Handler(Looper.getMainLooper())
         private var pendingKillRunnable: Runnable? = null
 
@@ -570,10 +642,15 @@ class AiWorkerService : Service() {
             }
         }
 
-        private fun scheduleProcessKill(delayMs: Long) {
+        private fun scheduleProcessKill(delayMs: Long, expectedGen: Long) {
             mainHandler.post {
+                if (serviceInstanceGeneration.get() != expectedGen) return@post
                 pendingKillRunnable?.let { mainHandler.removeCallbacks(it) }
-                val runnable = Runnable { Process.killProcess(Process.myPid()) }
+                val runnable = Runnable {
+                    if (serviceInstanceGeneration.get() == expectedGen) {
+                        Process.killProcess(Process.myPid())
+                    }
+                }
                 pendingKillRunnable = runnable
                 mainHandler.postDelayed(runnable, delayMs)
             }

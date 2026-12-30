@@ -9,6 +9,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import uk.usyless.usysnap.data.AppSettings
+import uk.usyless.usysnap.data.TimelineDatabase
 import uk.usyless.usysnap.data.TimelineItem
 import uk.usyless.usysnap.data.TimelineRepository
 import java.io.File
@@ -134,9 +135,10 @@ class TimelineSearchEngine(
             lexicalScores[id] = (rank / maxFts).toFloat().coerceIn(0f, 1f)
         }
 
-        // Direct substring boost for unindexed titles / exact phrases
+        // Direct substring boost for unindexed titles / exact phrases (stop-word filtered so
+        // conversational questions don't dilute exact keyword matches below threshold)
         val queryLower = query.lowercase()
-        val queryTerms = queryLower.split(Regex("[^\\p{L}\\p{N}]+")).filter { it.length >= 2 }
+        val queryTerms = TimelineDatabase.extractSearchTokens(query)
         for (item in allItems) {
             val haystack = buildString {
                 append(item.title).append(' ')
@@ -204,6 +206,7 @@ class TimelineSearchEngine(
                 usedSemantic = true
                 for (chunk in storedChunks) {
                     val sim = EmbeddingRunner.cosineSimilarity(queryVector, chunk.embedding)
+                    if (sim.isNaN()) continue
                     val prev = semanticScores[chunk.itemId]
                     if (prev == null || sim > prev) {
                         semanticScores[chunk.itemId] = sim

@@ -194,4 +194,41 @@ class SnapKeyGestureControllerTest {
 
         assertEquals(0, singleCount)
     }
+
+    @Test
+    fun releaseDuringSlowHoldStartDoesNotScheduleStaleSafetyTimer() = runTest {
+        var holdStarts = 0
+        var holdEnds = 0
+
+        val controller = SnapKeyGestureController(
+            scope = this,
+            holdThresholdMsProvider = { 280L },
+            multiPressWindowMsProvider = { 300L },
+            maxHoldDurationMs = 5_000L,
+            minValidEventUptimeMs = 1_000L,
+            onSinglePress = {},
+            onHoldStart = {
+                holdStarts++
+                // Simulate suspension during settings read while key is released
+                kotlinx.coroutines.delay(50L)
+            },
+            onHoldEnd = { holdEnds++ },
+        )
+
+        controller.onEvent(SnapKeyEvent(SnapKeyAction.DOWN, downTimeMs = 3_000L, eventTimeMs = 3_000L))
+        advanceTimeBy(280L)
+        runCurrent()
+        assertEquals(1, holdStarts)
+
+        // User releases 10ms after hold started (while onHoldStart is still suspended)
+        advanceTimeBy(10L)
+        controller.onEvent(SnapKeyEvent(SnapKeyAction.UP, downTimeMs = 3_000L, eventTimeMs = 3_290L))
+        runCurrent()
+        assertEquals(1, holdEnds)
+
+        // Advance well past maxHoldDurationMs: no duplicate safety-timer onHoldEnd should fire
+        advanceTimeBy(10_000L)
+        runCurrent()
+        assertEquals(1, holdEnds)
+    }
 }

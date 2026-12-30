@@ -247,6 +247,7 @@ fun UsySnapRoot(
                             embeddingModelInfo = embeddingModelInfo,
                             modelImportState = modelImportState,
                             backupTransferState = backupTransferState,
+                            aiBusy = indexingState.isRunning || searchState.isSearching,
                             availableModelFiles = availableModelFiles,
                             modelsDirectoryHint = viewModel.modelsDirectoryHint(),
                             onPickModelFile = onPickModelFile,

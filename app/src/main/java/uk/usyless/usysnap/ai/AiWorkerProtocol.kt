@@ -19,6 +19,7 @@ object AiWorkerProtocol {
     const val MSG_INSPECT_MODEL = 4
     const val MSG_SHUTDOWN = 5
     const val MSG_CANCEL_SEARCH = 6
+    const val MSG_SYNC_STATE = 7
 
     // :ai worker -> Client
     const val MSG_INDEX_STATE = 101

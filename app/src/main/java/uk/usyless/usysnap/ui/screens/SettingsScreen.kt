@@ -86,6 +86,7 @@ fun SettingsScreen(
     embeddingModelInfo: InspectedModelInfo?,
     modelImportState: ModelImportState,
     backupTransferState: BackupTransferState,
+    aiBusy: Boolean,
     availableModelFiles: List<File>,
     modelsDirectoryHint: String,
     onPickModelFile: (ModelSlot) -> Unit,
@@ -193,6 +194,8 @@ fun SettingsScreen(
                         }
                     }
 
+                    val modelControlsLocked = modelImportState.isImporting || backupTransferState.isRunning || aiBusy
+
                     ModelSlotConfigBlock(
                         slot = ModelSlot.GEMMA_LLM,
                         title = "Gemma 4 E4B",
@@ -201,7 +204,7 @@ fun SettingsScreen(
                         selectedBackend = settings.gemmaBackend,
                         defaultBackend = AcceleratorBackend.GPU,
                         downloadOptions = ModelStorageManager.GEMMA_DOWNLOAD_LINKS,
-                        isImporting = modelImportState.isImporting,
+                        controlsLocked = modelControlsLocked,
                         onPickFile = { onPickModelFile(ModelSlot.GEMMA_LLM) },
                         onScanFolder = {
                             onScanModels()
@@ -239,7 +242,7 @@ fun SettingsScreen(
                         selectedBackend = settings.embeddingBackend,
                         defaultBackend = embeddingDefaultBackend,
                         downloadOptions = ModelStorageManager.EMBEDDING_DOWNLOAD_LINKS,
-                        isImporting = modelImportState.isImporting,
+                        controlsLocked = modelControlsLocked,
                         onPickFile = { onPickModelFile(ModelSlot.EMBEDDING) },
                         onScanFolder = {
                             onScanModels()
@@ -350,7 +353,10 @@ fun SettingsScreen(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.End,
                     ) {
-                        OutlinedButton(onClick = { confirmPurgeDialog = true }) {
+                        OutlinedButton(
+                            onClick = { confirmPurgeDialog = true },
+                            enabled = !modelControlsLocked,
+                        ) {
                             Text("Purge AI Index & Suggestions", color = MaterialTheme.colorScheme.error)
                         }
                     }
@@ -505,7 +511,7 @@ fun SettingsScreen(
                     ) {
                         FilledTonalButton(
                             onClick = onExportBackup,
-                            enabled = !backupTransferState.isRunning,
+                            enabled = !backupTransferState.isRunning && !modelImportState.isImporting,
                             modifier = Modifier.weight(1f),
                         ) {
                             Icon(
@@ -518,7 +524,7 @@ fun SettingsScreen(
                         }
                         OutlinedButton(
                             onClick = { confirmImportBackupDialog = true },
-                            enabled = !backupTransferState.isRunning,
+                            enabled = !backupTransferState.isRunning && !modelImportState.isImporting && !aiBusy,
                             modifier = Modifier.weight(1f),
                         ) {
                             Icon(
@@ -1249,7 +1255,7 @@ private fun ModelSlotConfigBlock(
     selectedBackend: AcceleratorBackend,
     defaultBackend: AcceleratorBackend,
     downloadOptions: List<ModelDownloadOption>,
-    isImporting: Boolean,
+    controlsLocked: Boolean,
     onPickFile: () -> Unit,
     onScanFolder: () -> Unit,
     onClear: () -> Unit,
@@ -1325,7 +1331,7 @@ private fun ModelSlotConfigBlock(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            FilledTonalButton(onClick = onPickFile, enabled = !isImporting) {
+            FilledTonalButton(onClick = onPickFile, enabled = !controlsLocked) {
                 Icon(
                     painter = painterResource(R.drawable.ic_folder),
                     contentDescription = null,
@@ -1334,11 +1340,11 @@ private fun ModelSlotConfigBlock(
                 Spacer(modifier = Modifier.width(6.dp))
                 Text("Pick .litertlm")
             }
-            OutlinedButton(onClick = onScanFolder, enabled = !isImporting) {
+            OutlinedButton(onClick = onScanFolder, enabled = !controlsLocked) {
                 Text("Scan Folder")
             }
             if (selectedName != null) {
-                TextButton(onClick = onClear, enabled = !isImporting) {
+                TextButton(onClick = onClear, enabled = !controlsLocked) {
                     Text("Clear", color = MaterialTheme.colorScheme.error)
                 }
             }
@@ -1357,6 +1363,7 @@ private fun ModelSlotConfigBlock(
             AcceleratorBackend.entries.forEach { backend ->
                 FilterChip(
                     selected = selectedBackend == backend,
+                    enabled = !controlsLocked,
                     onClick = { onSelectBackend(backend) },
                     label = {
                         Text(

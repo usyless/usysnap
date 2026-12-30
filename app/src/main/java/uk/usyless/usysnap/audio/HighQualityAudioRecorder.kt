@@ -13,12 +13,15 @@ import uk.usyless.usysnap.data.AudioSourceOption
 import uk.usyless.usysnap.data.ChannelModeOption
 import uk.usyless.usysnap.data.TimelineRepository
 import uk.usyless.usysnap.data.VoiceNote
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -82,6 +85,7 @@ class HighQualityAudioRecorder(
 
     @SuppressLint("MissingPermission")
     suspend fun start(settings: AppSettings): Boolean = mutex.withLock {
+        currentCoroutineContext().ensureActive()
         if (_state.value.isRecording) return true
         if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             _state.value = LiveRecordingState(lastError = "Microphone permission is not granted.")
@@ -130,6 +134,7 @@ class HighQualityAudioRecorder(
         }
 
         try {
+            currentCoroutineContext().ensureActive()
             record.startRecording()
             if (record.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
                 try { aacEncoder?.close() } catch (_: Exception) {}
@@ -140,6 +145,11 @@ class HighQualityAudioRecorder(
                 )
                 return false
             }
+        } catch (ce: CancellationException) {
+            try { aacEncoder?.close() } catch (_: Exception) {}
+            targetFile.delete()
+            try { record.release() } catch (_: Exception) {}
+            throw ce
         } catch (e: Exception) {
             try { aacEncoder?.close() } catch (_: Exception) {}
             targetFile.delete()
@@ -260,9 +270,7 @@ class HighQualityAudioRecorder(
             writerJob = null
             try { record.stop() } catch (_: Exception) {}
             try { record.release() } catch (_: Exception) {}
-            if (totalBytesWritten <= 0L) {
-                file?.delete()
-            }
+            file?.delete()
             _state.value = LiveRecordingState(
                 isRecording = false,
                 lastError = errorMessage,
@@ -277,118 +285,145 @@ class HighQualityAudioRecorder(
         startedAtMs: Long,
         aacEncoder: AacM4aStreamEncoder?,
     ) {
+        val prevPriority = try { Process.getThreadPriority(Process.myTid()) } catch (_: Exception) { null }
         try { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) } catch (_: Exception) {}
 
-        val chunkBytes = config.bufferSizeBytes.coerceIn(4096, 32768)
-        var bytesWritten = 0L
+        try {
+            val chunkBytes = config.bufferSizeBytes.coerceIn(4096, 32768)
+            var bytesWritten = 0L
 
-        if (config.encoding.isCompressedAac) {
-            var encoder: AacM4aStreamEncoder? = aacEncoder
+            if (config.encoding.isCompressedAac) {
+                var encoder: AacM4aStreamEncoder? = aacEncoder
+                var failureMessage: String? = null
+                try {
+                    val activeEncoder = encoder ?: AacM4aStreamEncoder(
+                        outputFile = file,
+                        sampleRateHz = config.sampleRateHz,
+                        channelCount = config.channelMode.channelCount,
+                        bitrateBps = config.encoding.aacBitrateBps,
+                        maxInputBytes = chunkBytes,
+                    ).also { encoder = it }
+                    val frameBytes = config.channelMode.channelCount * 2
+                    val byteBuf = ByteArray((chunkBytes / frameBytes) * frameBytes)
+                    while (scope.isActive && activeRecord === record) {
+                        val read = record.read(byteBuf, 0, byteBuf.size, AudioRecord.READ_BLOCKING)
+                        if (read <= 0) {
+                            if (activeRecord === record && scope.isActive) {
+                                failureMessage = "Microphone interrupted by system (code $read)"
+                            }
+                            break
+                        }
+                        val aligned = (read / frameBytes) * frameBytes
+                        if (aligned <= 0) continue
+                        activeEncoder.encodePcm16(byteBuf, aligned)
+                        bytesWritten += aligned.toLong()
+                        totalBytesWritten = bytesWritten
+                        val rms = compute16BitRms(byteBuf, aligned)
+                        publishMeter(rms, startedAtMs)
+                    }
+                } catch (e: Exception) {
+                    failureMessage = "AAC encode interrupted: ${e.message ?: e.javaClass.simpleName}"
+                } finally {
+                    encoder?.finish()
+                    if (failureMessage != null && activeRecord === record) {
+                        val msg = failureMessage
+                        scope.launch { abortFailedCapture(record, msg) }
+                    }
+                }
+                return
+            }
+
             var failureMessage: String? = null
             try {
-                val activeEncoder = encoder ?: AacM4aStreamEncoder(
-                    outputFile = file,
-                    sampleRateHz = config.sampleRateHz,
-                    channelCount = config.channelMode.channelCount,
-                    bitrateBps = config.encoding.aacBitrateBps,
-                    maxInputBytes = chunkBytes,
-                ).also { encoder = it }
-                val frameBytes = config.channelMode.channelCount * 2
-                val byteBuf = ByteArray((chunkBytes / frameBytes) * frameBytes)
-                while (scope.isActive && activeRecord === record) {
-                    val read = record.read(byteBuf, 0, byteBuf.size, AudioRecord.READ_BLOCKING)
-                    if (read <= 0) break
-                    val aligned = (read / frameBytes) * frameBytes
-                    if (aligned <= 0) continue
-                    activeEncoder.encodePcm16(byteBuf, aligned)
-                    bytesWritten += aligned.toLong()
-                    totalBytesWritten = bytesWritten
-                    val rms = compute16BitRms(byteBuf, aligned)
-                    publishMeter(rms, startedAtMs)
+                BufferedOutputStream(FileOutputStream(file), 32 * 1024).use { out ->
+                    WavHeaderWriter.writePlaceholderHeader(
+                        out = out,
+                        sampleRateHz = config.sampleRateHz,
+                        channels = config.channelMode.channelCount,
+                        encoding = config.encoding,
+                    )
+
+                    when (config.encoding) {
+                        AudioEncodingOption.PCM_FLOAT_32 -> {
+                            val floatCount = (chunkBytes / 4).coerceAtLeast(1024)
+                            val floatBuf = FloatArray(floatCount)
+                            val byteBuf = ByteBuffer.allocate(floatCount * 4).order(ByteOrder.LITTLE_ENDIAN)
+                            while (scope.isActive && activeRecord === record) {
+                                val read = record.read(floatBuf, 0, floatBuf.size, AudioRecord.READ_BLOCKING)
+                                if (read <= 0) {
+                                    if (activeRecord === record && scope.isActive) {
+                                        failureMessage = "Microphone interrupted by system (code $read)"
+                                    }
+                                    break
+                                }
+                                byteBuf.clear()
+                                var sumSq = 0.0
+                                for (i in 0 until read) {
+                                    val sample = floatBuf[i]
+                                    byteBuf.putFloat(sample)
+                                    sumSq += (sample * sample).toDouble()
+                                }
+                                out.write(byteBuf.array(), 0, read * 4)
+                                bytesWritten += read * 4L
+                                totalBytesWritten = bytesWritten
+                                val rms = sqrt(sumSq / read).toFloat()
+                                publishMeter(rms, startedAtMs)
+                            }
+                        }
+
+                        AudioEncodingOption.PCM_24 -> {
+                            val byteBuf = ByteArray((chunkBytes / 3) * 3)
+                            while (scope.isActive && activeRecord === record) {
+                                val read = record.read(byteBuf, 0, byteBuf.size, AudioRecord.READ_BLOCKING)
+                                if (read <= 0) {
+                                    if (activeRecord === record && scope.isActive) {
+                                        failureMessage = "Microphone interrupted by system (code $read)"
+                                    }
+                                    break
+                                }
+                                val aligned = (read / 3) * 3
+                                if (aligned <= 0) continue
+                                out.write(byteBuf, 0, aligned)
+                                bytesWritten += aligned.toLong()
+                                totalBytesWritten = bytesWritten
+                                val rms = compute24BitRms(byteBuf, aligned)
+                                publishMeter(rms, startedAtMs)
+                            }
+                        }
+
+                        else -> {
+                            val byteBuf = ByteArray((chunkBytes / 2) * 2)
+                            while (scope.isActive && activeRecord === record) {
+                                val read = record.read(byteBuf, 0, byteBuf.size, AudioRecord.READ_BLOCKING)
+                                if (read <= 0) {
+                                    if (activeRecord === record && scope.isActive) {
+                                        failureMessage = "Microphone interrupted by system (code $read)"
+                                    }
+                                    break
+                                }
+                                val aligned = (read / 2) * 2
+                                if (aligned <= 0) continue
+                                out.write(byteBuf, 0, aligned)
+                                bytesWritten += aligned.toLong()
+                                totalBytesWritten = bytesWritten
+                                val rms = compute16BitRms(byteBuf, aligned)
+                                publishMeter(rms, startedAtMs)
+                            }
+                        }
+                    }
+                    out.flush()
                 }
             } catch (e: Exception) {
-                failureMessage = "AAC encode interrupted: ${e.message ?: e.javaClass.simpleName}"
+                failureMessage = "Write interrupted: ${e.message ?: e.javaClass.simpleName}"
             } finally {
-                encoder?.finish()
                 if (failureMessage != null && activeRecord === record) {
                     val msg = failureMessage
                     scope.launch { abortFailedCapture(record, msg) }
                 }
             }
-            return
-        }
-
-        var failureMessage: String? = null
-        try {
-            BufferedOutputStream(FileOutputStream(file), 32 * 1024).use { out ->
-                WavHeaderWriter.writePlaceholderHeader(
-                    out = out,
-                    sampleRateHz = config.sampleRateHz,
-                    channels = config.channelMode.channelCount,
-                    encoding = config.encoding,
-                )
-
-                when (config.encoding) {
-                    AudioEncodingOption.PCM_FLOAT_32 -> {
-                        val floatCount = (chunkBytes / 4).coerceAtLeast(1024)
-                        val floatBuf = FloatArray(floatCount)
-                        val byteBuf = ByteBuffer.allocate(floatCount * 4).order(ByteOrder.LITTLE_ENDIAN)
-                        while (scope.isActive && activeRecord === record) {
-                            val read = record.read(floatBuf, 0, floatBuf.size, AudioRecord.READ_BLOCKING)
-                            if (read <= 0) break
-                            byteBuf.clear()
-                            var sumSq = 0.0
-                            for (i in 0 until read) {
-                                val sample = floatBuf[i]
-                                byteBuf.putFloat(sample)
-                                sumSq += (sample * sample).toDouble()
-                            }
-                            out.write(byteBuf.array(), 0, read * 4)
-                            bytesWritten += read * 4L
-                            totalBytesWritten = bytesWritten
-                            val rms = sqrt(sumSq / read).toFloat()
-                            publishMeter(rms, startedAtMs)
-                        }
-                    }
-
-                    AudioEncodingOption.PCM_24 -> {
-                        val byteBuf = ByteArray((chunkBytes / 3) * 3)
-                        while (scope.isActive && activeRecord === record) {
-                            val read = record.read(byteBuf, 0, byteBuf.size, AudioRecord.READ_BLOCKING)
-                            if (read <= 0) break
-                            val aligned = (read / 3) * 3
-                            if (aligned <= 0) continue
-                            out.write(byteBuf, 0, aligned)
-                            bytesWritten += aligned.toLong()
-                            totalBytesWritten = bytesWritten
-                            val rms = compute24BitRms(byteBuf, aligned)
-                            publishMeter(rms, startedAtMs)
-                        }
-                    }
-
-                    else -> {
-                        val byteBuf = ByteArray((chunkBytes / 2) * 2)
-                        while (scope.isActive && activeRecord === record) {
-                            val read = record.read(byteBuf, 0, byteBuf.size, AudioRecord.READ_BLOCKING)
-                            if (read <= 0) break
-                            val aligned = (read / 2) * 2
-                            if (aligned <= 0) continue
-                            out.write(byteBuf, 0, aligned)
-                            bytesWritten += aligned.toLong()
-                            totalBytesWritten = bytesWritten
-                            val rms = compute16BitRms(byteBuf, aligned)
-                            publishMeter(rms, startedAtMs)
-                        }
-                    }
-                }
-                out.flush()
-            }
-        } catch (e: Exception) {
-            failureMessage = "Write interrupted: ${e.message ?: e.javaClass.simpleName}"
         } finally {
-            if (failureMessage != null && activeRecord === record) {
-                val msg = failureMessage
-                scope.launch { abortFailedCapture(record, msg) }
+            if (prevPriority != null) {
+                try { Process.setThreadPriority(prevPriority) } catch (_: Exception) {}
             }
         }
     }

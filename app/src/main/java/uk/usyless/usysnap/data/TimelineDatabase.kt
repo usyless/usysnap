@@ -43,26 +43,36 @@ class TimelineDatabase private constructor(
             conn.execSQL("PRAGMA synchronous = NORMAL")
             conn.execSQL("PRAGMA foreign_keys = ON")
 
-            val currentVersion = conn.prepare("PRAGMA user_version").use { stmt ->
-                if (stmt.step()) stmt.getLong(0).toInt() else 0
-            }
+            val currentVersion = readUserVersionLocked(conn)
             when {
-                currentVersion < BUNDLED_FTS5_MIN_VERSION -> {
-                    // Fresh install (0) or legacy pre-release platform-SQLite FTS4 schema (1..2).
-                    recreateSchemaLocked(conn)
-                }
-
-                currentVersion < DB_VERSION -> {
-                    migrateSchemaLocked(conn, fromVersion = currentVersion)
-                }
-
                 currentVersion > DB_VERSION -> {
                     error("Cannot downgrade TimelineDatabase from v$currentVersion to v$DB_VERSION")
                 }
 
-                else -> {
-                    ensureSavedChatsTableLocked(conn)
-                    ensureSuggestionsSchemaLocked(conn)
+                currentVersion < DB_VERSION || !isV3SchemaCompleteLocked(conn) -> {
+                    // Re-check version & schema columns inside BEGIN IMMEDIATE so concurrent
+                    // main-process and :ai startups never race DROP TABLE or ALTER TABLE.
+                    inWriteTransactionLocked(conn) {
+                        val txVersion = readUserVersionLocked(conn)
+                        when {
+                            txVersion < BUNDLED_FTS5_MIN_VERSION -> {
+                                recreateSchemaInTxLocked(conn)
+                            }
+
+                            txVersion < DB_VERSION -> {
+                                migrateSchemaInTxLocked(conn, fromVersion = txVersion)
+                            }
+
+                            txVersion > DB_VERSION -> {
+                                error("Cannot downgrade TimelineDatabase from v$txVersion to v$DB_VERSION")
+                            }
+
+                            else -> {
+                                ensureSavedChatsTableLocked(conn)
+                                ensureSuggestionsSchemaLocked(conn)
+                            }
+                        }
+                    }
                 }
             }
             connection = conn
@@ -75,10 +85,38 @@ class TimelineDatabase private constructor(
         }
     }
 
-    private fun recreateSchemaLocked(conn: SQLiteConnection) {
-        inWriteTransactionLocked(conn) {
-            // Pre-release clean recreate (upgrades from legacy platform SQLite FTS4 -> bundled FTS5)
-            conn.execSQL("DROP TABLE IF EXISTS saved_chats")
+    private fun readUserVersionLocked(conn: SQLiteConnection): Int =
+        conn.prepare("PRAGMA user_version").use { stmt ->
+            if (stmt.step()) stmt.getLong(0).toInt() else 0
+        }
+
+    private fun isV3SchemaCompleteLocked(conn: SQLiteConnection): Boolean {
+        var hasStandaloneCol = false
+        conn.prepare("PRAGMA table_info(saved_chats)").use { stmt ->
+            while (stmt.step()) {
+                if (stmt.getText(1) == "is_standalone") {
+                    hasStandaloneCol = true
+                    break
+                }
+            }
+        }
+        if (!hasStandaloneCol) return false
+
+        var hasDismissedAtCol = false
+        conn.prepare("PRAGMA table_info(timeline_suggestions)").use { stmt ->
+            while (stmt.step()) {
+                if (stmt.getText(1) == "dismissed_at_ms") {
+                    hasDismissedAtCol = true
+                    break
+                }
+            }
+        }
+        return hasDismissedAtCol
+    }
+
+    private fun recreateSchemaInTxLocked(conn: SQLiteConnection) {
+        // Pre-release clean recreate (upgrades from legacy platform SQLite FTS4 -> bundled FTS5)
+        conn.execSQL("DROP TABLE IF EXISTS saved_chats")
             conn.execSQL("DROP TABLE IF EXISTS timeline_suggestions")
             conn.execSQL("DROP TABLE IF EXISTS timeline_fts")
             conn.execSQL("DROP TABLE IF EXISTS timeline_chunks")
@@ -164,11 +202,10 @@ class TimelineDatabase private constructor(
                 )
                 """.trimIndent(),
             )
-            conn.execSQL("CREATE INDEX idx_suggestions_created ON timeline_suggestions(created_at_ms DESC)")
-            conn.execSQL("CREATE INDEX idx_suggestions_dismissed ON timeline_suggestions(dismissed, dismissed_at_ms DESC, created_at_ms DESC)")
-            ensureSavedChatsTableLocked(conn)
-            conn.execSQL("PRAGMA user_version = $DB_VERSION")
-        }
+        conn.execSQL("CREATE INDEX idx_suggestions_created ON timeline_suggestions(created_at_ms DESC)")
+        conn.execSQL("CREATE INDEX idx_suggestions_dismissed ON timeline_suggestions(dismissed, dismissed_at_ms DESC, created_at_ms DESC)")
+        ensureSavedChatsTableLocked(conn)
+        conn.execSQL("PRAGMA user_version = $DB_VERSION")
     }
 
     /**
@@ -178,25 +215,23 @@ class TimelineDatabase private constructor(
      * `if (version == N)` migration block here (using `ALTER TABLE` / `CREATE TABLE IF NOT EXISTS`)
      * rather than dropping tables. An unhandled version bump fails loudly instead of wiping user data.
      */
-    private fun migrateSchemaLocked(conn: SQLiteConnection, fromVersion: Int) {
-        inWriteTransactionLocked(conn) {
-            ensureSavedChatsTableLocked(conn)
-            ensureSuggestionsSchemaLocked(conn)
+    private fun migrateSchemaInTxLocked(conn: SQLiteConnection, fromVersion: Int) {
+        ensureSavedChatsTableLocked(conn)
+        ensureSuggestionsSchemaLocked(conn)
 
-            val version = fromVersion
-            // Add future non-destructive migrations here as DB_VERSION increases, e.g.:
-            // var version = fromVersion
-            // if (version == 3) {
-            //     conn.execSQL("ALTER TABLE timeline_items ADD COLUMN ...")
-            //     version = 4
-            // }
+        val version = fromVersion
+        // Add future non-destructive migrations here as DB_VERSION increases, e.g.:
+        // var version = fromVersion
+        // if (version == 3) {
+        //     conn.execSQL("ALTER TABLE timeline_items ADD COLUMN ...")
+        //     version = 4
+        // }
 
-            check(version == DB_VERSION) {
-                "Missing incremental migration path in TimelineDatabase from v$version to v$DB_VERSION. " +
-                    "Add non-destructive ALTER TABLE migrations in migrateSchemaLocked()."
-            }
-            conn.execSQL("PRAGMA user_version = $DB_VERSION")
+        check(version == DB_VERSION) {
+            "Missing incremental migration path in TimelineDatabase from v$version to v$DB_VERSION. " +
+                "Add non-destructive ALTER TABLE migrations in migrateSchemaInTxLocked()."
         }
+        conn.execSQL("PRAGMA user_version = $DB_VERSION")
     }
 
     private fun ensureSavedChatsTableLocked(conn: SQLiteConnection) {
@@ -531,14 +566,22 @@ class TimelineDatabase private constructor(
     /**
      * Atomically replaces all timeline items, vector chunks, suggestions, and saved chats
      * during a global backup restore, rebuilding the FTS5 index cleanly.
+     *
+     * [beforeCommit] runs inside the write transaction immediately before `COMMIT` so external
+     * directory swaps abort the SQLite transaction cleanly on failure; [onCommitRollback] runs
+     * if `COMMIT` itself fails after [beforeCommit] succeeded.
      */
     fun replaceAllData(
         items: List<TimelineItem>,
         chunks: List<TimelineChunk>,
         suggestions: List<TimelineSuggestion>,
         savedChats: List<SavedChat>,
+        beforeCommit: (() -> Unit)? = null,
+        onCommitRollback: (() -> Unit)? = null,
     ) = withDb { conn ->
-        inWriteTransactionLocked(conn) {
+        conn.execSQL("BEGIN IMMEDIATE")
+        var beforeCommitCompleted = false
+        try {
             conn.execSQL("DELETE FROM saved_chats")
             conn.execSQL("DELETE FROM timeline_suggestions")
             conn.execSQL("DELETE FROM timeline_chunks")
@@ -613,6 +656,20 @@ class TimelineDatabase private constructor(
                     stmt.step()
                 }
             }
+
+            beforeCommit?.invoke()
+            beforeCommitCompleted = true
+            conn.execSQL("COMMIT")
+        } catch (t: Throwable) {
+            try {
+                conn.execSQL("ROLLBACK")
+            } catch (_: Throwable) {}
+            if (beforeCommitCompleted) {
+                try {
+                    onCommitRollback?.invoke()
+                } catch (_: Throwable) {}
+            }
+            throw t
         }
     }
 
@@ -1140,20 +1197,54 @@ class TimelineDatabase private constructor(
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """
 
+        private val SEARCH_STOP_WORDS = setOf(
+            "the", "and", "for", "with", "that", "this", "from", "have", "has", "had",
+            "was", "were", "are", "been", "being", "will", "would", "could", "should",
+            "can", "you", "your", "me", "my", "mine", "our", "we", "they", "them", "their",
+            "what", "when", "where", "who", "whom", "which", "why", "how", "did", "does",
+            "do", "done", "say", "said", "tell", "told", "about", "into", "onto", "over",
+            "under", "some", "any", "all", "just", "very", "there", "here", "then", "than",
+            "but", "not", "only", "also", "still", "more", "most", "much", "many", "such",
+            "of", "to", "in", "on", "at", "by", "as", "is", "it", "its", "be", "or", "an",
+            "if", "so", "no", "up", "out", "off", "saved", "note", "notes", "please",
+        )
+
         /**
-         * Builds a safe FTS5 `MATCH` expression from arbitrary user text.
-         * Quotes every alphanumeric token so FTS5 operators (`AND`, `OR`, `NOT`, `NEAR`) never
-         * cause syntax errors, and appends `*` for fast prefix matching.
+         * Extracts normalized content-bearing query terms (filtering conversational stop words
+         * whenever non-stop-word terms exist) for lexical fallback scoring.
          */
-        internal fun buildFts5MatchQuery(queryText: String): String? {
-            val tokens = queryText
+        internal fun extractSearchTokens(queryText: String): List<String> {
+            val all = queryText
                 .lowercase()
                 .split(Regex("[^\\p{L}\\p{N}]+"))
                 .filter { it.length >= 2 }
                 .distinct()
-                .take(8)
-            if (tokens.isEmpty()) return null
-            return tokens.joinToString(" OR ") { "\"$it\"*" }
+            if (all.isEmpty()) return emptyList()
+            val meaningful = all.filterNot { it in SEARCH_STOP_WORDS }
+            return if (meaningful.isNotEmpty()) meaningful else all
+        }
+
+        /**
+         * Builds a safe FTS5 `MATCH` expression from arbitrary user text.
+         * Quotes every alphanumeric token so FTS5 operators (`AND`, `OR`, `NOT`, `NEAR`) never
+         * cause syntax errors, and appends `*` for fast prefix matching. For longer natural-language
+         * questions (> 8 tokens), stop words are filtered first so key nouns/entities are never
+         * truncated out of the query.
+         */
+        internal fun buildFts5MatchQuery(queryText: String): String? {
+            val allTokens = queryText
+                .lowercase()
+                .split(Regex("[^\\p{L}\\p{N}]+"))
+                .filter { it.length >= 2 }
+                .distinct()
+            if (allTokens.isEmpty()) return null
+            val selected = if (allTokens.size > 8) {
+                val meaningful = allTokens.filterNot { it in SEARCH_STOP_WORDS }
+                (if (meaningful.isNotEmpty()) meaningful else allTokens).take(10)
+            } else {
+                allTokens
+            }
+            return selected.joinToString(" OR ") { "\"$it\"*" }
         }
 
         fun encodeFloatArray(values: FloatArray): ByteArray {

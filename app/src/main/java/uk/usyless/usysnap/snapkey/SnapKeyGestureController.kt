@@ -32,6 +32,7 @@ class SnapKeyGestureController(
     private var lastHandledUpEventTimeMs: Long = -1L
     private var isKeyDown: Boolean = false
     private var isHolding: Boolean = false
+    private var holdGeneration: Long = 0L
     private var suppressNextUp: Boolean = false
     private var tapCount: Int = 0
     private var holdTimerJob: Job? = null
@@ -64,6 +65,7 @@ class SnapKeyGestureController(
                 tapCount = 0
                 isKeyDown = false
                 isHolding = false
+                holdGeneration += 1
                 suppressNextUp = true
                 stopHandsFreeNow = true
                 thresholdMs = 0L
@@ -75,6 +77,7 @@ class SnapKeyGestureController(
                 safetyStopJob?.cancel()
                 isKeyDown = true
                 isHolding = false
+                holdGeneration += 1
                 suppressNextUp = false
                 thresholdMs = holdThresholdMsProvider().coerceIn(150L, 600L)
             }
@@ -87,18 +90,19 @@ class SnapKeyGestureController(
 
         val job = scope.launch {
             delay(thresholdMs)
-            val shouldStartHold = synchronized(lock) {
+            val activeGen = synchronized(lock) {
                 if (isKeyDown && !isHolding) {
                     isHolding = true
                     tapCount = 0 // A hold cancels any prior short tap series
-                    true
+                    holdGeneration += 1
+                    holdGeneration
                 } else {
-                    false
+                    -1L
                 }
             }
-            if (shouldStartHold) {
+            if (activeGen >= 0L) {
                 onHoldStart()
-                startSafetyTimer()
+                startSafetyTimer(activeGen)
             }
         }
         synchronized(lock) {
@@ -128,6 +132,7 @@ class SnapKeyGestureController(
                 isHolding -> {
                     isHolding = false
                     isKeyDown = false
+                    holdGeneration += 1
                     tapCount = 0
                     triggerHoldEnd = true
                 }
@@ -203,13 +208,17 @@ class SnapKeyGestureController(
         }
     }
 
-    private fun startSafetyTimer() {
+    private fun startSafetyTimer(expectedGen: Long) {
+        val stillActive = synchronized(lock) { isHolding && holdGeneration == expectedGen }
+        if (!stillActive) return
+
         val job = scope.launch {
             delay(maxHoldDurationMs)
             val shouldStop = synchronized(lock) {
-                if (isHolding) {
+                if (isHolding && holdGeneration == expectedGen) {
                     isHolding = false
                     isKeyDown = false
+                    holdGeneration += 1
                     true
                 } else {
                     false
@@ -220,8 +229,12 @@ class SnapKeyGestureController(
             }
         }
         synchronized(lock) {
-            safetyStopJob?.cancel()
-            safetyStopJob = job
+            if (isHolding && holdGeneration == expectedGen) {
+                safetyStopJob?.cancel()
+                safetyStopJob = job
+            } else {
+                job.cancel()
+            }
         }
     }
 
@@ -234,6 +247,7 @@ class SnapKeyGestureController(
             isKeyDown = false
             val active = isHolding
             isHolding = false
+            holdGeneration += 1
             active
         }
         if (wasHolding) {
@@ -251,6 +265,7 @@ class SnapKeyGestureController(
             safetyStopJob = null
             isKeyDown = false
             isHolding = false
+            holdGeneration += 1
             suppressNextUp = false
             tapCount = 0
         }

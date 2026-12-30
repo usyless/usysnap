@@ -2,6 +2,7 @@ package uk.usyless.usysnap.data
 
 import android.content.Context
 import android.net.Uri
+import android.provider.MediaStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
@@ -154,20 +155,25 @@ private data class BackupTimelineItemDto(
     val llmModelSignature: String? = null,
     val embedModelSignature: String? = null,
 ) {
-    fun toDomain(resolvedLocalImageFileName: String?): TimelineItem = TimelineItem(
+    fun toDomain(
+        resolvedAudioFileName: String?,
+        resolvedMediaUri: String?,
+        resolvedLocalImageFileName: String?,
+        resolvedThumbFileName: String?,
+    ): TimelineItem = TimelineItem(
         id = id,
         type = type,
         title = title,
         isDefaultTitle = isDefaultTitle,
         createdAtEpochMs = createdAtEpochMs,
         updatedAtEpochMs = updatedAtEpochMs,
-        audioFileName = audioFileName,
+        audioFileName = resolvedAudioFileName,
         durationMs = durationMs,
         fileSizeBytes = fileSizeBytes,
         audioMeta = audioMeta,
-        mediaUri = mediaUri,
+        mediaUri = resolvedMediaUri,
         localImageFileName = resolvedLocalImageFileName,
-        thumbFileName = thumbFileName,
+        thumbFileName = resolvedThumbFileName,
         imageWidth = imageWidth,
         imageHeight = imageHeight,
         contentText = contentText,
@@ -302,28 +308,28 @@ class DataBackupManager(
                     onProgress("Packing media (${index + 1}/${snapshot.items.size})…")
                 }
 
-                item.audioFileName?.let { name ->
-                    val file = File(timelineRepository.recordingsDir, name)
+                sanitizeSingleSegmentFileName(item.audioFileName)?.let { name ->
+                    val file = resolveSafeChildFile(timelineRepository.recordingsDir, name)
                     val entryPath = "$DIR_RECORDINGS/$name"
-                    if (file.exists() && writtenEntries.add(entryPath)) {
+                    if (file != null && file.isFile && writtenEntries.add(entryPath)) {
                         writeFileEntry(zos, entryPath, file)
                         mediaFileCount += 1
                     }
                 }
 
-                item.localImageFileName?.let { name ->
-                    val file = File(timelineRepository.photosDir, name)
+                sanitizeSingleSegmentFileName(item.localImageFileName)?.let { name ->
+                    val file = resolveSafeChildFile(timelineRepository.photosDir, name)
                     val entryPath = "$DIR_PHOTOS/$name"
-                    if (file.exists() && writtenEntries.add(entryPath)) {
+                    if (file != null && file.isFile && writtenEntries.add(entryPath)) {
                         writeFileEntry(zos, entryPath, file)
                         mediaFileCount += 1
                     }
                 }
 
-                item.thumbFileName?.let { name ->
-                    val file = File(timelineRepository.thumbsDir, name)
+                sanitizeSingleSegmentFileName(item.thumbFileName)?.let { name ->
+                    val file = resolveSafeChildFile(timelineRepository.thumbsDir, name)
                     val entryPath = "$DIR_THUMBS/$name"
-                    if (file.exists() && writtenEntries.add(entryPath)) {
+                    if (file != null && file.isFile && writtenEntries.add(entryPath)) {
                         writeFileEntry(zos, entryPath, file)
                         mediaFileCount += 1
                     }
@@ -437,33 +443,37 @@ class DataBackupManager(
                         }
 
                         name.startsWith("$DIR_RECORDINGS/") -> {
-                            val fileName = File(name).name
-                            if (fileName.isNotBlank()) {
-                                extractToFile(zis, File(stagedRecordings, fileName))
+                            val fileName = sanitizeSingleSegmentFileName(File(name).name)
+                            val target = fileName?.let { resolveSafeChildFile(stagedRecordings, it) }
+                            if (target != null) {
+                                extractToFile(zis, target)
                                 extractedFiles += 1
                             }
                         }
 
                         name.startsWith("$DIR_PHOTOS/") -> {
-                            val fileName = File(name).name
-                            if (fileName.isNotBlank()) {
-                                extractToFile(zis, File(stagedPhotos, fileName))
+                            val fileName = sanitizeSingleSegmentFileName(File(name).name)
+                            val target = fileName?.let { resolveSafeChildFile(stagedPhotos, it) }
+                            if (target != null) {
+                                extractToFile(zis, target)
                                 extractedFiles += 1
                             }
                         }
 
                         name.startsWith("$DIR_THUMBS/") -> {
-                            val fileName = File(name).name
-                            if (fileName.isNotBlank()) {
-                                extractToFile(zis, File(stagedThumbs, fileName))
+                            val fileName = sanitizeSingleSegmentFileName(File(name).name)
+                            val target = fileName?.let { resolveSafeChildFile(stagedThumbs, it) }
+                            if (target != null) {
+                                extractToFile(zis, target)
                                 extractedFiles += 1
                             }
                         }
 
                         name.startsWith("$DIR_SCREENSHOTS/") -> {
-                            val fileName = File(name).name
-                            if (fileName.isNotBlank()) {
-                                extractToFile(zis, File(stagedScreenshots, fileName))
+                            val fileName = sanitizeSingleSegmentFileName(File(name).name)
+                            val target = fileName?.let { resolveSafeChildFile(stagedScreenshots, it) }
+                            if (target != null) {
+                                extractToFile(zis, target)
                                 extractedFiles += 1
                             }
                         }
@@ -482,32 +492,50 @@ class DataBackupManager(
 
             // Prepare all media inside stagingRoot BEFORE modifying SQLite or touching live
             // directories so a failed DB restore never destroys existing user media.
-            // For screenshots whose original MediaStore URI isn't readable on this device, promote
-            // the bundled screenshot copy into stagedPhotos so the image remains intact & searchable.
+            // Every manifest filename is strictly validated as a single safe path segment.
+            // For screenshots, only reuse an existing MediaStore URI if it is not trashed AND
+            // its size/dimensions verify it is the exact same image (preventing cross-device _ID
+            // collisions); otherwise promote the bundled screenshot copy into stagedPhotos.
             onProgress("Preparing staged media…")
             val restoredItems = payload.items.map { dto ->
-                var resolvedLocalImage = dto.localImageFileName?.takeIf {
-                    File(stagedPhotos, it).exists()
+                val safeAudio = sanitizeSingleSegmentFileName(dto.audioFileName)?.takeIf {
+                    resolveSafeChildFile(stagedRecordings, it)?.isFile == true
                 }
-                if (dto.type == TimelineItemType.SCREENSHOT && resolvedLocalImage == null) {
-                    val mediaReadable = !dto.mediaUri.isNullOrBlank() && runCatching {
-                        context.contentResolver.openAssetFileDescriptor(Uri.parse(dto.mediaUri), "r")?.use { true }
-                            ?: false
-                    }.getOrDefault(false)
+                val safeThumb = sanitizeSingleSegmentFileName(dto.thumbFileName)?.takeIf {
+                    resolveSafeChildFile(stagedThumbs, it)?.isFile == true
+                }
+                var resolvedLocalImage = sanitizeSingleSegmentFileName(dto.localImageFileName)?.takeIf {
+                    resolveSafeChildFile(stagedPhotos, it)?.isFile == true
+                }
+                var resolvedMediaUri = dto.mediaUri
 
-                    val bundledName = dto.bundledScreenshotFileName
-                    if (!mediaReadable && !bundledName.isNullOrBlank()) {
-                        val bundledFile = File(stagedScreenshots, bundledName)
-                        if (bundledFile.exists()) {
-                            val targetFile = File(stagedPhotos, bundledName)
+                if (dto.type == TimelineItemType.SCREENSHOT && resolvedLocalImage == null) {
+                    val bundledName = sanitizeSingleSegmentFileName(dto.bundledScreenshotFileName)
+                    val bundledFile = if (bundledName != null) {
+                        resolveSafeChildFile(stagedScreenshots, bundledName)?.takeIf { it.isFile }
+                    } else {
+                        null
+                    }
+                    val mediaMatchesOriginal = verifyMediaStoreScreenshotMatches(dto)
+
+                    if (!mediaMatchesOriginal && bundledName != null && bundledFile != null) {
+                        val targetFile = resolveSafeChildFile(stagedPhotos, bundledName)
+                        if (targetFile != null) {
                             if (!bundledFile.renameTo(targetFile)) {
                                 bundledFile.copyTo(targetFile, overwrite = true)
                             }
                             resolvedLocalImage = bundledName
+                            // Decouple stale/colliding external URI now that we own the bundled copy
+                            resolvedMediaUri = null
                         }
                     }
                 }
-                dto.toDomain(resolvedLocalImage)
+                dto.toDomain(
+                    resolvedAudioFileName = safeAudio,
+                    resolvedMediaUri = resolvedMediaUri,
+                    resolvedLocalImageFileName = resolvedLocalImage,
+                    resolvedThumbFileName = safeThumb,
+                )
             }
 
             onProgress("Restoring timeline index & embeddings…")
@@ -528,22 +556,29 @@ class DataBackupManager(
 
             val restoredSuggestions = payload.suggestions.map { it.toDomain() }
 
-            // Restore SQLite inside an atomic transaction first; only swap live media directories
-            // once the database commit succeeds (and before publishing the new StateFlows to UI).
+            // Perform media directory swap inside SQLite's write transaction immediately before
+            // COMMIT so any swap failure rolls back SQLite and any COMMIT failure rolls back media.
+            val directorySwap = MediaDirectorySwap(
+                listOf(
+                    stagedRecordings to timelineRepository.recordingsDir,
+                    stagedPhotos to timelineRepository.photosDir,
+                    stagedThumbs to timelineRepository.thumbsDir,
+                ),
+            )
             timelineRepository.replaceAllFromBackup(
                 items = restoredItems,
                 chunks = restoredChunks,
                 suggestions = restoredSuggestions,
                 savedChats = payload.savedChats,
-                beforePublish = {
+                beforeCommit = {
                     onProgress("Restoring media files…")
-                    swapMediaDirectoriesAtomically(
-                        listOf(
-                            stagedRecordings to timelineRepository.recordingsDir,
-                            stagedPhotos to timelineRepository.photosDir,
-                            stagedThumbs to timelineRepository.thumbsDir,
-                        ),
-                    )
+                    directorySwap.swap()
+                },
+                onCommitRollback = {
+                    directorySwap.rollback()
+                },
+                afterCommit = {
+                    directorySwap.cleanupBackups()
                 },
             )
 
@@ -570,43 +605,83 @@ class DataBackupManager(
         zos.closeEntry()
     }
 
+    private fun verifyMediaStoreScreenshotMatches(dto: BackupTimelineItemDto): Boolean {
+        val uriStr = dto.mediaUri?.takeIf { it.isNotBlank() } ?: return false
+        val uri = runCatching { Uri.parse(uriStr) }.getOrNull() ?: return false
+        val hasIdentityMetadata = dto.fileSizeBytes > 0L || (dto.imageWidth > 0 && dto.imageHeight > 0)
+        // If we have no metadata to prove this MediaStore _ID is the exact same screenshot
+        // (and not an unrelated photo on a factory-reset/new device), prefer the bundled copy.
+        if (!hasIdentityMetadata) return false
+
+        val projection = arrayOf(
+            MediaStore.MediaColumns.IS_TRASHED,
+            MediaStore.MediaColumns.SIZE,
+            MediaStore.MediaColumns.WIDTH,
+            MediaStore.MediaColumns.HEIGHT,
+        )
+        return runCatching {
+            context.contentResolver.query(uri, projection, null, null, null)?.use { cursor ->
+                if (!cursor.moveToFirst()) return@use false
+                val trashed = cursor.getInt(0)
+                if (trashed != 0) return@use false
+                val size = cursor.getLong(1)
+                val width = cursor.getInt(2)
+                val height = cursor.getInt(3)
+                if (dto.fileSizeBytes > 0L && size != dto.fileSizeBytes) return@use false
+                if (dto.imageWidth > 0 && dto.imageHeight > 0 &&
+                    (width != dto.imageWidth || height != dto.imageHeight)
+                ) {
+                    return@use false
+                }
+                true
+            } ?: false
+        }.getOrDefault(false)
+    }
+
     private fun extractToFile(zis: ZipInputStream, target: File) {
         target.outputStream().use { out ->
             zis.copyTo(out)
         }
     }
 
-    private fun swapMediaDirectoriesAtomically(pairs: List<Pair<File, File>>) {
-        val stamp = System.currentTimeMillis()
-        val swapped = ArrayList<Triple<File, File?, Boolean>>(pairs.size)
-        try {
-            for ((index, pair) in pairs.withIndex()) {
-                val (stagedDir, targetDir) = pair
-                val parent = targetDir.parentFile ?: error("Missing parent directory for ${targetDir.path}")
-                parent.mkdirs()
-                val backupDir = File(parent, "${targetDir.name}.backup_${stamp}_$index")
-                if (backupDir.exists()) backupDir.deleteRecursively()
+    private class MediaDirectorySwap(
+        private val pairs: List<Pair<File, File>>,
+    ) {
+        private val stamp = System.currentTimeMillis()
+        private val swapped = ArrayList<Triple<File, File?, Boolean>>(pairs.size)
 
-                val hadExisting = targetDir.exists()
-                if (hadExisting && !targetDir.renameTo(backupDir)) {
-                    error("Could not stage backup of existing directory ${targetDir.name}")
-                }
-                swapped.add(Triple(targetDir, if (hadExisting) backupDir else null, hadExisting))
+        fun swap() {
+            try {
+                for ((index, pair) in pairs.withIndex()) {
+                    val (stagedDir, targetDir) = pair
+                    val parent = targetDir.parentFile ?: error("Missing parent directory for ${targetDir.path}")
+                    parent.mkdirs()
+                    val backupDir = File(parent, "${targetDir.name}.backup_${stamp}_$index")
+                    if (backupDir.exists()) backupDir.deleteRecursively()
 
-                if (!stagedDir.renameTo(targetDir)) {
-                    targetDir.mkdirs()
-                    stagedDir.listFiles()?.forEach { src ->
-                        if (src.isFile) {
-                            src.copyTo(File(targetDir, src.name), overwrite = true)
+                    val hadExisting = targetDir.exists()
+                    if (hadExisting && !targetDir.renameTo(backupDir)) {
+                        error("Could not stage backup of existing directory ${targetDir.name}")
+                    }
+                    swapped.add(Triple(targetDir, if (hadExisting) backupDir else null, hadExisting))
+
+                    if (!stagedDir.renameTo(targetDir)) {
+                        targetDir.mkdirs()
+                        stagedDir.listFiles()?.forEach { src ->
+                            if (src.isFile) {
+                                src.copyTo(File(targetDir, src.name), overwrite = true)
+                            }
                         }
                     }
+                    targetDir.mkdirs()
                 }
-                targetDir.mkdirs()
+            } catch (t: Throwable) {
+                rollback()
+                throw t
             }
-            swapped.forEach { (_, backupDir, _) ->
-                backupDir?.deleteRecursively()
-            }
-        } catch (t: Throwable) {
+        }
+
+        fun rollback() {
             for ((targetDir, backupDir, hadExisting) in swapped.asReversed()) {
                 try {
                     if (targetDir.exists()) targetDir.deleteRecursively()
@@ -621,7 +696,16 @@ class DataBackupManager(
                     }
                 } catch (_: Throwable) {}
             }
-            throw t
+            swapped.clear()
+        }
+
+        fun cleanupBackups() {
+            swapped.forEach { (_, backupDir, _) ->
+                try {
+                    backupDir?.deleteRecursively()
+                } catch (_: Throwable) {}
+            }
+            swapped.clear()
         }
     }
 
@@ -632,5 +716,25 @@ class DataBackupManager(
         private const val DIR_PHOTOS = "photos"
         private const val DIR_THUMBS = "thumbs"
         private const val DIR_SCREENSHOTS = "screenshots"
+
+        /**
+         * Validates that [raw] is strictly a single safe filename segment with no path separators,
+         * NUL bytes, or `.` / `..` traversal components.
+         */
+        internal fun sanitizeSingleSegmentFileName(raw: String?): String? {
+            if (raw.isNullOrBlank()) return null
+            if (raw == "." || raw == "..") return null
+            if (raw.indexOf('/') >= 0 || raw.indexOf('\\') >= 0 || raw.indexOf('\u0000') >= 0) {
+                return null
+            }
+            return raw
+        }
+
+        private fun resolveSafeChildFile(parentDir: File, safeFileName: String): File? {
+            val candidate = File(parentDir, safeFileName)
+            val parentCanonical = runCatching { parentDir.canonicalFile }.getOrNull() ?: return null
+            val candidateParent = runCatching { candidate.canonicalFile.parentFile }.getOrNull() ?: return null
+            return if (candidateParent == parentCanonical) candidate else null
+        }
     }
 }

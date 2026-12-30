@@ -78,16 +78,23 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
 
+        pendingModelSlot = savedInstanceState
+            ?.getString(KEY_PENDING_MODEL_SLOT)
+            ?.let { name -> runCatching { ModelSlot.valueOf(name) }.getOrNull() }
+
         handleLaunchIntent(intent)
 
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
-                viewModel.openChatEvents.collect {
-                    startActivity(
-                        Intent(this@MainActivity, MindChatActivity::class.java).apply {
-                            addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
-                        },
-                    )
+                viewModel.pendingOpenChatSessionId.collect { sessionId ->
+                    if (sessionId != null) {
+                        viewModel.consumePendingOpenChat(sessionId)
+                        startActivity(
+                            Intent(this@MainActivity, MindChatActivity::class.java).apply {
+                                addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                            },
+                        )
+                    }
                 }
             }
         }
@@ -138,6 +145,11 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        pendingModelSlot?.let { outState.putString(KEY_PENDING_MODEL_SLOT, it.name) }
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
@@ -161,6 +173,7 @@ class MainActivity : ComponentActivity() {
     }
 
     companion object {
+        private const val KEY_PENDING_MODEL_SLOT = "pending_model_slot"
         const val EXTRA_START_LISTENER = "uk.usyless.usysnap.extra.START_LISTENER"
         const val EXTRA_OPEN_TIMELINE = "uk.usyless.usysnap.extra.OPEN_TIMELINE"
     }

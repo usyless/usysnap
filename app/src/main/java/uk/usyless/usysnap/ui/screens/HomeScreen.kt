@@ -849,8 +849,11 @@ private fun PressAndHoldActionCard(
                         detectTapGestures(
                             onPress = {
                                 onStartTestRecording()
-                                tryAwaitRelease()
-                                onStopTestRecording()
+                                try {
+                                    tryAwaitRelease()
+                                } finally {
+                                    onStopTestRecording()
+                                }
                             },
                         )
                     },

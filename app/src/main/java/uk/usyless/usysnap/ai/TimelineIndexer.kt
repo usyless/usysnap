@@ -654,6 +654,9 @@ class TimelineIndexer(
             }
         }
 
+        currentCoroutineContext().ensureActive()
+        if (cancelRequested) throw CancellationException("Indexing cancelled")
+
         val fullTranscript = transcriptParts.joinToString(" ").trim()
             .ifEmpty { "(No speech detected)" }
 
@@ -680,8 +683,14 @@ class TimelineIndexer(
             val jsonText = LlmJsonExtractor.extractObject(raw) ?: raw
             json.decodeFromString<VoiceExtractionDto>(jsonText)
         }.onFailure { err ->
+            if (err is CancellationException || cancelRequested) {
+                throw CancellationException("Indexing cancelled")
+            }
             Log.w(TAG, "Voice metadata JSON parse failed for ${item.id}: ${err.message}")
         }.getOrNull()
+
+        currentCoroutineContext().ensureActive()
+        if (cancelRequested) throw CancellationException("Indexing cancelled")
 
         repository.saveLlmExtraction(
             id = item.id,
@@ -769,9 +778,16 @@ class TimelineIndexer(
                     )
                     val jsonText = LlmJsonExtractor.extractObject(metaRaw) ?: metaRaw
                     json.decodeFromString<ScreenshotExtractionDto>(jsonText)
+                }.onFailure { err ->
+                    if (err is CancellationException || cancelRequested) {
+                        throw CancellationException("Indexing cancelled")
+                    }
                 }.getOrNull()?.takeIf { it.hasUsableContent() }
             }
         }
+
+        currentCoroutineContext().ensureActive()
+        if (cancelRequested) throw CancellationException("Indexing cancelled")
 
         val combinedText = if (extracted != null) {
             buildString {
@@ -841,8 +857,14 @@ class TimelineIndexer(
             val jsonText = LlmJsonExtractor.extractObject(raw) ?: raw
             json.decodeFromString<VoiceExtractionDto>(jsonText)
         }.onFailure { err ->
-            Log.w(TAG, "Voice metadata JSON parse failed for ${item.id}: ${err.message}")
+            if (err is CancellationException || cancelRequested) {
+                throw CancellationException("Indexing cancelled")
+            }
+            Log.w(TAG, "Text note metadata JSON parse failed for ${item.id}: ${err.message}")
         }.getOrNull()
+
+        currentCoroutineContext().ensureActive()
+        if (cancelRequested) throw CancellationException("Indexing cancelled")
 
         repository.saveLlmExtraction(
             id = item.id,

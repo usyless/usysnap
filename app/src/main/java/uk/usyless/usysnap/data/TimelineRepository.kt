@@ -648,7 +648,9 @@ class TimelineRepository(
         chunks: List<TimelineChunk>,
         suggestions: List<TimelineSuggestion>,
         savedChats: List<SavedChat>,
-        beforePublish: (() -> Unit)? = null,
+        beforeCommit: (() -> Unit)? = null,
+        onCommitRollback: (() -> Unit)? = null,
+        afterCommit: (() -> Unit)? = null,
     ) = withContext(Dispatchers.IO) {
         mutex.withLock {
             database.replaceAllData(
@@ -656,9 +658,11 @@ class TimelineRepository(
                 chunks = chunks,
                 suggestions = suggestions,
                 savedChats = savedChats,
+                beforeCommit = beforeCommit,
+                onCommitRollback = onCommitRollback,
             )
+            afterCommit?.invoke()
             database.pruneExpiredSuggestions()
-            beforePublish?.invoke()
             ThumbnailLoader.clearAll()
             _items.value = database.getAllItems()
             _suggestions.value = database.getActiveSuggestions()

@@ -97,6 +97,7 @@ import uk.usyless.usysnap.ui.theme.UsySnapTheme
 class MindChatActivity : ComponentActivity() {
 
     private lateinit var coordinator: MindSpaceCoordinator
+    private var displayedSessionId: String? = null
 
     private val trashScreenshotLauncher = registerForActivityResult(
         ActivityResultContracts.StartIntentSenderForResult(),
@@ -141,6 +142,10 @@ class MindChatActivity : ComponentActivity() {
                     if (currentDetail != null && timelineItems.none { it.id == currentDetail.id }) {
                         selectedDetailItem = null
                     }
+                }
+
+                LaunchedEffect(activeChat?.id) {
+                    activeChat?.id?.let { displayedSessionId = it }
                 }
 
                 // Finish cleanly if restored after process death with no active chat session
@@ -359,7 +364,7 @@ class MindChatActivity : ComponentActivity() {
 
     override fun onDestroy() {
         if (isFinishing && !isChangingConfigurations) {
-            coordinator.clearActiveChat()
+            coordinator.clearActiveChat(expectedSessionId = displayedSessionId)
         }
         super.onDestroy()
     }

@@ -161,14 +161,14 @@ class LiteRtModelManager(private val context: Context) {
                         }
                     },
                     setWarmConversation = { sid, conv ->
-                        if (warmChatConversation !== conv) {
-                            try { warmChatConversation?.close() } catch (_: Throwable) {}
+                        if (warmChatConversation !== conv || warmChatSessionId != sid) {
+                            if (warmChatConversation !== conv) {
+                                try { warmChatConversation?.close() } catch (_: Throwable) {}
+                            }
+                            warmChatItemIndexToId.clear()
                         }
                         warmChatSessionId = if (conv != null) sid else null
                         warmChatConversation = conv
-                        if (conv == null || sid == null) {
-                            warmChatItemIndexToId.clear()
-                        }
                     },
                     clearWarmConversation = {
                         closeWarmChatLocked()
@@ -736,6 +736,8 @@ class GemmaSessionRunner(
         val conversation = if (canReuse) {
             existing
         } else {
+            // Release any prior warm conversation KV cache BEFORE allocating the new 3072-token KV cache
+            clearWarmConversation()
             val config = ConversationConfig(
                 systemInstruction = Contents.of(systemInstruction),
                 samplerConfig = SamplerConfig(topK = 40, topP = 0.9, temperature = temperature),
