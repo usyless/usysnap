@@ -211,8 +211,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     @Volatile
     private var testMicGeneration = 0L
 
-    private val _openTimelineEvents = kotlinx.coroutines.flow.MutableSharedFlow<Unit>(extraBufferCapacity = 2)
-    val openTimelineEvents: SharedFlow<Unit> = _openTimelineEvents
+    private val _pendingOpenTimelineTab = MutableStateFlow(false)
+    val pendingOpenTimelineTab: StateFlow<Boolean> = _pendingOpenTimelineTab.asStateFlow()
 
     private val _gemmaModelInfo = MutableStateFlow<InspectedModelInfo?>(null)
     val gemmaModelInfo: StateFlow<InspectedModelInfo?> = _gemmaModelInfo.asStateFlow()
@@ -379,7 +379,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun localImageFileFor(item: TimelineItem): File? = coordinator.localImageFileFor(item)
 
     fun requestOpenTimelineTab() {
-        _openTimelineEvents.tryEmit(Unit)
+        _pendingOpenTimelineTab.value = true
+    }
+
+    fun consumeOpenTimelineTab() {
+        _pendingOpenTimelineTab.value = false
     }
 
     fun importGalleryPhotos(uris: List<Uri>) {
@@ -522,7 +526,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         viewModelScope.launch {
             container.settingsRepository.setListenerDesired(true)
-            SnapKeyListenerService.start(app)
+            runCatching {
+                SnapKeyListenerService.start(app)
+            }.onFailure {
+                coordinator.showMessage("Return to UsySnap to start the Snap Key listener.")
+            }
         }
     }
 
@@ -542,8 +550,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             SnapKeyListenerService.stop(app)
             delay(350L)
             container.settingsRepository.setListenerDesired(true)
-            SnapKeyListenerService.start(app)
-            coordinator.showMessage("Listener restarted")
+            val started = runCatching {
+                SnapKeyListenerService.start(app)
+                true
+            }.getOrDefault(false)
+            if (started) {
+                coordinator.showMessage("Listener restarted")
+            } else {
+                coordinator.showMessage("Return to UsySnap to finish restarting the listener.")
+            }
         }
     }
 

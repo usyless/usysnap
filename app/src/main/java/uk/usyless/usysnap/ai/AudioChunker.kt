@@ -3,6 +3,7 @@ package uk.usyless.usysnap.ai
 import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
+import kotlinx.coroutines.CancellationException
 import uk.usyless.usysnap.audio.WavHeaderWriter
 import java.io.File
 import java.io.RandomAccessFile
@@ -25,6 +26,7 @@ object AudioChunker {
     private const val MIN_SPLIT_SEARCH_SECONDS = 24
     private const val WINDOW_MS = 200
     private const val STREAM_BLOCK_BYTES = 64 * 1024
+    private const val MAX_DECODER_STALL_LOOPS = 500
 
     fun decodeAndChunkToWav(file: File, maxChunkSeconds: Int = MAX_CHUNK_SECONDS): List<ByteArray> {
         val mono16k = if (file.name.endsWith(".wav", ignoreCase = true)) {
@@ -182,6 +184,9 @@ object AudioChunker {
             var remainingFrames = totalFrames
 
             while (remainingFrames > 0L) {
+                if (Thread.currentThread().isInterrupted) {
+                    throw CancellationException("Audio decoding cancelled")
+                }
                 val batchFrames = minOf(remainingFrames, framesPerChunk.toLong()).toInt()
                 val bytesToRead = batchFrames * info.bytesPerFrame
                 raf.readFully(rawBuf, 0, bytesToRead)
@@ -279,13 +284,21 @@ object AudioChunker {
 
             val blockBuf = ByteArray(STREAM_BLOCK_BYTES)
             var carryLen = 0
+            val completedSegments = ArrayList<ShortArray>()
             var resampler: StreamingMonoResampler? = null
+            var resamplerSampleRate = 0
 
             val bufferInfo = MediaCodec.BufferInfo()
             var inputDone = false
             var outputDone = false
+            var consecutiveIdleLoops = 0
 
             while (!outputDone) {
+                if (Thread.currentThread().isInterrupted) {
+                    throw CancellationException("Audio decoding cancelled")
+                }
+                var madeProgress = false
+
                 if (!inputDone) {
                     val inIndex = codec.dequeueInputBuffer(10_000L)
                     if (inIndex >= 0) {
@@ -304,12 +317,14 @@ object AudioChunker {
                             codec.queueInputBuffer(inIndex, 0, read, extractor.sampleTime, 0)
                             extractor.advance()
                         }
+                        madeProgress = true
                     }
                 }
 
                 val outIndex = codec.dequeueOutputBuffer(bufferInfo, 10_000L)
                 when {
                     outIndex >= 0 -> {
+                        madeProgress = true
                         val outBuf = codec.getOutputBuffer(outIndex)
                         if (outBuf != null && bufferInfo.size > 0 && sampleRate > 0) {
                             val ch = channels.coerceAtLeast(1)
@@ -319,7 +334,10 @@ object AudioChunker {
                                 sourceRateHz = sampleRate,
                                 targetRateHz = TARGET_SAMPLE_RATE_HZ,
                                 initialCapacity = estimatedShorts,
-                            ).also { resampler = it }
+                            ).also {
+                                resampler = it
+                                resamplerSampleRate = sampleRate
+                            }
 
                             outBuf.position(bufferInfo.offset)
                             outBuf.limit(bufferInfo.offset + bufferInfo.size)
@@ -359,18 +377,57 @@ object AudioChunker {
                     }
 
                     outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                        madeProgress = true
                         val outFmt = codec.outputFormat
-                        if (outFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
-                            sampleRate = outFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                        val newSampleRate = if (outFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+                            outFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                        } else {
+                            sampleRate
                         }
-                        if (outFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
-                            channels = outFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+                        val newChannels = if (outFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                            outFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+                        } else {
+                            channels
                         }
+                        val currentResampler = resampler
+                        if (currentResampler != null && (newSampleRate != resamplerSampleRate || newChannels != channels)) {
+                            val finished = currentResampler.finish()
+                            if (finished.isNotEmpty()) {
+                                completedSegments.add(finished)
+                            }
+                            resampler = null
+                            carryLen = 0
+                        }
+                        sampleRate = newSampleRate
+                        channels = newChannels
+                    }
+                }
+
+                if (madeProgress) {
+                    consecutiveIdleLoops = 0
+                } else {
+                    consecutiveIdleLoops += 1
+                    if (consecutiveIdleLoops >= MAX_DECODER_STALL_LOOPS) {
+                        break
                     }
                 }
             }
 
-            return resampler?.finish() ?: ShortArray(0)
+            val tail = resampler?.finish()
+            if (completedSegments.isEmpty()) {
+                return tail ?: ShortArray(0)
+            }
+            if (tail != null && tail.isNotEmpty()) {
+                completedSegments.add(tail)
+            }
+            val totalLen = completedSegments.sumOf { it.size }
+            val merged = ShortArray(totalLen)
+            var dst = 0
+            for (seg in completedSegments) {
+                System.arraycopy(seg, 0, merged, dst, seg.size)
+                dst += seg.size
+            }
+            return merged
         } finally {
             try { codec?.stop() } catch (_: Exception) {}
             try { codec?.release() } catch (_: Exception) {}
@@ -460,7 +517,8 @@ object AudioChunker {
         }
     }
 
-    private fun floatToShort(value: Float): Short {
+    internal fun floatToShort(value: Float): Short {
+        if (value.isNaN()) return 0
         val clamped = value.coerceIn(-1f, 1f)
         return (clamped * 32767f).roundToInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
     }

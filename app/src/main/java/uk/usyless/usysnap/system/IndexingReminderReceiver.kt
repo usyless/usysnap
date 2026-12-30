@@ -3,6 +3,7 @@ package uk.usyless.usysnap.system
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -29,7 +30,10 @@ class IndexingReminderReceiver : BroadcastReceiver() {
                 val items = container.timelineDatabase.getAllItems()
                 val unindexedCount = countUnindexedItems(items, settings)
 
-                if (!settings.indexingReminderEnabled || unindexedCount <= 0) {
+                if (!settings.indexingReminderEnabled ||
+                    unindexedCount <= 0 ||
+                    !IndexingReminderScheduler.hasConfiguredModel(settings)
+                ) {
                     IndexingReminderScheduler.syncSchedule(
                         context = context,
                         settings = settings,
@@ -61,6 +65,8 @@ class IndexingReminderReceiver : BroadcastReceiver() {
                     unindexedCount = unindexedCount,
                     forceReschedule = true,
                 )
+            } catch (t: Throwable) {
+                Log.e(TAG, "Failed checking unindexed reminder", t)
             } finally {
                 pendingResult.finish()
             }
@@ -68,6 +74,7 @@ class IndexingReminderReceiver : BroadcastReceiver() {
     }
 
     companion object {
+        private const val TAG = "IndexingReminderRcvr"
         const val ACTION_CHECK_UNINDEXED = "uk.usyless.usysnap.action.CHECK_UNINDEXED_REMINDER"
     }
 }

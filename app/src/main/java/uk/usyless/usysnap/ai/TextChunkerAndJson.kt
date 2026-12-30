@@ -185,6 +185,30 @@ object TemporalQueryAnalyzer {
 
     private const val DAY_MS = 86_400_000L
 
+    private val UPCOMING_REGEX = Regex(
+        "\\b(?:upcoming|tomorrow|next\\s+week|later|due|schedule|scheduled|appointment|appointments|event|events)\\b",
+    )
+    private val RECENT_REGEX = Regex(
+        "\\b(?:recent|recently|latest|last|just\\s+said|newest)\\b",
+    )
+    private val TODAY_REGEX = Regex("\\b(?:today|this\\s+morning|tonight|earlier\\s+today)\\b")
+    private val YESTERDAY_REGEX = Regex("\\byesterday\\b")
+    private val THIS_WEEK_REGEX = Regex("\\bthis\\s+week\\b")
+    private val LAST_WEEK_REGEX = Regex("\\blast\\s+week\\b")
+    private val PAST_FEW_DAYS_REGEX = Regex("\\b(?:past\\s+few\\s+days|last\\s+few\\s+days|couple\\s+days)\\b")
+    private val THIS_MONTH_REGEX = Regex("\\bthis\\s+month\\b")
+    private val LAST_MONTH_REGEX = Regex("\\blast\\s+month\\b")
+
+    private val WEEKDAY_ENTRIES = listOf(
+        "monday" to DayOfWeek.MONDAY,
+        "tuesday" to DayOfWeek.TUESDAY,
+        "wednesday" to DayOfWeek.WEDNESDAY,
+        "thursday" to DayOfWeek.THURSDAY,
+        "friday" to DayOfWeek.FRIDAY,
+        "saturday" to DayOfWeek.SATURDAY,
+        "sunday" to DayOfWeek.SUNDAY,
+    )
+
     fun analyze(
         query: String,
         nowEpochMs: Long,
@@ -196,11 +220,10 @@ object TemporalQueryAnalyzer {
         fun startOfDay(date: LocalDate): Long = date.atStartOfDay(zoneId).toInstant().toEpochMilli()
         fun endOfDay(date: LocalDate): Long = date.plusDays(1).atStartOfDay(zoneId).toInstant().toEpochMilli() - 1L
 
-        val prefersUpcoming = listOf("upcoming", "tomorrow", "next week", "later", "due", "schedule", "appointment", "event")
-            .any { lower.contains(it) }
+        val prefersUpcoming = UPCOMING_REGEX.containsMatchIn(lower)
 
         return when {
-            lower.contains("today") || lower.contains("this morning") || lower.contains("tonight") || lower.contains("earlier today") ->
+            TODAY_REGEX.containsMatchIn(lower) ->
                 TemporalQueryHint(
                     windowStartMs = startOfDay(today),
                     windowEndMs = endOfDay(today),
@@ -209,7 +232,7 @@ object TemporalQueryAnalyzer {
                     label = "Today",
                 )
 
-            lower.contains("yesterday") ->
+            YESTERDAY_REGEX.containsMatchIn(lower) ->
                 TemporalQueryHint(
                     windowStartMs = startOfDay(today.minusDays(1)),
                     windowEndMs = endOfDay(today.minusDays(1)),
@@ -218,7 +241,7 @@ object TemporalQueryAnalyzer {
                     label = "Yesterday",
                 )
 
-            lower.contains("this week") ->
+            THIS_WEEK_REGEX.containsMatchIn(lower) ->
                 TemporalQueryHint(
                     windowStartMs = startOfDay(today.with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY))),
                     windowEndMs = endOfDay(today),
@@ -227,7 +250,7 @@ object TemporalQueryAnalyzer {
                     label = "This week",
                 )
 
-            lower.contains("last week") -> {
+            LAST_WEEK_REGEX.containsMatchIn(lower) -> {
                 val thisMon = today.with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY))
                 val prevMon = thisMon.minusWeeks(1)
                 TemporalQueryHint(
@@ -239,7 +262,7 @@ object TemporalQueryAnalyzer {
                 )
             }
 
-            lower.contains("past few days") || lower.contains("last few days") || lower.contains("couple days") ->
+            PAST_FEW_DAYS_REGEX.containsMatchIn(lower) ->
                 TemporalQueryHint(
                     windowStartMs = startOfDay(today.minusDays(4)),
                     windowEndMs = endOfDay(today),
@@ -248,7 +271,7 @@ object TemporalQueryAnalyzer {
                     label = "Past few days",
                 )
 
-            lower.contains("this month") ->
+            THIS_MONTH_REGEX.containsMatchIn(lower) ->
                 TemporalQueryHint(
                     windowStartMs = startOfDay(today.withDayOfMonth(1)),
                     windowEndMs = endOfDay(today),
@@ -257,7 +280,7 @@ object TemporalQueryAnalyzer {
                     label = "This month",
                 )
 
-            lower.contains("last month") -> {
+            LAST_MONTH_REGEX.containsMatchIn(lower) -> {
                 val firstPrev = today.minusMonths(1).withDayOfMonth(1)
                 val lastPrev = today.withDayOfMonth(1).minusDays(1)
                 TemporalQueryHint(
@@ -270,19 +293,39 @@ object TemporalQueryAnalyzer {
             }
 
             else -> {
-                val weekday = detectWeekday(lower)
-                if (weekday != null) {
-                    val target = today.with(TemporalAdjusters.previousOrSame(weekday))
-                    TemporalQueryHint(
-                        windowStartMs = startOfDay(target),
-                        windowEndMs = endOfDay(target),
-                        prefersRecent = false,
-                        prefersUpcoming = prefersUpcoming,
-                        label = weekday.name.lowercase().replaceFirstChar { it.uppercase() },
-                    )
+                val weekdayMatch = detectWeekday(lower)
+                if (weekdayMatch != null) {
+                    val (name, weekday) = weekdayMatch
+                    val displayName = name.replaceFirstChar { it.uppercase() }
+                    val isFutureWeekday = Regex("\\b(?:next|coming|this\\s+coming|upcoming)\\s+$name\\b")
+                        .containsMatchIn(lower)
+                    val isExplicitLastWeekday = Regex("\\blast\\s+$name\\b").containsMatchIn(lower)
+                    if (isFutureWeekday) {
+                        // Asking about a future weekday (e.g. "next Friday"): never restrict capture
+                        // timestamps to last Friday; boost notes carrying upcoming dates/times instead.
+                        TemporalQueryHint(
+                            windowStartMs = null,
+                            windowEndMs = null,
+                            prefersRecent = false,
+                            prefersUpcoming = true,
+                            label = "Upcoming $displayName",
+                        )
+                    } else {
+                        val target = if (isExplicitLastWeekday) {
+                            today.with(TemporalAdjusters.previous(weekday))
+                        } else {
+                            today.with(TemporalAdjusters.previousOrSame(weekday))
+                        }
+                        TemporalQueryHint(
+                            windowStartMs = startOfDay(target),
+                            windowEndMs = endOfDay(target),
+                            prefersRecent = false,
+                            prefersUpcoming = prefersUpcoming,
+                            label = displayName,
+                        )
+                    }
                 } else {
-                    val prefersRecent = listOf("recent", "recently", "latest", "last", "just said", "newest")
-                        .any { lower.contains(it) }
+                    val prefersRecent = RECENT_REGEX.containsMatchIn(lower)
                     TemporalQueryHint(
                         prefersRecent = prefersRecent,
                         prefersUpcoming = prefersUpcoming,
@@ -337,16 +380,9 @@ object TemporalQueryAnalyzer {
         return weight.toFloat()
     }
 
-    private fun detectWeekday(lower: String): DayOfWeek? {
-        val map = listOf(
-            "monday" to DayOfWeek.MONDAY,
-            "tuesday" to DayOfWeek.TUESDAY,
-            "wednesday" to DayOfWeek.WEDNESDAY,
-            "thursday" to DayOfWeek.THURSDAY,
-            "friday" to DayOfWeek.FRIDAY,
-            "saturday" to DayOfWeek.SATURDAY,
-            "sunday" to DayOfWeek.SUNDAY,
-        )
-        return map.firstOrNull { (name, _) -> Regex("\\b$name\\b").containsMatchIn(lower) }?.second
+    private fun detectWeekday(lower: String): Pair<String, DayOfWeek>? {
+        return WEEKDAY_ENTRIES.firstOrNull { (name, _) ->
+            Regex("\\b$name\\b").containsMatchIn(lower)
+        }
     }
 }

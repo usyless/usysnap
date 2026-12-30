@@ -47,6 +47,7 @@ class AiWorkerClient(
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val bindMutex = Mutex()
+    private val jobLock = Any()
     private val json = Json {
         ignoreUnknownKeys = true
         encodeDefaults = true
@@ -228,11 +229,19 @@ class AiWorkerClient(
 
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
+            val pending = pendingConnect
+            if (pending == null || pending.isCompleted) {
+                // Binding completed after connectLocked() timed out or was cancelled; unbind immediately.
+                try {
+                    context.unbindService(this)
+                } catch (_: Exception) {}
+                return
+            }
             val messenger = Messenger(service)
             remoteMessenger = messenger
             isBound = true
-            pendingConnect?.complete(messenger)
             pendingConnect = null
+            pending.complete(messenger)
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
@@ -255,8 +264,13 @@ class AiWorkerClient(
             currentDetail = "Starting isolated AI worker…",
         )
         scope.launch {
-            idleShutdownJob?.cancel()
-            cancelWatchdogJob?.cancel()
+            synchronized(jobLock) {
+                idleShutdownJob?.cancel()
+                idleShutdownJob = null
+                cancelWatchdogJob?.cancel()
+                cancelWatchdogJob = null
+            }
+            var foregroundStarted = false
             try {
                 // Promote :ai to a short-lived foreground service while indexing is active
                 // so switching apps or locking the screen does not kill Gemma 4 / EmbeddingGemma 2 mid-run.
@@ -266,6 +280,7 @@ class AiWorkerClient(
                             action = AiWorkerService.ACTION_START_FOREGROUND_INDEXING
                         },
                     )
+                    foregroundStarted = true
                 } catch (_: Exception) {}
                 val remote = ensureConnected()
                 val payload = StartIndexingPayload(
@@ -278,6 +293,15 @@ class AiWorkerClient(
                     payloadJson = json.encodeToString(payload),
                 )
             } catch (t: Throwable) {
+                if (foregroundStarted) {
+                    try {
+                        context.startService(
+                            Intent(context, AiWorkerService::class.java).apply {
+                                action = AiWorkerService.ACTION_CANCEL_INDEXING
+                            },
+                        )
+                    } catch (_: Exception) {}
+                }
                 _indexingState.value = IndexingState(
                     isRunning = false,
                     isCancelling = false,
@@ -531,10 +555,12 @@ class AiWorkerClient(
     }
 
     private fun scheduleShutdownIfIdle(delayMs: Long) {
-        idleShutdownJob?.cancel()
-        idleShutdownJob = scope.launch {
-            delay(delayMs)
-            shutdownLocked(onlyIfIdle = true)
+        synchronized(jobLock) {
+            idleShutdownJob?.cancel()
+            idleShutdownJob = scope.launch {
+                delay(delayMs)
+                shutdownLocked(onlyIfIdle = true)
+            }
         }
     }
 

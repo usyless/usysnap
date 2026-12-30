@@ -10,6 +10,7 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.Base64
 import java.util.zip.ZipEntry
@@ -422,11 +423,17 @@ class DataBackupManager(
         try {
             var manifestJson: String? = null
             var extractedFiles = 0
+            var entryCount = 0
+            var totalExtractedBytes = 0L
 
             onProgress("Reading backup archive…")
             ZipInputStream(BufferedInputStream(rawIn)).use { zis ->
                 while (true) {
                     val entry = zis.nextEntry ?: break
+                    entryCount += 1
+                    if (entryCount > MAX_ARCHIVE_ENTRIES) {
+                        error("Backup archive contains too many entries (limit $MAX_ARCHIVE_ENTRIES).")
+                    }
                     if (entry.isDirectory) {
                         zis.closeEntry()
                         continue
@@ -439,14 +446,19 @@ class DataBackupManager(
 
                     when {
                         name == BACKUP_MANIFEST_NAME -> {
-                            manifestJson = zis.readBytes().toString(Charsets.UTF_8)
+                            val manifestBytes = readBoundedBytes(zis, MAX_MANIFEST_BYTES)
+                            totalExtractedBytes += manifestBytes.size.toLong()
+                            check(totalExtractedBytes <= MAX_TOTAL_EXTRACT_BYTES) {
+                                "Backup archive exceeds maximum safe restore size."
+                            }
+                            manifestJson = manifestBytes.toString(Charsets.UTF_8)
                         }
 
                         name.startsWith("$DIR_RECORDINGS/") -> {
                             val fileName = sanitizeSingleSegmentFileName(File(name).name)
                             val target = fileName?.let { resolveSafeChildFile(stagedRecordings, it) }
                             if (target != null) {
-                                extractToFile(zis, target)
+                                totalExtractedBytes = extractToFileBounded(zis, target, totalExtractedBytes)
                                 extractedFiles += 1
                             }
                         }
@@ -455,7 +467,7 @@ class DataBackupManager(
                             val fileName = sanitizeSingleSegmentFileName(File(name).name)
                             val target = fileName?.let { resolveSafeChildFile(stagedPhotos, it) }
                             if (target != null) {
-                                extractToFile(zis, target)
+                                totalExtractedBytes = extractToFileBounded(zis, target, totalExtractedBytes)
                                 extractedFiles += 1
                             }
                         }
@@ -464,7 +476,7 @@ class DataBackupManager(
                             val fileName = sanitizeSingleSegmentFileName(File(name).name)
                             val target = fileName?.let { resolveSafeChildFile(stagedThumbs, it) }
                             if (target != null) {
-                                extractToFile(zis, target)
+                                totalExtractedBytes = extractToFileBounded(zis, target, totalExtractedBytes)
                                 extractedFiles += 1
                             }
                         }
@@ -473,7 +485,7 @@ class DataBackupManager(
                             val fileName = sanitizeSingleSegmentFileName(File(name).name)
                             val target = fileName?.let { resolveSafeChildFile(stagedScreenshots, it) }
                             if (target != null) {
-                                extractToFile(zis, target)
+                                totalExtractedBytes = extractToFileBounded(zis, target, totalExtractedBytes)
                                 extractedFiles += 1
                             }
                         }
@@ -638,10 +650,46 @@ class DataBackupManager(
         }.getOrDefault(false)
     }
 
-    private fun extractToFile(zis: ZipInputStream, target: File) {
-        target.outputStream().use { out ->
-            zis.copyTo(out)
+    private fun readBoundedBytes(zis: ZipInputStream, maxBytes: Long): ByteArray {
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(16 * 1024)
+        var total = 0L
+        while (true) {
+            val read = zis.read(buf)
+            if (read <= 0) break
+            total += read.toLong()
+            if (total > maxBytes) {
+                error("Backup manifest exceeds maximum allowed size (${maxBytes / (1024 * 1024)} MB).")
+            }
+            out.write(buf, 0, read)
         }
+        return out.toByteArray()
+    }
+
+    private fun extractToFileBounded(
+        zis: ZipInputStream,
+        target: File,
+        runningTotalBytes: Long,
+    ): Long {
+        var fileBytes = 0L
+        var totalBytes = runningTotalBytes
+        val buf = ByteArray(32 * 1024)
+        target.outputStream().use { out ->
+            while (true) {
+                val read = zis.read(buf)
+                if (read <= 0) break
+                fileBytes += read.toLong()
+                totalBytes += read.toLong()
+                if (fileBytes > MAX_SINGLE_FILE_BYTES) {
+                    error("Backup entry ${target.name} exceeds maximum allowed file size.")
+                }
+                if (totalBytes > MAX_TOTAL_EXTRACT_BYTES) {
+                    error("Backup archive exceeds maximum safe restore size.")
+                }
+                out.write(buf, 0, read)
+            }
+        }
+        return totalBytes
     }
 
     private class MediaDirectorySwap(
@@ -716,6 +764,10 @@ class DataBackupManager(
         private const val DIR_PHOTOS = "photos"
         private const val DIR_THUMBS = "thumbs"
         private const val DIR_SCREENSHOTS = "screenshots"
+        private const val MAX_MANIFEST_BYTES = 64L * 1024L * 1024L
+        private const val MAX_SINGLE_FILE_BYTES = 512L * 1024L * 1024L
+        private const val MAX_TOTAL_EXTRACT_BYTES = 4L * 1024L * 1024L * 1024L
+        private const val MAX_ARCHIVE_ENTRIES = 50_000
 
         /**
          * Validates that [raw] is strictly a single safe filename segment with no path separators,

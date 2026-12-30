@@ -33,14 +33,17 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import uk.usyless.usysnap.R
 import uk.usyless.usysnap.ai.ModelSlot
+import uk.usyless.usysnap.audio.PlaybackState
 import uk.usyless.usysnap.data.TimelineItem
 import uk.usyless.usysnap.data.countUnindexedItems
 import uk.usyless.usysnap.ui.screens.DeleteTimelineItemDialog
 import uk.usyless.usysnap.ui.screens.HomeScreen
 import uk.usyless.usysnap.ui.screens.RenameTimelineItemDialog
-import uk.usyless.usysnap.ui.screens.SettingsScreen
 import uk.usyless.usysnap.ui.screens.TimelineDetailDialog
 import uk.usyless.usysnap.ui.screens.TimelineScreen
+import uk.usyless.usysnap.ui.screens.SettingsScreen
+import kotlinx.coroutines.flow.StateFlow
+import java.io.File
 
 private enum class AppTab(val label: String, val iconRes: Int) {
     HOME("Snap Key", R.drawable.ic_home),
@@ -87,7 +90,6 @@ fun UsySnapRoot(
     val timelineDisplayState by viewModel.timelineDisplayState.collectAsStateWithLifecycle()
     val suggestions by viewModel.suggestions.collectAsStateWithLifecycle()
     val hiddenSuggestions by viewModel.hiddenSuggestions.collectAsStateWithLifecycle()
-    val playbackState by viewModel.playbackState.collectAsStateWithLifecycle()
     val indexingState by viewModel.indexingState.collectAsStateWithLifecycle()
     val runtimeStatus by viewModel.modelRuntimeStatus.collectAsStateWithLifecycle()
     val searchState by viewModel.searchState.collectAsStateWithLifecycle()
@@ -120,14 +122,16 @@ fun UsySnapRoot(
         viewModel.setSettingsTabVisible(activeTab == AppTab.SETTINGS)
     }
 
-    LaunchedEffect(Unit) {
-        viewModel.openTimelineEvents.collect {
+    val pendingOpenTimelineTab by viewModel.pendingOpenTimelineTab.collectAsStateWithLifecycle()
+    LaunchedEffect(pendingOpenTimelineTab) {
+        if (pendingOpenTimelineTab) {
             activeTab = AppTab.TIMELINE
+            viewModel.consumeOpenTimelineTab()
         }
     }
 
     LaunchedEffect(lifecycleOwner) {
-        lifecycleOwner.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+        lifecycleOwner.repeatOnLifecycle(Lifecycle.State.STARTED) {
             viewModel.messages.collect { message ->
                 snackbarHostState.showSnackbar(message)
             }
@@ -207,7 +211,7 @@ fun UsySnapRoot(
                             suggestions = suggestions,
                             hiddenSuggestionsCount = hiddenSuggestions.size,
                             settings = settings,
-                            playbackState = playbackState,
+                            playbackStateFlow = viewModel.playbackState,
                             recordingState = recordingState,
                             indexingState = indexingState,
                             runtimeStatus = runtimeStatus,
@@ -284,13 +288,14 @@ fun UsySnapRoot(
             }
         }
 
-        // In-window full-screen modal detail overlay (same Android Window -> zero window flash)
+        // In-window full-screen modal detail overlay (same Android Window -> zero window flash).
+        // Scoped inside its own composable so 25 Hz audio playback updates never recompose UsySnapRoot.
         val activeDetailItem = selectedDetailItem?.let { detail ->
             timelineItems.find { it.id == detail.id } ?: detail
         }
-        TimelineDetailDialog(
+        TimelineDetailOverlayHost(
             item = activeDetailItem,
-            playbackState = playbackState,
+            playbackStateFlow = viewModel.playbackState,
             thumbFileFor = viewModel::thumbFileFor,
             localImageFileFor = viewModel::localImageFileFor,
             onDismiss = { selectedDetailItem = null },
@@ -345,4 +350,39 @@ fun UsySnapRoot(
             )
         }
     }
+}
+
+@Composable
+private fun TimelineDetailOverlayHost(
+    item: TimelineItem?,
+    playbackStateFlow: StateFlow<PlaybackState>,
+    thumbFileFor: (TimelineItem) -> File?,
+    localImageFileFor: (TimelineItem) -> File?,
+    onDismiss: () -> Unit,
+    onTogglePlay: (TimelineItem) -> Unit,
+    onCopyText: (String) -> Unit,
+    onScheduleFeedback: (String) -> Unit,
+    onShare: (TimelineItem) -> Unit,
+    onRename: (TimelineItem) -> Unit,
+    onDelete: (TimelineItem) -> Unit,
+) {
+    // Only subscribe to 25 Hz playbackState while a voice-note detail dialog is actually visible
+    val playbackState = if (item?.isVoiceNote == true) {
+        playbackStateFlow.collectAsStateWithLifecycle().value
+    } else {
+        PlaybackState()
+    }
+    TimelineDetailDialog(
+        item = item,
+        playbackState = playbackState,
+        thumbFileFor = thumbFileFor,
+        localImageFileFor = localImageFileFor,
+        onDismiss = onDismiss,
+        onTogglePlay = onTogglePlay,
+        onCopyText = onCopyText,
+        onScheduleFeedback = onScheduleFeedback,
+        onShare = onShare,
+        onRename = onRename,
+        onDelete = onDelete,
+    )
 }

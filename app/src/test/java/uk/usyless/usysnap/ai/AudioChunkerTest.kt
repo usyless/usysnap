@@ -180,4 +180,16 @@ class AudioChunkerTest {
         assertTrue(prompt.contains("Only output the transcription, with no newlines."))
         assertTrue(prompt.contains("write 1.7 and not one point seven"))
     }
+
+    @Test
+    fun floatToShortAndResamplerHandleNonFiniteSamplesWithoutCrashing() {
+        assertEquals(0.toShort(), AudioChunker.floatToShort(Float.NaN))
+        assertEquals(32767.toShort(), AudioChunker.floatToShort(Float.POSITIVE_INFINITY))
+        assertEquals((-32767).toShort(), AudioChunker.floatToShort(Float.NEGATIVE_INFINITY))
+
+        val withNan = floatArrayOf(0f, Float.NaN, 0.5f, Float.POSITIVE_INFINITY, -0.5f)
+        val out = AudioChunker.resampleLinear(withNan, sourceRateHz = 16_000, targetRateHz = 16_000)
+        assertEquals(5, out.size)
+        assertEquals(0.toShort(), out[1])
+    }
 }

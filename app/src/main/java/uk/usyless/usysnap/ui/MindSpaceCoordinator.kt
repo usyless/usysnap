@@ -124,11 +124,29 @@ class MindSpaceCoordinator(
     private var activeSearchJob: Job? = null
     private var textFilterJob: Job? = null
     private var pendingTrashItemIds: List<String> = emptyList()
+    private var pendingTrashNonExternalItems: List<TimelineItem> = emptyList()
+
+    init {
+        scope.launch {
+            var initialized = false
+            timelineItems.collect {
+                if (initialized) {
+                    val current = _searchState.value
+                    if (current.modePreference == SearchModePreference.TEXT_ONLY &&
+                        current.query.isNotBlank()
+                    ) {
+                        runInstantTextFilter(current.query)
+                    }
+                }
+                initialized = true
+            }
+        }
+    }
 
     fun thumbFileFor(item: TimelineItem): File? =
-        timelineRepository.thumbFileFor(item) ?: timelineRepository.localImageFileFor(item)
+        timelineRepository.thumbFilePathFor(item) ?: timelineRepository.localImageFilePathFor(item)
 
-    fun localImageFileFor(item: TimelineItem): File? = timelineRepository.localImageFileFor(item)
+    fun localImageFileFor(item: TimelineItem): File? = timelineRepository.localImageFilePathFor(item)
 
     fun showMessage(text: String) {
         _messages.tryEmit(text)
@@ -377,14 +395,19 @@ class MindSpaceCoordinator(
                         _activeChat.value = null
                     }
                     val isStandaloneError = result.mode == ResolvedSearchMode.STANDALONE_CHAT
+                    val isFollowUpFailure = continueActiveChat
                     _searchState.value = _searchState.value.copy(
                         isSearching = false,
                         isCancelling = false,
                         progressMessage = "",
                         pendingUserQuery = null,
-                        result = if (isStandaloneError) null else result,
+                        result = when {
+                            isStandaloneError -> null
+                            isFollowUpFailure -> _searchState.value.result
+                            else -> result
+                        },
                     )
-                    if (isStandaloneError && !result.statusNote.isNullOrBlank()) {
+                    if ((isStandaloneError || isFollowUpFailure) && !result.statusNote.isNullOrBlank()) {
                         _messages.tryEmit(result.statusNote)
                     }
                 }
@@ -659,18 +682,20 @@ class MindSpaceCoordinator(
 
     fun prepareTrashScreenshotsRequest(items: List<TimelineItem>): IntentSenderRequest? {
         val nonExternal = items.filter { !it.hasExternalMediaUri }
-        if (nonExternal.isNotEmpty()) {
-            removeItemsFromTimeline(nonExternal)
-        }
         val externalShots = items.filter { it.hasExternalMediaUri }
-        if (externalShots.isEmpty()) return null
+        if (externalShots.isEmpty()) {
+            if (nonExternal.isNotEmpty()) {
+                removeItemsFromTimeline(nonExternal)
+            }
+            return null
+        }
 
         val validPairs = externalShots.mapNotNull { shot ->
             val uriStr = shot.mediaUri ?: return@mapNotNull null
             shot to Uri.parse(uriStr)
         }
         if (validPairs.isEmpty()) {
-            removeItemsFromTimeline(externalShots)
+            removeItemsFromTimeline(items)
             return null
         }
 
@@ -680,10 +705,13 @@ class MindSpaceCoordinator(
                 validPairs.map { it.second },
                 true,
             )
+            // Defer removing non-external items until the user confirms the system Trash dialog
+            // so cancelling the dialog never destroys selected voice notes / text notes / photos.
             pendingTrashItemIds = validPairs.map { it.first.id }
+            pendingTrashNonExternalItems = nonExternal
             IntentSenderRequest.Builder(pendingIntent.intentSender).build()
         }.getOrElse {
-            removeItemsFromTimeline(externalShots)
+            removeItemsFromTimeline(items)
             _messages.tryEmit("Original screenshot file(s) not found in Gallery — removed from timeline")
             null
         }
@@ -691,19 +719,36 @@ class MindSpaceCoordinator(
 
     fun onTrashRequestResult(approved: Boolean) {
         val targets = pendingTrashItemIds
+        val extraNonExternal = pendingTrashNonExternalItems
         pendingTrashItemIds = emptyList()
-        if (targets.isEmpty()) return
+        pendingTrashNonExternalItems = emptyList()
+        if (targets.isEmpty() && extraNonExternal.isEmpty()) return
         if (approved) {
             scope.launch {
+                val allIdsToStop = buildSet {
+                    addAll(targets)
+                    extraNonExternal.forEach { add(it.id) }
+                }
+                if (playbackState.value.noteId in allIdsToStop) {
+                    audioPlayer.stop()
+                }
                 for (id in targets) {
                     ThumbnailLoader.evict(id)
                     timelineRepository.removeFromTimeline(id, deleteInternalAudio = false)
                 }
+                for (item in extraNonExternal) {
+                    ThumbnailLoader.evict(item.id)
+                    timelineRepository.removeFromTimeline(
+                        id = item.id,
+                        deleteInternalAudio = item.isVoiceNote,
+                    )
+                }
                 _messages.tryEmit(
-                    if (targets.size == 1) {
-                        "Moved screenshot to Recycling Bin"
-                    } else {
-                        "Moved ${targets.size} screenshots to Recycling Bin"
+                    when {
+                        extraNonExternal.isNotEmpty() ->
+                            "Moved ${targets.size} screenshot(s) to Recycling Bin and removed ${extraNonExternal.size} other item(s)"
+                        targets.size == 1 -> "Moved screenshot to Recycling Bin"
+                        else -> "Moved ${targets.size} screenshots to Recycling Bin"
                     },
                 )
             }

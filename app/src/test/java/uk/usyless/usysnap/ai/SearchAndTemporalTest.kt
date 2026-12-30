@@ -1,6 +1,7 @@
 package uk.usyless.usysnap.ai
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -222,5 +223,52 @@ class SearchAndTemporalTest {
                 maxBudget = 140,
             ),
         )
+    }
+
+    @Test
+    fun contextLimitErrorMatcherIgnoresOpenClContextErrors() {
+        assertFalse(GemmaSessionRunner.isContextLimitError("CL_INVALID_CONTEXT"))
+        assertFalse(GemmaSessionRunner.isContextLimitError("Failed to create OpenCL context on GPU"))
+        assertFalse(GemmaSessionRunner.isContextLimitError("EGL context lost"))
+        assertTrue(GemmaSessionRunner.isContextLimitError("Input exceeds max_num_tokens (3072)"))
+        assertTrue(GemmaSessionRunner.isContextLimitError("KV cache exhausted"))
+        assertTrue(GemmaSessionRunner.isContextLimitError("Prompt exceeds context window limit"))
+    }
+
+    @Test
+    fun promptTruncationBoundsLongTextPreservingHeadAndTail() {
+        val longText = "START_MARKER " + "x".repeat(8000) + " END_MARKER"
+        val bounded = TimelineIndexer.truncateForPrompt(longText, 500)
+        assertTrue(bounded.length <= 500)
+        assertTrue(bounded.startsWith("START_MARKER"))
+        assertTrue(bounded.endsWith("END_MARKER"))
+    }
+
+    @Test
+    fun embeddingMathSanitizesNonFiniteValues() {
+        val nanVec = floatArrayOf(Float.NaN, 1f, 2f)
+        val norm = EmbeddingRunner.l2Normalize(nanVec)
+        assertTrue(norm.all { it.isFinite() })
+        val sim = EmbeddingRunner.cosineSimilarity(floatArrayOf(Float.NaN, 1f), floatArrayOf(1f, 1f))
+        assertEquals(0f, sim, 0.0001f)
+    }
+
+    @Test
+    fun temporalAnalyzerUsesWordBoundariesAndAvoidsFutureWeekdayInversion() {
+        val zone = ZoneId.of("UTC")
+        // Thursday, Dec 24, 2026
+        val now = LocalDateTime.of(2026, 12, 24, 15, 0).atZone(zone).toInstant().toEpochMilli()
+
+        // Substring false positives must NOT trigger temporal hints
+        val plastic = TemporalQueryAnalyzer.analyze("plastic bottle prevent residue translated", now, zone)
+        assertFalse(plastic.prefersRecent)
+        assertFalse(plastic.prefersUpcoming)
+        assertNull(plastic.label)
+
+        // Future weekday ("next Friday") must NOT lock onto last Friday's capture window
+        val nextFri = TemporalQueryAnalyzer.analyze("dentist next Friday", now, zone)
+        assertFalse("next Friday should not create a past capture window", nextFri.hasWindow)
+        assertTrue(nextFri.prefersUpcoming)
+        assertEquals("Upcoming Friday", nextFri.label)
     }
 }

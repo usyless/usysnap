@@ -81,6 +81,8 @@ class HighQualityAudioRecorder(
     private var activeStartedAtMs: Long = 0L
     @Volatile
     private var totalBytesWritten: Long = 0L
+    @Volatile
+    private var aacFinalizedOk: Boolean = true
     private val collectedPeaks = mutableListOf<Float>()
 
     @SuppressLint("MissingPermission")
@@ -163,6 +165,7 @@ class HighQualityAudioRecorder(
         activeConfig = resolved
         activeStartedAtMs = now
         totalBytesWritten = 0L
+        aacFinalizedOk = !resolved.encoding.isCompressedAac
         synchronized(collectedPeaks) { collectedPeaks.clear() }
 
         _state.value = LiveRecordingState(
@@ -216,8 +219,17 @@ class HighQualityAudioRecorder(
                 return@withLock null
             }
 
-            if (!config.encoding.isCompressedAac) {
-                try {
+            if (config.encoding.isCompressedAac) {
+                if (!aacFinalizedOk || !file.exists() || file.length() <= 0L) {
+                    file.delete()
+                    _state.value = LiveRecordingState(
+                        isRecording = false,
+                        lastError = "Failed to finalize AAC voice note.",
+                    )
+                    return@withLock null
+                }
+            } else {
+                val finalized = runCatching {
                     WavHeaderWriter.finalizeHeader(
                         file = file,
                         sampleRateHz = config.sampleRateHz,
@@ -225,7 +237,22 @@ class HighQualityAudioRecorder(
                         encoding = config.encoding,
                         dataSizeBytes = bytesWritten,
                     )
-                } catch (_: Exception) {}
+                    file.exists() && file.length() > 44L
+                }.getOrDefault(false)
+                if (!finalized) {
+                    file.delete()
+                    _state.value = LiveRecordingState(
+                        isRecording = false,
+                        lastError = "Failed to finalize WAV voice note.",
+                    )
+                    return@withLock null
+                }
+            }
+
+            val finalFileSize = file.length()
+            if (finalFileSize <= 0L) {
+                file.delete()
+                return@withLock null
             }
 
             val titleStamp = TITLE_STAMP_FORMAT.format(Instant.ofEpochMilli(startedAt).atZone(ZoneId.systemDefault()))
@@ -235,7 +262,7 @@ class HighQualityAudioRecorder(
                 fileName = file.name,
                 createdAtEpochMs = startedAt,
                 durationMs = durationMs,
-                fileSizeBytes = file.length(),
+                fileSizeBytes = finalFileSize,
                 audioSource = config.source,
                 sampleRateHz = config.sampleRateHz,
                 channelCount = config.channelMode.channelCount,
@@ -324,7 +351,7 @@ class HighQualityAudioRecorder(
                 } catch (e: Exception) {
                     failureMessage = "AAC encode interrupted: ${e.message ?: e.javaClass.simpleName}"
                 } finally {
-                    encoder?.finish()
+                    aacFinalizedOk = encoder?.finish() == true
                     if (failureMessage != null && activeRecord === record) {
                         val msg = failureMessage
                         scope.launch { abortFailedCapture(record, msg) }

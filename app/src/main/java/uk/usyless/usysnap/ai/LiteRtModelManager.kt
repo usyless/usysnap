@@ -62,6 +62,7 @@ class LiteRtModelManager(private val context: Context) {
     private val _runtimeStatus = MutableStateFlow(ModelRuntimeStatus())
     val runtimeStatus: StateFlow<ModelRuntimeStatus> = _runtimeStatus.asStateFlow()
 
+    @Volatile
     private var llmEngine: Engine? = null
     private var loadedLlmKey: String? = null
     private var loadedLlmSpeculativeConfig: SpeculativeDecodingConfig? = null
@@ -70,6 +71,7 @@ class LiteRtModelManager(private val context: Context) {
     @Volatile
     private var activeConversation: Conversation? = null
 
+    private val warmChatLock = Any()
     private var warmChatSessionId: String? = null
     private var warmChatConversation: Conversation? = null
     private var warmChatItemIndexToId: MutableMap<Int, String> = LinkedHashMap()
@@ -100,12 +102,14 @@ class LiteRtModelManager(private val context: Context) {
      */
     fun hasWarmChatSession(sessionId: String): Boolean {
         val engine = llmEngine ?: return false
-        val conv = warmChatConversation ?: return false
-        return engine.isInitialized() && warmChatSessionId == sessionId && conv.isAlive
+        val conv = synchronized(warmChatLock) {
+            if (warmChatSessionId == sessionId) warmChatConversation else null
+        } ?: return false
+        return engine.isInitialized() && conv.isAlive
     }
 
-    fun warmChatItemMapping(sessionId: String): Map<Int, String> {
-        return if (warmChatSessionId == sessionId) {
+    fun warmChatItemMapping(sessionId: String): Map<Int, String> = synchronized(warmChatLock) {
+        if (warmChatSessionId == sessionId) {
             HashMap(warmChatItemIndexToId)
         } else {
             emptyMap()
@@ -113,8 +117,10 @@ class LiteRtModelManager(private val context: Context) {
     }
 
     fun registerWarmChatItems(sessionId: String, indexToItemId: Map<Int, String>) {
-        if (warmChatSessionId == sessionId) {
-            warmChatItemIndexToId.putAll(indexToItemId)
+        synchronized(warmChatLock) {
+            if (warmChatSessionId == sessionId) {
+                warmChatItemIndexToId.putAll(indexToItemId)
+            }
         }
     }
 
@@ -154,21 +160,27 @@ class LiteRtModelManager(private val context: Context) {
                     speculativeDecodingConfig = loadedLlmSpeculativeConfig,
                     onActiveConversation = { conv -> activeConversation = conv },
                     getWarmConversation = { sid ->
-                        if (warmChatSessionId == sid && warmChatConversation?.isAlive == true) {
-                            warmChatConversation
-                        } else {
-                            null
+                        synchronized(warmChatLock) {
+                            if (warmChatSessionId == sid && warmChatConversation?.isAlive == true) {
+                                warmChatConversation
+                            } else {
+                                null
+                            }
                         }
                     },
                     setWarmConversation = { sid, conv ->
-                        if (warmChatConversation !== conv || warmChatSessionId != sid) {
-                            if (warmChatConversation !== conv) {
-                                try { warmChatConversation?.close() } catch (_: Throwable) {}
+                        val toClose = synchronized(warmChatLock) {
+                            val previous = if (warmChatConversation !== conv) warmChatConversation else null
+                            if (warmChatConversation !== conv || warmChatSessionId != sid) {
+                                warmChatItemIndexToId.clear()
                             }
-                            warmChatItemIndexToId.clear()
+                            warmChatSessionId = if (conv != null) sid else null
+                            warmChatConversation = conv
+                            previous
                         }
-                        warmChatSessionId = if (conv != null) sid else null
-                        warmChatConversation = conv
+                        if (toClose != null) {
+                            try { toClose.close() } catch (_: Throwable) {}
+                        }
                     },
                     clearWarmConversation = {
                         closeWarmChatLocked()
@@ -489,12 +501,16 @@ class LiteRtModelManager(private val context: Context) {
     }
 
     private fun closeWarmChatLocked() {
-        warmChatConversation?.let {
+        val toClose = synchronized(warmChatLock) {
+            val prev = warmChatConversation
+            warmChatConversation = null
+            warmChatSessionId = null
+            warmChatItemIndexToId.clear()
+            prev
+        }
+        toClose?.let {
             try { it.close() } catch (_: Throwable) {}
         }
-        warmChatConversation = null
-        warmChatSessionId = null
-        warmChatItemIndexToId.clear()
     }
 
     private fun closeLlmLocked() {
@@ -767,8 +783,7 @@ class GemmaSessionRunner(
                 abortedBeforeSend = false,
             )
         } catch (t: Throwable) {
-            val msg = t.message.orEmpty().lowercase()
-            if (msg.contains("max_num_tokens") || msg.contains("context") || msg.contains("token limit") || msg.contains("kv cache")) {
+            if (isContextLimitError(t.message)) {
                 val postTokens = runCatching { conversation.getTokenCount() }.getOrDefault(maxNumTokens)
                 clearWarmConversation()
                 return ChatGenerationResult(
@@ -830,6 +845,22 @@ class GemmaSessionRunner(
     }
 
     companion object {
+        internal fun isContextLimitError(message: String?): Boolean {
+            val msg = message?.lowercase() ?: return false
+            if (msg.contains("cl_invalid") || msg.contains("opencl") || msg.contains("egl")) {
+                return false
+            }
+            return msg.contains("max_num_tokens") ||
+                msg.contains("context length") ||
+                msg.contains("context window") ||
+                msg.contains("context limit") ||
+                msg.contains("context size") ||
+                msg.contains("context is full") ||
+                msg.contains("token limit") ||
+                msg.contains("exceeds max") ||
+                msg.contains("kv cache")
+        }
+
         fun officialTranscriptionPrompt(language: String = "English"): String =
             """
             Transcribe the following speech segment in $language into $language text. Follow these specific instructions for formatting the answer:
@@ -934,10 +965,12 @@ class EmbeddingRunner(
             if (vector.isEmpty()) return vector
             var sumSq = 0.0
             for (v in vector) {
+                if (!v.isFinite()) return FloatArray(vector.size)
                 sumSq += (v * v).toDouble()
             }
-            if (sumSq <= 1e-12) return vector
+            if (!sumSq.isFinite() || sumSq <= 1e-12) return vector
             val norm = sqrt(sumSq).toFloat()
+            if (!norm.isFinite() || norm <= 0f) return FloatArray(vector.size)
             return FloatArray(vector.size) { i -> vector[i] / norm }
         }
 
@@ -946,9 +979,11 @@ class EmbeddingRunner(
             if (len == 0) return 0f
             var dot = 0.0
             for (i in 0 until len) {
-                dot += (a[i] * b[i]).toDouble()
+                val prod = (a[i] * b[i]).toDouble()
+                if (!prod.isFinite()) return 0f
+                dot += prod
             }
-            return dot.toFloat()
+            return if (dot.isFinite()) dot.toFloat() else 0f
         }
     }
 }

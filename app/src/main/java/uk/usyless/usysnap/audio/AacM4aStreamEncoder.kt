@@ -29,6 +29,7 @@ class AacM4aStreamEncoder(
 
     private var trackIndex: Int = -1
     private var muxerStarted: Boolean = false
+    private var wroteAnySample: Boolean = false
     private var totalFramesQueued: Long = 0L
     private var closed: Boolean = false
 
@@ -91,9 +92,11 @@ class AacM4aStreamEncoder(
 
     /**
      * Signals end-of-stream, flushes all remaining encoded AAC frames, and finalizes the M4A file.
+     * Returns true only when encoded samples were muxed and the container finalized cleanly.
      */
-    fun finish() {
-        if (closed) return
+    fun finish(): Boolean {
+        if (closed) return false
+        var drainOk = false
         try {
             val ptsUs = (totalFramesQueued * 1_000_000L) / sampleRateHz
             var queuedEos = false
@@ -115,11 +118,13 @@ class AacM4aStreamEncoder(
             if (queuedEos) {
                 drain(endOfStream = true)
             }
+            drainOk = muxerStarted && wroteAnySample
         } catch (e: Exception) {
             Log.e(TAG, "Error finishing AAC stream", e)
-        } finally {
-            close()
+            drainOk = false
         }
+        val muxerStopOk = closeInternal()
+        return drainOk && muxerStopOk
     }
 
     private fun drain(endOfStream: Boolean) {
@@ -147,6 +152,7 @@ class AacM4aStreamEncoder(
                         outBuffer.position(bufferInfo.offset)
                         outBuffer.limit(bufferInfo.offset + bufferInfo.size)
                         muxer.writeSampleData(trackIndex, outBuffer, bufferInfo)
+                        wroteAnySample = true
                     }
                     codec.releaseOutputBuffer(outIndex, false)
                     if (isEos) break
@@ -156,14 +162,26 @@ class AacM4aStreamEncoder(
     }
 
     override fun close() {
-        if (closed) return
+        closeInternal()
+    }
+
+    private fun closeInternal(): Boolean {
+        if (closed) return false
         closed = true
         try { codec.stop() } catch (_: Exception) {}
         try { codec.release() } catch (_: Exception) {}
+        var muxerStopOk = false
         if (muxerStarted) {
-            try { muxer.stop() } catch (_: Exception) {}
+            muxerStopOk = try {
+                muxer.stop()
+                true
+            } catch (e: Exception) {
+                Log.e(TAG, "MediaMuxer.stop() failed", e)
+                false
+            }
         }
         try { muxer.release() } catch (_: Exception) {}
+        return muxerStopOk
     }
 
     companion object {

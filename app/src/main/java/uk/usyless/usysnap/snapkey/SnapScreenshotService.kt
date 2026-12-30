@@ -16,7 +16,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 import uk.usyless.usysnap.UsySnapApp
-import java.util.concurrent.Executor
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 
 /**
@@ -35,7 +35,7 @@ class SnapScreenshotService : AccessibilityService() {
     private var serviceScope: CoroutineScope? = null
     private var recordingOverlay: SnapRecordingOverlay? = null
     private var screenshotPreviewOverlay: ScreenshotPreviewOverlay? = null
-    private val screenshotExecutor: Executor = Executors.newSingleThreadExecutor { r ->
+    private val screenshotExecutor: ExecutorService = Executors.newSingleThreadExecutor { r ->
         Thread(r, "usysnap-screenshot").apply { isDaemon = true }
     }
 
@@ -97,6 +97,7 @@ class SnapScreenshotService : AccessibilityService() {
             instance = null
         }
         _connectedFlow.value = false
+        screenshotExecutor.shutdown()
         super.onDestroy()
     }
 

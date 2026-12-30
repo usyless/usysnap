@@ -10,6 +10,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -19,6 +20,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import uk.usyless.usysnap.data.AppSettings
@@ -133,6 +135,7 @@ class TimelineIndexer(
     private val _state = MutableStateFlow(IndexingState())
     val state: StateFlow<IndexingState> = _state.asStateFlow()
 
+    private val jobLock = Any()
     private var activeJob: Job? = null
 
     @Volatile
@@ -160,20 +163,30 @@ class TimelineIndexer(
             phase = if (forceSuggestionsRefresh) IndexingPhase.GENERATING_SUGGESTIONS else IndexingPhase.EXTRACTING_GEMMA,
             currentDetail = "Preparing timeline…",
         )
-        activeJob = scope.launch {
-            runPipeline(
-                settings = settings,
-                gemmaPath = gemmaPath,
-                embedPath = embedPath,
-                forceSuggestionsRefresh = forceSuggestionsRefresh,
-            )
+        synchronized(jobLock) {
+            activeJob = scope.launch {
+                runPipeline(
+                    settings = settings,
+                    gemmaPath = gemmaPath,
+                    embedPath = embedPath,
+                    forceSuggestionsRefresh = forceSuggestionsRefresh,
+                )
+            }
         }
     }
 
     fun stopIndexing() {
-        if (!_state.value.isRunning && activeJob == null) return
-        if (cancelRequested) return
-        cancelRequested = true
+        val job = synchronized(jobLock) {
+            val runningJob = activeJob?.takeIf { it.isActive }
+            if (!_state.value.isRunning && runningJob == null) {
+                activeJob = null
+                return
+            }
+            if (cancelRequested) return
+            cancelRequested = true
+            activeJob = null
+            runningJob
+        }
 
         // Immediately surface Cancelling state to BOTH the UI and the foreground notification
         _state.value = _state.value.copy(
@@ -185,9 +198,6 @@ class TimelineIndexer(
 
         // Interrupt any active LiteRT-LM native decode immediately (returns in ms instead of waiting)
         modelManager.cancelActiveInference()
-
-        val job = activeJob
-        activeJob = null
         job?.cancel()
 
         scope.launch {
@@ -595,8 +605,16 @@ class TimelineIndexer(
                 )
             }
         } finally {
-            // Strictly release native memory when indexing finishes or aborts
-            modelManager.unloadAll()
+            val myJob = currentCoroutineContext()[Job]
+            synchronized(jobLock) {
+                if (activeJob === myJob) {
+                    activeJob = null
+                }
+            }
+            // Strictly release native memory when indexing finishes or aborts, even if cancelled
+            withContext(NonCancellable) {
+                modelManager.unloadAll()
+            }
         }
     }
 
@@ -664,10 +682,11 @@ class TimelineIndexer(
             Instant.ofEpochMilli(item.createdAtEpochMs).atZone(ZoneId.systemDefault()),
         )
 
+        val promptTranscript = truncateForPrompt(fullTranscript, MAX_METADATA_INPUT_CHARS)
         val metaPrompt = """
             Analyze this personal voice note recorded on $timestampLabel.
             Transcript:
-            $fullTranscript
+            $promptTranscript
 
             Respond ONLY with minified single-line JSON (no markdown, no extra whitespace):
             {"title":"3-6 word title","summary":"1 concise sentence","tags":["up to 4 lowercase tags"],"actionItems":[],"datesOrTimes":[],"locations":[],"ideas":[]}
@@ -763,9 +782,10 @@ class TimelineIndexer(
             if (plainRaw.isNotBlank()) {
                 fallbackPlainText = plainRaw
                 currentCoroutineContext().ensureActive()
+                val promptDesc = truncateForPrompt(plainRaw, MAX_FALLBACK_DESC_CHARS)
                 val metaPrompt = """
                     Convert this $subject description (captured on $timestampLabel) into minified single-line JSON only (no markdown):
-                    $plainRaw
+                    $promptDesc
 
                     {"title":"3-6 word title","extractedText":"key readable text if any","description":"brief visual context","summary":"1 concise sentence","tags":["up to 4 lowercase tags"],"actionItems":[],"datesOrTimes":[],"locations":[],"ideas":[]}
                 """.trimIndent()
@@ -838,10 +858,11 @@ class TimelineIndexer(
             Instant.ofEpochMilli(item.createdAtEpochMs).atZone(ZoneId.systemDefault()),
         )
 
+        val promptNote = truncateForPrompt(noteText, MAX_METADATA_INPUT_CHARS)
         val metaPrompt = """
             Analyze this personal text note written on $timestampLabel.
             Note:
-            $noteText
+            $promptNote
 
             Respond ONLY with minified single-line JSON (no markdown, no extra whitespace):
             {"title":"3-6 word title","summary":"1 concise sentence","tags":["up to 4 lowercase tags"],"actionItems":[],"datesOrTimes":[],"locations":[],"ideas":[]}
@@ -917,39 +938,56 @@ class TimelineIndexer(
             )
 
             val avoidBlock = if (knownExisting.isNotEmpty()) {
-                val lines = knownExisting.take(25).joinToString("\n") { s ->
-                    "- [${s.category.name}] ${s.title}: ${s.detail.take(70)}"
+                val sb = StringBuilder()
+                for (s in knownExisting.take(15)) {
+                    val line = "- [${s.category.name}] ${s.title.take(50)}: ${s.detail.take(60)}"
+                    if (sb.length + line.length + 1 > MAX_AVOID_BLOCK_CHARS) break
+                    if (sb.isNotEmpty()) sb.append('\n')
+                    sb.append(line)
                 }
-                "\n\nAlready tracked or hidden by the user (DO NOT repeat or rephrase these):\n$lines"
+                if (sb.isNotEmpty()) {
+                    "\n\nAlready tracked or hidden by the user (DO NOT repeat or rephrase these):\n$sb"
+                } else {
+                    ""
+                }
             } else {
                 ""
             }
 
-            val entriesContext = batch.mapIndexed { idx, item ->
+            val entriesBuilder = StringBuilder()
+            batch.forEachIndexed { idx, item ->
                 val num = idx + 1
                 val stamp = FULL_TIME_FORMAT.format(
                     Instant.ofEpochMilli(item.createdAtEpochMs).atZone(ZoneId.systemDefault()),
                 )
-                val snippet = item.contentText.orEmpty().take(240)
+                val snippet = item.contentText.orEmpty().take(220)
                 val signalsLine = buildList {
                     if (item.signals.actionItems.isNotEmpty()) add("tasks=${item.signals.actionItems.joinToString("; ")}")
                     if (item.signals.datesOrTimes.isNotEmpty()) add("times=${item.signals.datesOrTimes.joinToString("; ")}")
                     if (item.signals.locations.isNotEmpty()) add("places=${item.signals.locations.joinToString("; ")}")
                     if (item.signals.ideas.isNotEmpty()) add("ideas=${item.signals.ideas.joinToString("; ")}")
-                }.joinToString(" | ")
+                }.joinToString(" | ").take(220)
                 val kindTag = when (item.type) {
                     TimelineItemType.VOICE_NOTE -> "Voice"
                     TimelineItemType.SCREENSHOT -> "Shot"
                     TimelineItemType.PHOTO -> "Photo"
                     TimelineItemType.TEXT_NOTE -> "Note"
                 }
-                buildString {
-                    append("[$num] $kindTag ($stamp): ${item.title}")
-                    if (!item.summary.isNullOrBlank()) append("\nSummary: ${item.summary}")
+                val entry = buildString {
+                    append("[$num] $kindTag ($stamp): ${item.title.take(80)}")
+                    if (!item.summary.isNullOrBlank()) append("\nSummary: ${item.summary.take(160)}")
                     if (snippet.isNotBlank()) append("\nText: $snippet")
                     if (signalsLine.isNotEmpty()) append("\nSignals: $signalsLine")
                 }
-            }.joinToString("\n\n")
+                if (entriesBuilder.isNotEmpty() &&
+                    entriesBuilder.length + entry.length + 2 > MAX_SUGGESTIONS_CONTEXT_CHARS
+                ) {
+                    return@forEachIndexed
+                }
+                if (entriesBuilder.isNotEmpty()) entriesBuilder.append("\n\n")
+                entriesBuilder.append(entry)
+            }
+            val entriesContext = entriesBuilder.toString()
 
             val prompt = """
                 Now: $nowLabel.
@@ -1079,6 +1117,24 @@ class TimelineIndexer(
         private const val TAG = "TimelineIndexer"
         internal const val SUGGESTION_BATCH_SIZE = 6
         internal const val MAX_MANUAL_REFRESH_ITEMS = 24
+        internal const val MAX_METADATA_INPUT_CHARS = 5_200
+        private const val MAX_FALLBACK_DESC_CHARS = 3_000
+        private const val MAX_AVOID_BLOCK_CHARS = 1_400
+        private const val MAX_SUGGESTIONS_CONTEXT_CHARS = 4_000
+
+        /**
+         * Bounds long transcripts or notes so prompts always fit comfortably inside
+         * [LiteRtModelManager.UNIFIED_MAX_TOKENS] (3,072) alongside output token headroom,
+         * preserving both the opening context and concluding action items/dates.
+         */
+        internal fun truncateForPrompt(text: String, maxChars: Int): String {
+            if (text.length <= maxChars || maxChars < 64) return text
+            val marker = "\n[...]\n"
+            val available = maxChars - marker.length
+            val headLen = (available * 7) / 10
+            val tailLen = available - headLen
+            return text.take(headLen).trimEnd() + marker + text.takeLast(tailLen).trimStart()
+        }
 
         // Gemma 4 E4B screenshot OCR budget: ~1.3M pixels keeps small UI text crisp on 1272x2772 screenshots (~771x1680)
         internal const val LLM_VISION_MAX_PIXELS = 1_300_000

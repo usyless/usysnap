@@ -6,6 +6,7 @@ import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.LocalTime
 import java.time.Month
+import java.time.OffsetDateTime
 import java.time.ZoneId
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
@@ -15,6 +16,7 @@ data class ParsedDateTimeRange(
     val beginTimeMs: Long,
     val endTimeMs: Long,
     val isAllDay: Boolean,
+    val hasExplicitEndTime: Boolean = false,
 )
 
 /**
@@ -24,8 +26,11 @@ data class ParsedDateTimeRange(
  */
 object DateTimeHintParser {
 
+    // Matches ISO-8601 date+time with optional seconds/fraction and explicit timezone offset.
+    // Negative "-HH:MM" is only captured as a timezone when seconds were provided (e.g. "T15:00:00-05:00")
+    // so time ranges like "2026-12-29 15:00-17:30" or "2026-12-29T15:00-17:30" are NOT misparsed as offsets.
     private val ISO_DATE_TIME_REGEX = Regex(
-        """\b(\d{4})-(\d{1,2})-(\d{1,2})[T\s]+([01]?\d|2[0-3]):([0-5]\d)(?::([0-5]\d))?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b""",
+        """\b(\d{4})-(\d{1,2})-(\d{1,2})([T\s]+)([01]?\d|2[0-3]):([0-5]\d)(?::([0-5]\d))?(?:\.\d+)?(Z|\+(?:0\d|1[0-4]):?[0-5]\d|-(?:0\d|1[0-4])[0-5]\d|-(?:0\d|1[0-2]):[0-5]\d)?""",
         RegexOption.IGNORE_CASE,
     )
     private val ISO_DATE_REGEX = Regex("""\b(\d{4})-(\d{1,2})-(\d{1,2})\b""")
@@ -44,6 +49,10 @@ object DateTimeHintParser {
     )
     private val TIME_12H_REGEX = Regex("""\b(1[0-2]|0?[1-9])(?::([0-5]\d))?\s*(am|pm)\b""", RegexOption.IGNORE_CASE)
     private val TIME_24H_REGEX = Regex("""(?<![:\d])([01]?\d|2[0-3]):([0-5]\d)(?::([0-5]\d))?(?![:\d])""")
+    private val BARE_AT_HOUR_REGEX = Regex(
+        """\b(?:at|@)\s*([01]?\d|2[0-3])\b(?![:\d]|\s*(?:am|pm|min(?:ute)?s?|hrs?|hours?|days?|weeks?|st|nd|rd|th)\b)""",
+        RegexOption.IGNORE_CASE,
+    )
     private val RELATIVE_DAY_REGEX = Regex(
         """\b(today|tonight|tomorrow|yesterday|this morning|this afternoon|this evening|day after tomorrow)\b""",
         RegexOption.IGNORE_CASE,
@@ -51,6 +60,7 @@ object DateTimeHintParser {
 
     private val DISPLAY_DATE_TIME_FORMAT: DateTimeFormatter = DateTimeFormatter.ofPattern("EEE, MMM d · HH:mm")
     private val DISPLAY_DATE_TIME_YEAR_FORMAT: DateTimeFormatter = DateTimeFormatter.ofPattern("EEE, MMM d, yyyy · HH:mm")
+    private val DISPLAY_TIME_FORMAT: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm")
     private val DISPLAY_DATE_FORMAT: DateTimeFormatter = DateTimeFormatter.ofPattern("EEE, MMM d")
     private val DISPLAY_DATE_YEAR_FORMAT: DateTimeFormatter = DateTimeFormatter.ofPattern("EEE, MMM d, yyyy")
 
@@ -65,25 +75,51 @@ object DateTimeHintParser {
         val refDateTime = Instant.ofEpochMilli(referenceEpochMs).atZone(zoneId).toLocalDateTime()
         val refDate = refDateTime.toLocalDate()
 
-        // 0. ISO-8601 date+time (e.g. "2026-12-29T15:00:00", "2026-12-29 15:00")
+        // 0. ISO-8601 date+time (e.g. "2026-12-29T15:00:00Z", "2026-12-29 15:00-17:30")
         ISO_DATE_TIME_REGEX.find(raw)?.let { m ->
             val y = m.groupValues[1].toIntOrNull()
             val mo = m.groupValues[2].toIntOrNull()
             val d = m.groupValues[3].toIntOrNull()
-            val h = m.groupValues[4].toIntOrNull()
-            val min = m.groupValues[5].toIntOrNull()
+            val sep = m.groupValues[4]
+            val h = m.groupValues[5].toIntOrNull()
+            val min = m.groupValues[6].toIntOrNull()
+            val secStr = m.groupValues[7]
+            val rawTz = m.groupValues[8]
             if (y != null && mo != null && d != null && h != null && min != null) {
                 val date = runCatching { LocalDate.of(y, mo, d) }.getOrNull()
                 if (date != null) {
-                    val startTime = LocalTime.of(h, min)
-                    val trailingText = raw.substring(m.range.last + 1)
-                    val trailingTimes = extractTimes(trailingText)
-                    val times = if (trailingTimes.isNotEmpty()) {
-                        listOf(startTime, trailingTimes.first())
+                    val sec = secStr.toIntOrNull() ?: 0
+                    // A "-HH:MM" suffix without seconds or 'T' separator (e.g. "15:00-17:30" or "09:00-11:30")
+                    // is a time range, NOT a negative UTC offset.
+                    val treatRawTzAsRange = rawTz.startsWith("-") && rawTz.contains(":") &&
+                        (secStr.isEmpty() || !sep.equals("T", ignoreCase = true))
+                    val effectiveTz = if (rawTz.isNotEmpty() && !treatRawTzAsRange) rawTz else ""
+                    val trailingStartIndex = if (treatRawTzAsRange) {
+                        m.groups[8]?.range?.first ?: (m.range.last + 1)
                     } else {
-                        listOf(startTime)
+                        m.range.last + 1
                     }
-                    return buildRange(date, times, lower, zoneId)
+                    val trailingText = raw.substring(trailingStartIndex)
+
+                    val resolvedLocalStart = if (effectiveTz.isNotEmpty()) {
+                        val normalizedOffset = normalizeIsoOffset(effectiveTz)
+                        runCatching {
+                            OffsetDateTime.of(date, LocalTime.of(h, min, sec), ZoneOffset.of(normalizedOffset))
+                                .toInstant()
+                                .atZone(zoneId)
+                                .toLocalDateTime()
+                        }.getOrElse { LocalDateTime.of(date, LocalTime.of(h, min, sec)) }
+                    } else {
+                        LocalDateTime.of(date, LocalTime.of(h, min, sec))
+                    }
+
+                    val trailingTimes = extractTimes(trailingText, lower)
+                    val times = if (trailingTimes.isNotEmpty()) {
+                        listOf(resolvedLocalStart.toLocalTime(), trailingTimes.first())
+                    } else {
+                        listOf(resolvedLocalStart.toLocalTime())
+                    }
+                    return buildRange(resolvedLocalStart.toLocalDate(), times, lower, zoneId)
                 }
             }
         }
@@ -100,7 +136,7 @@ object DateTimeHintParser {
                 else -> return@let
             }
             if (unit.startsWith("d") || unit.startsWith("w")) {
-                val explicitTimes = extractTimes(raw)
+                val explicitTimes = extractTimes(raw, lower)
                 return buildRange(targetStart.toLocalDate(), explicitTimes, lower, zoneId)
             }
             val startMs = targetStart.atZone(zoneId).toInstant().toEpochMilli()
@@ -115,7 +151,7 @@ object DateTimeHintParser {
         val parsedDate = parseDate(raw, lower, refDate)
 
         // 3. Extract explicit clock times (start, optional end)
-        val times = extractTimes(raw)
+        val times = extractTimes(raw, lower)
 
         // 4. Infer named time-of-day if no explicit clock time
         val inferredTime = if (times.isEmpty()) inferNamedTime(lower) else null
@@ -176,6 +212,7 @@ object DateTimeHintParser {
             beginTimeMs = startMs,
             endTimeMs = endMs,
             isAllDay = false,
+            hasExplicitEndTime = times.size >= 2,
         )
     }
 
@@ -215,7 +252,14 @@ object DateTimeHintParser {
         ) {
             return refDate
         }
-        if (lower.contains("next week")) return refDate.plusWeeks(1)
+        if (lower.contains("next week")) {
+            val dow = detectWeekday(lower)
+            if (dow != null) {
+                val nextWeekMonday = refDate.with(TemporalAdjusters.next(DayOfWeek.MONDAY))
+                return nextWeekMonday.with(TemporalAdjusters.nextOrSame(dow))
+            }
+            return refDate.plusWeeks(1)
+        }
 
         // Weekday names ("next Friday", "Mon", "Saturday")
         detectWeekday(lower)?.let { dow ->
@@ -263,7 +307,17 @@ object DateTimeHintParser {
         }
     }
 
-    private fun extractTimes(raw: String): List<LocalTime> {
+    private fun normalizeIsoOffset(tz: String): String {
+        val upper = tz.uppercase()
+        if (upper == "Z") return "Z"
+        // Convert ±HHMM -> ±HH:MM for ZoneOffset.of
+        if ((upper.startsWith("+") || upper.startsWith("-")) && upper.length == 5 && !upper.contains(":")) {
+            return "${upper.substring(0, 3)}:${upper.substring(3, 5)}"
+        }
+        return upper
+    }
+
+    private fun extractTimes(raw: String, lower: String): List<LocalTime> {
         val matches = ArrayList<Pair<Int, LocalTime>>()
 
         // 12-hour times with am/pm (take precedence over 24h for overlapping spans)
@@ -290,6 +344,25 @@ object DateTimeHintParser {
             val min = m.groupValues[2].toIntOrNull() ?: continue
             if (h in 0..23 && min in 0..59) {
                 matches.add(m.range.first to LocalTime.of(h, min))
+                coveredRanges.add(m.range)
+            }
+        }
+
+        // Bare "at 8" / "@ 3" hours (e.g. "tonight at 8", "tomorrow at 3") when no explicit clock time matched
+        if (matches.isEmpty()) {
+            val isEveningContext = lower.contains("tonight") || lower.contains("evening") ||
+                lower.contains("afternoon") || lower.contains("dinner") || lower.contains("night")
+            val isMorningContext = lower.contains("morning") || lower.contains("breakfast")
+            for (m in BARE_AT_HOUR_REGEX.findAll(raw)) {
+                val h = m.groupValues[1].toIntOrNull() ?: continue
+                val h24 = when {
+                    h in 1..11 && isEveningContext -> h + 12
+                    h in 1..11 && isMorningContext -> h
+                    h in 1..7 -> h + 12 // "at 3" / "at 6" without morning cue defaults to afternoon/evening
+                    h in 0..23 -> h
+                    else -> continue
+                }
+                matches.add(m.range.first to LocalTime.of(h24, 0))
             }
         }
 
@@ -382,7 +455,13 @@ object DateTimeHintParser {
         } else {
             val dt = Instant.ofEpochMilli(parsed.beginTimeMs).atZone(zoneId).toLocalDateTime()
             val fmt = if (dt.year == today.year) DISPLAY_DATE_TIME_FORMAT else DISPLAY_DATE_TIME_YEAR_FORMAT
-            fmt.format(dt)
+            val startStr = fmt.format(dt)
+            if (parsed.hasExplicitEndTime) {
+                val endDt = Instant.ofEpochMilli(parsed.endTimeMs).atZone(zoneId).toLocalDateTime()
+                "$startStr–${DISPLAY_TIME_FORMAT.format(endDt)}"
+            } else {
+                startStr
+            }
         }
     }
 

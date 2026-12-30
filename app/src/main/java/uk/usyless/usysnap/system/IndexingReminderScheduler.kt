@@ -10,6 +10,7 @@ import android.content.Intent
 import uk.usyless.usysnap.R
 import uk.usyless.usysnap.data.AppSettings
 import uk.usyless.usysnap.ui.MainActivity
+import java.io.File
 import java.time.Instant
 import java.time.LocalDate
 import java.time.LocalDateTime
@@ -29,6 +30,18 @@ object IndexingReminderScheduler {
     private const val REQUEST_CODE_ALARM = 4001
     private const val REQUEST_CODE_OPEN_TIMELINE = 4002
     private const val ALARM_WINDOW_MS = 15L * 60_000L
+    private const val PREFS_NAME = "usysnap_reminder_schedule"
+    private const val KEY_NEXT_TRIGGER_MS = "next_trigger_epoch_ms"
+
+    /**
+     * Returns true when at least one `.litertlm` model file is configured and present on disk.
+     * Prevents nagging every 4 hours when the user cannot actually run on-device indexing yet.
+     */
+    fun hasConfiguredModel(settings: AppSettings): Boolean {
+        val gemmaOk = !settings.gemmaModelPath.isNullOrBlank() && File(settings.gemmaModelPath).isFile
+        val embedOk = !settings.embeddingModelPath.isNullOrBlank() && File(settings.embeddingModelPath).isFile
+        return gemmaOk || embedOk
+    }
 
     fun ensureChannel(context: Context) {
         val nm = context.getSystemService(NotificationManager::class.java) ?: return
@@ -101,29 +114,29 @@ object IndexingReminderScheduler {
         val am = context.getSystemService(AlarmManager::class.java) ?: return
         val nm = context.getSystemService(NotificationManager::class.java)
 
-        if (unindexedCount <= 0) {
+        if (unindexedCount <= 0 || !settings.indexingReminderEnabled || !hasConfiguredModel(settings)) {
             nm?.cancel(NOTIFICATION_ID_INDEX_REMINDER)
             cancelAlarm(context, am)
             return
         }
 
-        if (!settings.indexingReminderEnabled) {
-            cancelAlarm(context, am)
+        val nowMs = System.currentTimeMillis()
+        // If an alarm is already pending AND its trigger window hasn't already passed (guards against
+        // ghost PendingIntents after missed delivery) and settings weren't changed, keep the timer.
+        if (!forceReschedule && hasValidPendingAlarm(context, nowMs)) {
             return
         }
 
-        // If an alarm is already pending and settings weren't changed, keep the existing timer
-        if (!forceReschedule && hasPendingAlarm(context)) {
-            return
-        }
+        // Cancel any previous PendingIntent token before creating a fresh one-shot token.
+        cancelAlarm(context, am)
 
         val nextTriggerMs = computeNextTriggerEpochMs(
-            nowEpochMs = System.currentTimeMillis(),
+            nowEpochMs = nowMs,
             intervalHours = settings.indexingReminderIntervalHours,
             startHour = settings.indexingReminderStartHour,
             endHour = settings.indexingReminderEndHour,
         )
-        val pi = buildAlarmPendingIntent(context, PendingIntent.FLAG_UPDATE_CURRENT) ?: return
+        val pi = buildAlarmPendingIntent(context, PendingIntent.FLAG_ONE_SHOT) ?: return
         try {
             am.setWindow(
                 AlarmManager.RTC,
@@ -131,8 +144,10 @@ object IndexingReminderScheduler {
                 ALARM_WINDOW_MS,
                 pi,
             )
+            saveScheduledTriggerMs(context, nextTriggerMs)
         } catch (_: SecurityException) {
             am.set(AlarmManager.RTC, nextTriggerMs, pi)
+            saveScheduledTriggerMs(context, nextTriggerMs)
         }
     }
 
@@ -157,7 +172,11 @@ object IndexingReminderScheduler {
 
         val openIntent = Intent(context, MainActivity::class.java).apply {
             putExtra(MainActivity.EXTRA_OPEN_TIMELINE, true)
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP,
+            )
         }
         val pi = PendingIntent.getActivity(
             context,
@@ -192,13 +211,25 @@ object IndexingReminderScheduler {
     }
 
     private fun cancelAlarm(context: Context, am: AlarmManager) {
+        saveScheduledTriggerMs(context, 0L)
         val existing = buildAlarmPendingIntent(context, PendingIntent.FLAG_NO_CREATE) ?: return
         am.cancel(existing)
         existing.cancel()
     }
 
-    private fun hasPendingAlarm(context: Context): Boolean =
-        buildAlarmPendingIntent(context, PendingIntent.FLAG_NO_CREATE) != null
+    private fun hasValidPendingAlarm(context: Context, nowMs: Long): Boolean {
+        if (buildAlarmPendingIntent(context, PendingIntent.FLAG_NO_CREATE) == null) return false
+        val scheduledMs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getLong(KEY_NEXT_TRIGGER_MS, 0L)
+        return scheduledMs > nowMs - ALARM_WINDOW_MS
+    }
+
+    private fun saveScheduledTriggerMs(context: Context, triggerMs: Long) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putLong(KEY_NEXT_TRIGGER_MS, triggerMs)
+            .apply()
+    }
 
     private fun buildAlarmPendingIntent(context: Context, flags: Int): PendingIntent? {
         val intent = Intent(context, IndexingReminderReceiver::class.java).apply {

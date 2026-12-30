@@ -73,6 +73,7 @@ class ScreenshotPreviewOverlay(private val context: Context) {
     private var activeOnDismissed: (() -> Unit)? = null
     private var autoDismissRunnable: Runnable? = null
     private var isDismissing = false
+    private var showGeneration = 0L
 
     fun show(
         previewBitmap: Bitmap,
@@ -111,6 +112,7 @@ class ScreenshotPreviewOverlay(private val context: Context) {
             activeBitmap = previewBitmap
             activeOnDismissed = onDismissed
             isDismissing = false
+            val currentGen = ++showGeneration
 
             // Stage 1 + Stage 2: Full-screen non-touchable animation window
             val animView = ScreenshotTransitionView(
@@ -131,7 +133,7 @@ class ScreenshotPreviewOverlay(private val context: Context) {
                     WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
                 PixelFormat.TRANSLUCENT,
             ).apply {
-                gravity = Gravity.TOP or Gravity.START
+                gravity = Gravity.TOP or Gravity.LEFT
                 x = 0
                 y = 0
                 layoutInDisplayCutoutMode =
@@ -148,12 +150,13 @@ class ScreenshotPreviewOverlay(private val context: Context) {
 
             animView.startAnimation(
                 onSettled = {
-                    if (transitionView !== animView) return@startAnimation
+                    if (showGeneration != currentGen || transitionView !== animView) return@startAnimation
                     attachInteractiveOverlay(
                         wm = wm,
                         animViewToReplace = animView,
                         previewBitmap = previewBitmap,
                         geom = geom,
+                        generation = currentGen,
                         onTapPreview = onTapPreview,
                         onTapStoreInTimeline = onTapStoreInTimeline,
                         onTapShare = onTapShare,
@@ -193,13 +196,15 @@ class ScreenshotPreviewOverlay(private val context: Context) {
         animViewToReplace: ScreenshotTransitionView,
         previewBitmap: Bitmap,
         geom: PreviewGeometry,
+        generation: Long,
         onTapPreview: () -> Unit,
         onTapStoreInTimeline: (onResult: (Boolean) -> Unit) -> Unit,
         onTapShare: () -> Unit,
     ) {
         val column = LinearLayout(context).apply {
+            layoutDirection = View.LAYOUT_DIRECTION_LTR
             orientation = LinearLayout.VERTICAL
-            gravity = Gravity.START
+            gravity = Gravity.LEFT
             clipChildren = false
             clipToPadding = false
             // Left padding equals leftMarginPx while window starts flush at x = 0 so sliding left
@@ -211,11 +216,25 @@ class ScreenshotPreviewOverlay(private val context: Context) {
             context = context,
             dragTarget = column,
             exitSlideDistancePx = (geom.leftMarginPx + max(geom.thumbWidthPx, geom.pillWidthPx) + geom.windowPadPx).toFloat(),
+            isDismissingProvider = { isDismissing || showGeneration != generation },
             onTouchOutside = { slideOutAndRemove(geom) },
-            onSwipeDismissed = { cleanupNow() },
+            onSwipeDismissStart = {
+                isDismissing = true
+                cancelAutoDismissTimer()
+            },
+            onSwipeDismissed = {
+                if (showGeneration == generation) {
+                    cleanupNow()
+                }
+            },
             onUserInteractionStart = { cancelAutoDismissTimer() },
-            onUserInteractionReset = { scheduleAutoDismiss(AUTO_DISMISS_MS, geom) },
+            onUserInteractionReset = {
+                if (!isDismissing && showGeneration == generation) {
+                    scheduleAutoDismiss(AUTO_DISMISS_MS, geom)
+                }
+            },
         )
+        container.layoutDirection = View.LAYOUT_DIRECTION_LTR
 
         // 1. Framed screenshot thumbnail matching ColorOS 17 flat matte #404040 bezel (no shadow/rim)
         val borderPx = geom.thumbBorderPx
@@ -232,6 +251,7 @@ class ScreenshotPreviewOverlay(private val context: Context) {
             isClickable = true
             isFocusable = false
             setOnClickListener {
+                if (isDismissing || showGeneration != generation) return@setOnClickListener
                 slideOutAndRemove(geom)
                 onTapPreview()
             }
@@ -267,11 +287,12 @@ class ScreenshotPreviewOverlay(private val context: Context) {
             enableMarquee = true,
         )
         storePill.setOnClickListener {
-            if (stored || storing) return@setOnClickListener
+            if (isDismissing || showGeneration != generation || stored || storing) return@setOnClickListener
             storing = true
             cancelAutoDismissTimer()
             storePill.text = "Storing…"
             onTapStoreInTimeline { ok ->
+                if (showGeneration != generation || interactiveRoot !== container) return@onTapStoreInTimeline
                 storing = false
                 if (ok) {
                     stored = true
@@ -280,10 +301,14 @@ class ScreenshotPreviewOverlay(private val context: Context) {
                         fillColor = COLOR_PILL_STORED_FILL,
                         radiusPx = geom.pillHeightPx / 2f,
                     )
-                    scheduleAutoDismiss(POST_STORE_DISMISS_MS, geom)
+                    if (!isDismissing) {
+                        scheduleAutoDismiss(POST_STORE_DISMISS_MS, geom)
+                    }
                 } else {
                     storePill.text = "Store in Timeline"
-                    scheduleAutoDismiss(AUTO_DISMISS_MS, geom)
+                    if (!isDismissing) {
+                        scheduleAutoDismiss(AUTO_DISMISS_MS, geom)
+                    }
                 }
             }
         }
@@ -302,6 +327,7 @@ class ScreenshotPreviewOverlay(private val context: Context) {
             enableMarquee = false,
         )
         sharePill.setOnClickListener {
+            if (isDismissing || showGeneration != generation) return@setOnClickListener
             slideOutAndRemove(geom)
             onTapShare()
         }
@@ -320,7 +346,7 @@ class ScreenshotPreviewOverlay(private val context: Context) {
             ),
         )
 
-        // Exact TOP|START coordinates matching Stage 2's final frame (0 px shift) and flush at x = 0.
+        // Exact TOP|LEFT coordinates matching Stage 2's final frame (0 px shift) and flush at x = 0.
         val windowTopY = (geom.thumbTopPx - geom.windowPadPx).roundToInt().coerceAtLeast(0)
 
         val interactiveParams = WindowManager.LayoutParams(
@@ -333,7 +359,7 @@ class ScreenshotPreviewOverlay(private val context: Context) {
                 WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
             PixelFormat.TRANSLUCENT,
         ).apply {
-            gravity = Gravity.TOP or Gravity.START
+            gravity = Gravity.TOP or Gravity.LEFT
             x = 0
             y = windowTopY
             layoutInDisplayCutoutMode =
@@ -433,6 +459,7 @@ class ScreenshotPreviewOverlay(private val context: Context) {
         isDismissing = true
         cancelAutoDismissTimer()
         val slideDistance = -(geom.leftMarginPx + max(geom.thumbWidthPx, geom.pillWidthPx) + geom.windowPadPx).toFloat()
+        val gen = showGeneration
         content.animate()
             .translationX(slideDistance)
             .alpha(0.35f)
@@ -440,19 +467,25 @@ class ScreenshotPreviewOverlay(private val context: Context) {
             .setInterpolator(AccelerateInterpolator(1.25f))
             .setListener(
                 object : AnimatorListenerAdapter() {
-                    override fun onAnimationEnd(animation: Animator) {
-                        cleanupNow()
+                    private var finished = false
+
+                    private fun finishOnce() {
+                        if (finished) return
+                        finished = true
+                        if (showGeneration == gen) {
+                            cleanupNow()
+                        }
                     }
 
-                    override fun onAnimationCancel(animation: Animator) {
-                        cleanupNow()
-                    }
+                    override fun onAnimationEnd(animation: Animator) = finishOnce()
+                    override fun onAnimationCancel(animation: Animator) = finishOnce()
                 },
             )
             .start()
     }
 
     private fun cleanupNow() {
+        showGeneration++
         cancelAutoDismissTimer()
         isDismissing = false
         val dismissedCallback = activeOnDismissed
@@ -854,7 +887,9 @@ private class SwipeDismissPreviewContainer(
     context: Context,
     private val dragTarget: View,
     private val exitSlideDistancePx: Float,
+    private val isDismissingProvider: () -> Boolean,
     private val onTouchOutside: () -> Unit,
+    private val onSwipeDismissStart: () -> Unit,
     private val onSwipeDismissed: () -> Unit,
     private val onUserInteractionStart: () -> Unit,
     private val onUserInteractionReset: () -> Unit,
@@ -872,6 +907,9 @@ private class SwipeDismissPreviewContainer(
     }
 
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        if (isDismissingProvider()) {
+            return true
+        }
         if (ev.actionMasked == MotionEvent.ACTION_OUTSIDE) {
             onTouchOutside()
             return true
@@ -936,6 +974,7 @@ private class SwipeDismissPreviewContainer(
 
                 val shouldDismiss = dragTarget.translationX < -exitSlideDistancePx * 0.25f || vx < -500f
                 if (shouldDismiss) {
+                    onSwipeDismissStart()
                     dragTarget.animate()
                         .translationX(-exitSlideDistancePx)
                         .alpha(0.35f)
@@ -943,8 +982,14 @@ private class SwipeDismissPreviewContainer(
                         .setInterpolator(AccelerateInterpolator(1.2f))
                         .setListener(
                             object : AnimatorListenerAdapter() {
-                                override fun onAnimationEnd(animation: Animator) = onSwipeDismissed()
-                                override fun onAnimationCancel(animation: Animator) = onSwipeDismissed()
+                                private var finished = false
+                                private fun finishOnce() {
+                                    if (finished) return
+                                    finished = true
+                                    onSwipeDismissed()
+                                }
+                                override fun onAnimationEnd(animation: Animator) = finishOnce()
+                                override fun onAnimationCancel(animation: Animator) = finishOnce()
                             },
                         )
                         .start()

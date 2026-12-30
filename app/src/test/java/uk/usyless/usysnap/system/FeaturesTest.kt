@@ -119,6 +119,76 @@ class FeaturesTest {
     }
 
     @Test
+    fun dateTimeParserHandlesIsoRangesTimezonesNextWeekWeekdayAndBareHours() {
+        val london = ZoneId.of("Europe/London")
+        val nyc = ZoneId.of("America/New_York")
+
+        // 1. ISO time range must NOT eat "-17:30" as a negative timezone offset
+        val isoRange = DateTimeHintParser.parse("2026-12-29 15:00-17:30", refMs, utc)
+        assertNotNull(isoRange)
+        assertTrue(isoRange!!.hasExplicitEndTime)
+        assertEquals(
+            LocalDateTime.of(2026, 12, 29, 15, 0),
+            Instant.ofEpochMilli(isoRange.beginTimeMs).atZone(utc).toLocalDateTime(),
+        )
+        assertEquals(
+            LocalDateTime.of(2026, 12, 29, 17, 30),
+            Instant.ofEpochMilli(isoRange.endTimeMs).atZone(utc).toLocalDateTime(),
+        )
+        assertEquals(
+            "Tue, Dec 29 · 15:00–17:30",
+            DateTimeHintParser.formatDisplayHint("2026-12-29 15:00-17:30", referenceEpochMs = refMs, nowMs = refMs, zoneId = utc),
+        )
+
+        // 2. ISO explicit UTC 'Z' and offset '-05:00' convert to target zone instead of discarding offset
+        val isoUtc = DateTimeHintParser.parse("2026-12-29T15:00:00Z", refMs, nyc)
+        assertNotNull(isoUtc)
+        assertEquals(
+            LocalDateTime.of(2026, 12, 29, 10, 0),
+            Instant.ofEpochMilli(isoUtc!!.beginTimeMs).atZone(nyc).toLocalDateTime(),
+        )
+        val isoOffset = DateTimeHintParser.parse("2026-12-29T10:00:00-05:00", refMs, london)
+        assertNotNull(isoOffset)
+        assertEquals(
+            LocalDateTime.of(2026, 12, 29, 15, 0),
+            Instant.ofEpochMilli(isoOffset!!.beginTimeMs).atZone(london).toLocalDateTime(),
+        )
+
+        // 3. "next week Monday" from Fri Dec 25 -> Mon Dec 28 (NOT Fri Jan 1)
+        val nextWeekMon = DateTimeHintParser.parse("next week Monday at 10am", refMs, utc)
+        assertNotNull(nextWeekMon)
+        assertEquals(
+            LocalDateTime.of(2026, 12, 28, 10, 0),
+            Instant.ofEpochMilli(nextWeekMon!!.beginTimeMs).atZone(utc).toLocalDateTime(),
+        )
+
+        // 4. Bare hour expressions ("tonight at 8", "tomorrow at 3")
+        val tonight8 = DateTimeHintParser.parse("tonight at 8", refMs, utc)
+        assertNotNull(tonight8)
+        assertEquals(
+            LocalDateTime.of(2026, 12, 25, 20, 0),
+            Instant.ofEpochMilli(tonight8!!.beginTimeMs).atZone(utc).toLocalDateTime(),
+        )
+        val tomorrow3 = DateTimeHintParser.parse("tomorrow at 3", refMs, utc)
+        assertNotNull(tomorrow3)
+        assertEquals(
+            LocalDateTime.of(2026, 12, 26, 15, 0),
+            Instant.ofEpochMilli(tomorrow3!!.beginTimeMs).atZone(utc).toLocalDateTime(),
+        )
+    }
+
+    @Test
+    fun reminderSchedulerDetectsConfiguredModels() {
+        assertFalse(IndexingReminderScheduler.hasConfiguredModel(AppSettings()))
+        val tmp = File.createTempFile("usysnap-model-check-", ".litertlm")
+        try {
+            assertTrue(IndexingReminderScheduler.hasConfiguredModel(AppSettings(gemmaModelPath = tmp.absolutePath)))
+        } finally {
+            tmp.delete()
+        }
+    }
+
+    @Test
     fun reminderHourGateDefaultNoonToMidnightWorks() {
         // Default: 12:00 to 00:00 allows hours 12..23 and blocks 0..11
         for (h in 0..11) {

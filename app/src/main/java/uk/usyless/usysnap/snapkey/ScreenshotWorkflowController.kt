@@ -174,6 +174,7 @@ class ScreenshotWorkflowController(
 
         val destinationMutex = Mutex()
         val storeRequested = AtomicBoolean(false)
+        val overlayDismissed = AtomicBoolean(false)
         var committed = false
         var storedTimelineItem: TimelineItem? = null
         var savedSystemUri: Uri? = null
@@ -257,10 +258,26 @@ class ScreenshotWorkflowController(
                     storeRequested.set(true)
                     scope.launch {
                         val ok = destinationMutex.withLock {
-                            storeInTimelineLocked()
-                        }
-                        if (!ok) {
-                            storeRequested.set(false)
+                            val stored = storeInTimelineLocked()
+                            if (!stored) {
+                                storeRequested.set(false)
+                                // If the overlay already dismissed while storing failed, fall back
+                                // to saving to Gallery so the screenshot is never silently lost.
+                                if (overlayDismissed.get() && !committed && savedSystemUri == null) {
+                                    committed = true
+                                    val encoded = encodedDeferred.await()
+                                    val saved = encoded?.let { savePngBytesToScreenshots(it) }
+                                    if (saved != null) {
+                                        savedSystemUri = saved.uri
+                                        statusCallback?.invoke("Timeline store failed; saved to Gallery")
+                                        showToast("Saved screenshot to Gallery")
+                                    } else {
+                                        statusCallback?.invoke("Failed to save PNG screenshot")
+                                        showToast("Failed to save screenshot")
+                                    }
+                                }
+                            }
+                            stored
                         }
                         mainHandler.post { onResult(ok) }
                     }
@@ -272,6 +289,7 @@ class ScreenshotWorkflowController(
                     }
                 },
                 onDismissed = {
+                    overlayDismissed.set(true)
                     scope.launch {
                         if (storeRequested.get()) return@launch
                         destinationMutex.withLock {

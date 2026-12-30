@@ -50,23 +50,33 @@ class TimelineRepository(
     val savedChats: StateFlow<List<SavedChat>> = _savedChats.asStateFlow()
 
     val recordingsDir: File
-        get() = File(context.filesDir, "recordings").apply { mkdirs() }
+        get() = File(context.filesDir, "recordings")
 
     val photosDir: File
-        get() = File(context.filesDir, "photos").apply { mkdirs() }
+        get() = File(context.filesDir, "photos")
 
     val thumbsDir: File
-        get() = File(context.filesDir, "thumbs").apply { mkdirs() }
+        get() = File(context.filesDir, "thumbs")
+
+    private fun ensureRecordingsDir(): File = recordingsDir.apply { if (!exists()) mkdirs() }
+    private fun ensurePhotosDir(): File = photosDir.apply { if (!exists()) mkdirs() }
+    private fun ensureThumbsDir(): File = thumbsDir.apply { if (!exists()) mkdirs() }
 
     suspend fun load(
         recoverInterrupted: Boolean = false,
         pruneDeletedMedia: Boolean = true,
+        pruneExpiredSuggestions: Boolean = true,
     ) = withContext(Dispatchers.IO) {
         mutex.withLock {
+            ensureRecordingsDir()
+            ensurePhotosDir()
+            ensureThumbsDir()
             if (recoverInterrupted) {
                 database.recoverInterruptedProcessing()
             }
-            database.pruneExpiredSuggestions()
+            if (pruneExpiredSuggestions) {
+                database.pruneExpiredSuggestions()
+            }
             val loaded = database.getAllItems()
             if (!pruneDeletedMedia) {
                 _items.value = loaded
@@ -207,7 +217,7 @@ class TimelineRepository(
         return missingIds
     }
 
-    fun createRecordingFile(fileName: String): File = File(recordingsDir, fileName)
+    fun createRecordingFile(fileName: String): File = File(ensureRecordingsDir(), fileName)
 
     fun audioFileFor(item: TimelineItem): File? {
         val name = item.audioFileName ?: return null
@@ -224,6 +234,20 @@ class TimelineRepository(
         val name = item.thumbFileName ?: return null
         val file = File(thumbsDir, name)
         return if (file.exists()) file else null
+    }
+
+    /**
+     * Pure in-memory path builders (zero disk `exists()` / `mkdirs()` I/O) safe to call from
+     * Compose UI recomposition. Consumers ([ThumbnailLoader]) verify file existence on `Dispatchers.IO`.
+     */
+    fun localImageFilePathFor(item: TimelineItem): File? {
+        val name = item.localImageFileName?.takeIf { it.isNotBlank() } ?: return null
+        return File(photosDir, name)
+    }
+
+    fun thumbFilePathFor(item: TimelineItem): File? {
+        val name = item.thumbFileName?.takeIf { it.isNotBlank() } ?: return null
+        return File(thumbsDir, name)
     }
 
     fun shareUriFor(item: TimelineItem): Uri? {
@@ -296,7 +320,7 @@ class TimelineRepository(
             var thumbName: String? = null
             if (thumbnailBytes != null && thumbnailBytes.isNotEmpty()) {
                 val fileName = "thumb_${id.take(12)}.webp"
-                val outFile = File(thumbsDir, fileName)
+                val outFile = File(ensureThumbsDir(), fileName)
                 try {
                     outFile.writeBytes(thumbnailBytes)
                     thumbName = fileName
@@ -339,7 +363,7 @@ class TimelineRepository(
         if (pngBytes.isEmpty()) return@withContext null
         val id = UUID.randomUUID().toString()
         val shotFileName = "shot_${id.take(12)}.png"
-        val shotFile = File(photosDir, shotFileName)
+        val shotFile = File(ensurePhotosDir(), shotFileName)
         val writtenOk = runCatching {
             shotFile.writeBytes(pngBytes)
             shotFile.exists() && shotFile.length() > 0L
@@ -352,7 +376,7 @@ class TimelineRepository(
         var thumbName: String? = null
         if (thumbnailBytes != null && thumbnailBytes.isNotEmpty()) {
             val fileName = "thumb_${id.take(12)}.webp"
-            val outFile = File(thumbsDir, fileName)
+            val outFile = File(ensureThumbsDir(), fileName)
             try {
                 outFile.writeBytes(thumbnailBytes)
                 thumbName = fileName
@@ -404,7 +428,7 @@ class TimelineRepository(
                 else -> "jpg"
             }
             val photoFileName = "photo_${id.take(12)}.$ext"
-            val outFile = File(photosDir, photoFileName)
+            val outFile = File(ensurePhotosDir(), photoFileName)
 
             val copiedOk = runCatching {
                 context.contentResolver.openInputStream(uri)?.use { input ->
@@ -445,7 +469,7 @@ class TimelineRepository(
                     }
                     if (bytes.isNotEmpty()) {
                         val tName = "thumb_${id.take(12)}.webp"
-                        File(thumbsDir, tName).writeBytes(bytes)
+                        File(ensureThumbsDir(), tName).writeBytes(bytes)
                         thumbName = tName
                     }
                 } finally {

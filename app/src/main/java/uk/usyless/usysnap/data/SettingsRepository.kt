@@ -2,9 +2,11 @@ package uk.usyless.usysnap.data
 
 import android.content.Context
 import androidx.datastore.core.DataStore
+import androidx.datastore.core.handlers.ReplaceFileCorruptionHandler
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
@@ -13,8 +15,12 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import uk.usyless.usysnap.ai.ModelStorageManager
+import java.io.File
 
-private val Context.settingsDataStore: DataStore<Preferences> by preferencesDataStore(name = "usysnap_settings")
+private val Context.settingsDataStore: DataStore<Preferences> by preferencesDataStore(
+    name = "usysnap_settings",
+    corruptionHandler = ReplaceFileCorruptionHandler { emptyPreferences() },
+)
 
 class SettingsRepository(private val context: Context) {
 
@@ -298,25 +304,37 @@ class SettingsRepository(private val context: Context) {
             prefs[Keys.INDEXING_REMINDER_INTERVAL_HOURS] = restored.indexingReminderIntervalHours.coerceIn(1, 24)
             prefs[Keys.INDEXING_REMINDER_START_HOUR] = restored.indexingReminderStartHour.coerceIn(0, 23)
             prefs[Keys.INDEXING_REMINDER_END_HOUR] = restored.indexingReminderEndHour.coerceIn(0, 23)
-            // Keep existing local model paths if present, or restore if the exported paths exist on disk
-            if (!restored.gemmaModelPath.isNullOrBlank() && java.io.File(restored.gemmaModelPath).exists()) {
-                if (prefs[Keys.GEMMA_MODEL_PATH] != restored.gemmaModelPath ||
+            // Keep existing local model paths if present, or restore only verified `.litertlm` files
+            // located strictly inside UsySnap's private `files/models/` directory.
+            val modelsDirCanonical = runCatching { File(context.filesDir, "models").canonicalFile }.getOrNull()
+            fun isVerifiedManagedModelPath(path: String?): Boolean {
+                if (path.isNullOrBlank() || modelsDirCanonical == null) return false
+                val file = File(path)
+                if (!file.isFile || !file.name.endsWith(".litertlm", ignoreCase = true)) return false
+                val canonicalParent = runCatching { file.canonicalFile.parentFile }.getOrNull() ?: return false
+                return canonicalParent == modelsDirCanonical
+            }
+
+            if (isVerifiedManagedModelPath(restored.gemmaModelPath)) {
+                val safePath = restored.gemmaModelPath!!
+                if (prefs[Keys.GEMMA_MODEL_PATH] != safePath ||
                     prefs[Keys.GEMMA_MODEL_SIGNATURE] != restored.gemmaModelSignature.orEmpty()
                 ) {
                     prefs.remove(Keys.GEMMA_MODEL_INFO_JSON)
                 }
-                prefs[Keys.GEMMA_MODEL_PATH] = restored.gemmaModelPath
-                prefs[Keys.GEMMA_MODEL_NAME] = restored.gemmaModelName ?: restored.gemmaModelPath.substringAfterLast('/')
+                prefs[Keys.GEMMA_MODEL_PATH] = safePath
+                prefs[Keys.GEMMA_MODEL_NAME] = restored.gemmaModelName ?: safePath.substringAfterLast('/')
                 prefs[Keys.GEMMA_MODEL_SIGNATURE] = restored.gemmaModelSignature.orEmpty()
             }
-            if (!restored.embeddingModelPath.isNullOrBlank() && java.io.File(restored.embeddingModelPath).exists()) {
-                if (prefs[Keys.EMBEDDING_MODEL_PATH] != restored.embeddingModelPath ||
+            if (isVerifiedManagedModelPath(restored.embeddingModelPath)) {
+                val safePath = restored.embeddingModelPath!!
+                if (prefs[Keys.EMBEDDING_MODEL_PATH] != safePath ||
                     prefs[Keys.EMBEDDING_MODEL_SIGNATURE] != restored.embeddingModelSignature.orEmpty()
                 ) {
                     prefs.remove(Keys.EMBEDDING_MODEL_INFO_JSON)
                 }
-                prefs[Keys.EMBEDDING_MODEL_PATH] = restored.embeddingModelPath
-                prefs[Keys.EMBEDDING_MODEL_NAME] = restored.embeddingModelName ?: restored.embeddingModelPath.substringAfterLast('/')
+                prefs[Keys.EMBEDDING_MODEL_PATH] = safePath
+                prefs[Keys.EMBEDDING_MODEL_NAME] = restored.embeddingModelName ?: safePath.substringAfterLast('/')
                 prefs[Keys.EMBEDDING_MODEL_SIGNATURE] = restored.embeddingModelSignature.orEmpty()
             }
         }

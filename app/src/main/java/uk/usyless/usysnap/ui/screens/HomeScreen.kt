@@ -753,11 +753,18 @@ private fun DoublePressFlashlightCard(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            FilledTonalIconButton(onClick = {}) {
-                Icon(
-                    painter = painterResource(R.drawable.ic_flashlight),
-                    contentDescription = null,
-                )
+            Surface(
+                shape = CircleShape,
+                color = MaterialTheme.colorScheme.secondaryContainer,
+                contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                modifier = Modifier.size(40.dp),
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_flashlight),
+                        contentDescription = null,
+                    )
+                }
             }
             Column(modifier = Modifier.weight(1f)) {
                 Text(

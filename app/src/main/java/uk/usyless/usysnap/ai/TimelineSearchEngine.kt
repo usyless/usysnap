@@ -206,7 +206,7 @@ class TimelineSearchEngine(
                 usedSemantic = true
                 for (chunk in storedChunks) {
                     val sim = EmbeddingRunner.cosineSimilarity(queryVector, chunk.embedding)
-                    if (sim.isNaN()) continue
+                    if (!sim.isFinite()) continue
                     val prev = semanticScores[chunk.itemId]
                     if (prev == null || sim > prev) {
                         semanticScores[chunk.itemId] = sim
@@ -220,8 +220,10 @@ class TimelineSearchEngine(
 
         // 3. Fuse semantic + lexical + temporal relevance
         val scoredHits = allItems.mapNotNull { item ->
-            val sem = (semanticScores[item.id] ?: 0f).coerceAtLeast(0f)
-            val lex = (lexicalScores[item.id] ?: 0f).coerceAtLeast(0f)
+            val rawSem = semanticScores[item.id] ?: 0f
+            val sem = if (rawSem.isFinite()) rawSem.coerceAtLeast(0f) else 0f
+            val rawLex = lexicalScores[item.id] ?: 0f
+            val lex = if (rawLex.isFinite()) rawLex.coerceAtLeast(0f) else 0f
             val baseRelevance = if (usedSemantic) {
                 (sem * 0.72f) + (lex * 0.28f)
             } else {
@@ -244,7 +246,7 @@ class TimelineSearchEngine(
                 else -> 0.15f
             }
 
-            if (effectiveBase < minThreshold) {
+            if (!effectiveBase.isFinite() || effectiveBase < minThreshold) {
                 null
             } else {
                 val timeWeight = TemporalQueryAnalyzer.computeTemporalWeight(
@@ -253,11 +255,16 @@ class TimelineSearchEngine(
                     hint = temporalHint,
                     hasDateOrTimeSignals = item.signals.datesOrTimes.isNotEmpty(),
                 )
-                ScoredTimelineHit(
-                    item = item,
-                    score = effectiveBase * timeWeight,
-                    bestSnippet = bestSnippets[item.id] ?: item.summary ?: item.contentText?.take(220),
-                )
+                val finalScore = effectiveBase * timeWeight
+                if (!finalScore.isFinite()) {
+                    null
+                } else {
+                    ScoredTimelineHit(
+                        item = item,
+                        score = finalScore,
+                        bestSnippet = bestSnippets[item.id] ?: item.summary ?: item.contentText?.take(220),
+                    )
+                }
             }
         }.sortedByDescending { it.score }
 
@@ -314,20 +321,30 @@ class TimelineSearchEngine(
 
             var nextNum = (citationIndexToItem.keys.maxOrNull() ?: 0) + 1
             val newlyAddedMap = LinkedHashMap<Int, String>()
-            val newEntriesBlock = newHits.joinToString("\n\n") { hit ->
+            val newEntriesBuilder = StringBuilder()
+            for (hit in newHits) {
+                val entry = formatCaptureEntry(nextNum, hit.item, hit.bestSnippet, maxBodyChars = 420)
+                if (newEntriesBuilder.isNotEmpty() &&
+                    newEntriesBuilder.length + entry.length + 2 > MAX_FOLLOWUP_ENTRIES_CHARS
+                ) {
+                    break
+                }
                 val num = nextNum++
                 citationIndexToItem[num] = hit.item
                 newlyAddedMap[num] = hit.item.id
-                formatCaptureEntry(num, hit.item, hit.bestSnippet)
+                if (newEntriesBuilder.isNotEmpty()) newEntriesBuilder.append("\n\n")
+                newEntriesBuilder.append(entry)
             }
+            val newEntriesBlock = newEntriesBuilder.toString()
             if (newlyAddedMap.isNotEmpty()) {
                 modelManager.registerWarmChatItems(effectiveSessionId, newlyAddedMap)
             }
 
+            val boundedQuery = query.take(MAX_CHAT_QUERY_CHARS)
             llmPrompt = buildString {
                 append("Now: ").append(nowLabel).append('.')
                 temporalHint.label?.let { append(" Time focus: ").append(it).append('.') }
-                append("\nFollow-up question: \"").append(query).append("\"\n")
+                append("\nFollow-up question: \"").append(boundedQuery).append("\"\n")
                 if (newEntriesBlock.isNotBlank()) {
                     append("\nAdditional matching entries:\n").append(newEntriesBlock).append('\n')
                 }
@@ -368,20 +385,33 @@ class TimelineSearchEngine(
                 )
             }
 
-            val contextBlock = contextHits.mapIndexed { idx, hit ->
+            val historyBlock = buildBoundedHistoryBlock(
+                priorTurns = priorTurns,
+                maxTurns = 4,
+                maxUserChars = 200,
+                maxAssistantChars = 320,
+                maxTotalChars = MAX_CHAT_HISTORY_CHARS,
+            )
+
+            val contextBudgetChars = (MAX_CHAT_TOTAL_CONTEXT_CHARS - historyBlock.length)
+                .coerceAtLeast(1_600)
+            val perEntryBodyCap = if (contextHits.size >= 6) 380 else 500
+            val contextBuilder = StringBuilder()
+            contextHits.forEachIndexed { idx, hit ->
                 val num = idx + 1
-                citationIndexToItem[num] = hit.item
-                formatCaptureEntry(num, hit.item, hit.bestSnippet)
-            }.joinToString("\n\n")
-
-            val historyBlock = if (priorTurns.isNotEmpty()) {
-                priorTurns.takeLast(4).joinToString("\n") { turn ->
-                    "User: ${turn.userQuery.take(220)}\nAssistant: ${turn.answer.take(360)}"
+                val entry = formatCaptureEntry(num, hit.item, hit.bestSnippet, maxBodyChars = perEntryBodyCap)
+                if (contextBuilder.isNotEmpty() &&
+                    contextBuilder.length + entry.length + 2 > contextBudgetChars
+                ) {
+                    return@forEachIndexed
                 }
-            } else {
-                ""
+                citationIndexToItem[num] = hit.item
+                if (contextBuilder.isNotEmpty()) contextBuilder.append("\n\n")
+                contextBuilder.append(entry)
             }
+            val contextBlock = contextBuilder.toString()
 
+            val boundedQuery = query.take(MAX_CHAT_QUERY_CHARS)
             llmPrompt = buildString {
                 append("Now: ").append(nowLabel).append('.')
                 temporalHint.label?.let { append(" Time focus: ").append(it).append('.') }
@@ -389,7 +419,7 @@ class TimelineSearchEngine(
                     append("\n\nPrevious conversation:\n").append(historyBlock)
                 }
                 append("\n\nRelevant entries:\n").append(contextBlock)
-                append("\n\nQuestion: \"").append(query).append("\"\n")
+                append("\n\nQuestion: \"").append(boundedQuery).append("\"\n")
                 append("Answer directly using ONLY the entries and conversation above, paying attention to capture timestamps. If not present, say so. Never suggest external apps.\n")
                 append("Compact JSON only:\n")
                 append(JSON_SCHEMA_HINT)
@@ -525,16 +555,21 @@ class TimelineSearchEngine(
         val effectiveSessionId = chatSessionId ?: UUID.randomUUID().toString()
         val canUseWarmKvFollowUp = isFollowUp && modelManager.hasWarmChatSession(effectiveSessionId)
 
+        val boundedQuery = query.take(MAX_STANDALONE_QUERY_CHARS)
         val llmPrompt = if (canUseWarmKvFollowUp || priorTurns.isEmpty()) {
-            query
+            boundedQuery
         } else {
-            buildString {
-                append("Previous conversation:\n")
-                priorTurns.takeLast(6).forEach { turn ->
-                    append("User: ").append(turn.userQuery.take(300)).append('\n')
-                    append("Assistant: ").append(turn.answer.take(500)).append('\n')
-                }
-                append("\nUser: ").append(query)
+            val historyBlock = buildBoundedHistoryBlock(
+                priorTurns = priorTurns,
+                maxTurns = 6,
+                maxUserChars = 280,
+                maxAssistantChars = 480,
+                maxTotalChars = MAX_STANDALONE_HISTORY_CHARS,
+            )
+            if (historyBlock.isBlank()) {
+                boundedQuery
+            } else {
+                "Previous conversation:\n$historyBlock\n\nUser: $boundedQuery"
             }
         }
 
@@ -602,7 +637,12 @@ class TimelineSearchEngine(
         )
     }
 
-    private fun formatCaptureEntry(num: Int, item: TimelineItem, fallbackSnippet: String?): String {
+    private fun formatCaptureEntry(
+        num: Int,
+        item: TimelineItem,
+        fallbackSnippet: String?,
+        maxBodyChars: Int = 500,
+    ): String {
         val stamp = FULL_TIME_FORMAT.format(
             Instant.ofEpochMilli(item.createdAtEpochMs).atZone(ZoneId.systemDefault()),
         )
@@ -612,16 +652,43 @@ class TimelineSearchEngine(
             uk.usyless.usysnap.data.TimelineItemType.PHOTO -> "Photo"
             uk.usyless.usysnap.data.TimelineItemType.TEXT_NOTE -> "Note"
         }
-        val body = (item.contentText ?: fallbackSnippet).orEmpty().take(650)
+        val body = (item.contentText ?: fallbackSnippet).orEmpty().take(maxBodyChars)
         return buildString {
-            append("[$num] $kindTag ($stamp): ${item.title}")
-            if (!item.summary.isNullOrBlank()) append("\nSummary: ${item.summary}")
+            append("[$num] $kindTag ($stamp): ${item.title.take(80)}")
+            if (!item.summary.isNullOrBlank()) append("\nSummary: ${item.summary.take(160)}")
             if (body.isNotBlank()) append("\nContent: $body")
         }
     }
 
+    private fun buildBoundedHistoryBlock(
+        priorTurns: List<ChatTurnContextWire>,
+        maxTurns: Int,
+        maxUserChars: Int,
+        maxAssistantChars: Int,
+        maxTotalChars: Int,
+    ): String {
+        if (priorTurns.isEmpty()) return ""
+        val selected = ArrayList<String>()
+        var usedChars = 0
+        for (turn in priorTurns.takeLast(maxTurns).asReversed()) {
+            val formatted = "User: ${turn.userQuery.take(maxUserChars)}\nAssistant: ${turn.answer.take(maxAssistantChars)}"
+            if (selected.isNotEmpty() && usedChars + formatted.length + 1 > maxTotalChars) {
+                break
+            }
+            selected.add(formatted)
+            usedChars += formatted.length + 1
+        }
+        return selected.asReversed().joinToString("\n")
+    }
+
     companion object {
         private const val TAG = "TimelineSearchEngine"
+        private const val MAX_CHAT_TOTAL_CONTEXT_CHARS = 4_800
+        private const val MAX_CHAT_HISTORY_CHARS = 1_400
+        private const val MAX_FOLLOWUP_ENTRIES_CHARS = 1_800
+        private const val MAX_CHAT_QUERY_CHARS = 1_200
+        private const val MAX_STANDALONE_HISTORY_CHARS = 3_200
+        private const val MAX_STANDALONE_QUERY_CHARS = 2_000
         private const val CHAT_SYSTEM_INSTRUCTION =
             "You are UsySnap Mind Space, a private offline assistant. Output compact valid JSON only with integer entry numbers in cited."
         private const val STANDALONE_SYSTEM_INSTRUCTION =

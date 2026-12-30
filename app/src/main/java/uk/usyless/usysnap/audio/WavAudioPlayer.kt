@@ -24,6 +24,7 @@ import java.io.File
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.atomic.AtomicBoolean
 
 data class PlaybackState(
     val noteId: String? = null,
@@ -49,6 +50,9 @@ class WavAudioPlayer {
 
     private var playJob: Job? = null
 
+    @Volatile
+    private var activeTrack: AudioTrack? = null
+
     suspend fun togglePlay(noteId: String, file: File) {
         val current = _state.value
         if (current.noteId == noteId && current.isPlaying) {
@@ -63,9 +67,20 @@ class WavAudioPlayer {
     }
 
     suspend fun stop() = mutex.withLock {
+        interruptActiveTrack()
         playJob?.cancelAndJoin()
         playJob = null
         _state.value = PlaybackState()
+    }
+
+    private fun interruptActiveTrack() {
+        activeTrack?.let { track ->
+            try {
+                track.pause()
+                track.flush()
+                track.stop()
+            } catch (_: Exception) {}
+        }
     }
 
     /**
@@ -78,6 +93,7 @@ class WavAudioPlayer {
 
     private suspend fun playFrom(noteId: String, file: File, startFraction: Float) {
         mutex.withLock {
+            interruptActiveTrack()
             playJob?.cancelAndJoin()
             playJob = null
 
@@ -165,8 +181,8 @@ class WavAudioPlayer {
                 mp.seekTo(seekMs)
             }
 
-            var finished = false
-            mp.setOnCompletionListener { finished = true }
+            val finished = AtomicBoolean(false)
+            mp.setOnCompletionListener { finished.set(true) }
 
             _state.value = PlaybackState(
                 noteId = noteId,
@@ -176,7 +192,7 @@ class WavAudioPlayer {
             )
             mp.start()
 
-            while (currentCoroutineContext().isActive && !finished) {
+            while (currentCoroutineContext().isActive && !finished.get()) {
                 val pos = try { mp.currentPosition.toLong() } catch (_: Exception) { break }
                 _state.value = PlaybackState(
                     noteId = noteId,
@@ -235,6 +251,7 @@ class WavAudioPlayer {
                 return
             }
 
+            activeTrack = track
             track.play()
 
             var completedNaturally = false
@@ -315,6 +332,9 @@ class WavAudioPlayer {
                 Log.e(TAG, "Playback error for ${file.name}", e)
             }
         } finally {
+            if (activeTrack === track) {
+                activeTrack = null
+            }
             try { track?.release() } catch (_: Exception) {}
             if (_state.value.noteId == noteId) {
                 _state.value = PlaybackState()

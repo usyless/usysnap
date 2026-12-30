@@ -196,25 +196,25 @@ class SnapRecordingOverlay(private val context: Context) {
 
         when (dockEdge) {
             DockEdge.LEFT -> {
-                gravity = Gravity.TOP or Gravity.START
+                gravity = Gravity.TOP or Gravity.LEFT
                 x = 0
                 val centerY = (screenH * SNAP_KEY_CENTER_SCREEN_FRACTION).roundToInt() + offsetPx
                 y = (centerY - pillHeightPx / 2).coerceIn(0, (screenH - pillHeightPx).coerceAtLeast(0))
             }
             DockEdge.RIGHT -> {
-                gravity = Gravity.BOTTOM or Gravity.END
+                gravity = Gravity.BOTTOM or Gravity.RIGHT
                 x = 0
                 val centerFromBottom = (screenH * SNAP_KEY_CENTER_SCREEN_FRACTION).roundToInt() + offsetPx
                 y = (centerFromBottom - pillHeightPx / 2).coerceIn(0, (screenH - pillHeightPx).coerceAtLeast(0))
             }
             DockEdge.BOTTOM -> {
-                gravity = Gravity.BOTTOM or Gravity.START
+                gravity = Gravity.BOTTOM or Gravity.LEFT
                 val centerX = (screenW * SNAP_KEY_CENTER_SCREEN_FRACTION).roundToInt() + offsetPx
                 x = (centerX - pillWidthPx / 2).coerceIn(0, (screenW - pillWidthPx).coerceAtLeast(0))
                 y = 0
             }
             DockEdge.TOP -> {
-                gravity = Gravity.TOP or Gravity.END
+                gravity = Gravity.TOP or Gravity.RIGHT
                 val centerFromRight = (screenW * SNAP_KEY_CENTER_SCREEN_FRACTION).roundToInt() + offsetPx
                 x = (centerFromRight - pillWidthPx / 2).coerceIn(0, (screenW - pillWidthPx).coerceAtLeast(0))
                 y = 0

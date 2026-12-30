@@ -64,6 +64,8 @@ class AiWorkerService : Service() {
     private lateinit var indexer: TimelineIndexer
     private lateinit var searchEngine: TimelineSearchEngine
 
+    private val foregroundLock = Any()
+
     @Volatile
     private var activeReplyTo: Messenger? = null
 
@@ -71,10 +73,17 @@ class AiWorkerService : Service() {
     private var isInForeground: Boolean = false
 
     @Volatile
+    private var indexingStartPending: Boolean = false
+
+    @Volatile
+    private var suppressTimelineUpdateNotification: Boolean = false
+
+    @Volatile
     private var shutdownRequested: Boolean = false
 
     private var instanceGeneration: Long = 0L
 
+    private var foregroundStartWatchdogJob: Job? = null
     private var activeSearchJob: Job? = null
     @Volatile
     private var activeSearchRequestId: String? = null
@@ -133,10 +142,19 @@ class AiWorkerService : Service() {
                 }
 
                 AiWorkerProtocol.MSG_SYNC_STATE -> {
+                    val stateToSend = if (indexingStartPending && !indexer.state.value.isRunning) {
+                        IndexingState(
+                            isRunning = true,
+                            phase = IndexingPhase.EXTRACTING_GEMMA,
+                            currentDetail = "Preparing timeline for indexing…",
+                        )
+                    } else {
+                        indexer.state.value
+                    }
                     sendToMessenger(
                         target = reply ?: activeReplyTo,
                         what = AiWorkerProtocol.MSG_INDEX_STATE,
-                        payloadJson = json.encodeToString(IndexingStatePayload.from(indexer.state.value)),
+                        payloadJson = json.encodeToString(IndexingStatePayload.from(stateToSend)),
                     )
                     sendToMessenger(
                         target = reply ?: activeReplyTo,
@@ -163,10 +181,16 @@ class AiWorkerService : Service() {
         searchEngine = TimelineSearchEngine(repository, modelManager)
 
         indexObserverJob = serviceScope.launch {
+            var isFirstEmission = true
             indexer.state.collect { state ->
+                if (isFirstEmission && !state.isRunning && state.phase == IndexingPhase.IDLE) {
+                    isFirstEmission = false
+                    return@collect
+                }
+                isFirstEmission = false
                 if (state.isRunning) {
                     promoteOrUpdateForeground(state)
-                } else {
+                } else if (!indexingStartPending) {
                     demoteFromForeground()
                 }
                 sendToClient(
@@ -190,7 +214,7 @@ class AiWorkerService : Service() {
         itemsObserverJob = serviceScope.launch {
             var initialized = false
             repository.items.collect {
-                if (initialized) {
+                if (initialized && !suppressTimelineUpdateNotification) {
                     sendToClient(what = AiWorkerProtocol.MSG_TIMELINE_UPDATED, payloadJson = null)
                 }
                 initialized = true
@@ -205,6 +229,7 @@ class AiWorkerService : Service() {
                 val initial = if (current.isRunning) {
                     current
                 } else {
+                    indexingStartPending = true
                     IndexingState(
                         isRunning = true,
                         phase = IndexingPhase.EXTRACTING_GEMMA,
@@ -212,10 +237,27 @@ class AiWorkerService : Service() {
                     )
                 }
                 promoteOrUpdateForeground(initial)
+                if (!current.isRunning) {
+                    foregroundStartWatchdogJob?.cancel()
+                    foregroundStartWatchdogJob = serviceScope.launch {
+                        kotlinx.coroutines.delay(START_FOREGROUND_WATCHDOG_MS)
+                        if (indexingStartPending && !indexer.state.value.isRunning) {
+                            Log.w(TAG, "Foreground indexing start timed out before MSG_START_INDEXING arrived")
+                            indexingStartPending = false
+                            demoteFromForeground()
+                            if (activeReplyTo == null && activeSearchJob?.isActive != true) {
+                                handleShutdown()
+                            }
+                        }
+                    }
+                }
             }
 
             ACTION_CANCEL_INDEXING -> {
                 Log.i(TAG, "User cancelled indexing from notification")
+                foregroundStartWatchdogJob?.cancel()
+                foregroundStartWatchdogJob = null
+                indexingStartPending = false
                 if (indexer.state.value.isRunning) {
                     // Keep foreground notification visible showing "Cancelling indexing…"
                     // until the active model finishes stopping and emits CANCELLED.
@@ -244,6 +286,9 @@ class AiWorkerService : Service() {
     }
 
     private fun handleStartIndexing(payloadJson: String) {
+        foregroundStartWatchdogJob?.cancel()
+        foregroundStartWatchdogJob = null
+        indexingStartPending = true
         serviceScope.launch {
             try {
                 val req = json.decodeFromString<StartIndexingPayload>(payloadJson)
@@ -260,8 +305,13 @@ class AiWorkerService : Service() {
                     settings = req.settings.toAppSettings(),
                     forceSuggestionsRefresh = req.forceSuggestionsRefresh,
                 )
+                indexingStartPending = false
+                if (!indexer.state.value.isRunning) {
+                    demoteFromForeground()
+                }
             } catch (t: Throwable) {
                 Log.e(TAG, "Failed starting indexing in :ai", t)
+                indexingStartPending = false
                 demoteFromForeground()
                 sendToClient(
                     what = AiWorkerProtocol.MSG_WORKER_ERROR,
@@ -278,7 +328,15 @@ class AiWorkerService : Service() {
             try {
                 val req = json.decodeFromString<RunSearchPayload>(payloadJson)
                 if (req.modePreference != SearchModePreference.STANDALONE_CHAT) {
-                    repository.load(pruneDeletedMedia = false)
+                    suppressTimelineUpdateNotification = true
+                    try {
+                        repository.load(
+                            pruneDeletedMedia = false,
+                            pruneExpiredSuggestions = false,
+                        )
+                    } finally {
+                        suppressTimelineUpdateNotification = false
+                    }
                 }
                 val result = searchEngine.search(
                     rawQuery = req.query,
@@ -490,42 +548,46 @@ class AiWorkerService : Service() {
     }
 
     private fun promoteOrUpdateForeground(state: IndexingState) {
-        ensureIndexingChannel(this)
-        val notification = buildIndexingNotification(state)
-        if (!isInForeground) {
-            try {
-                startForeground(
-                    NOTIFICATION_ID_INDEXING,
-                    notification,
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE,
-                )
-                isInForeground = true
-            } catch (e: Throwable) {
-                Log.w(TAG, "Could not promote :ai to foreground service", e)
+        synchronized(foregroundLock) {
+            ensureIndexingChannel(this)
+            val notification = buildIndexingNotification(state)
+            if (!isInForeground) {
+                try {
+                    startForeground(
+                        NOTIFICATION_ID_INDEXING,
+                        notification,
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE,
+                    )
+                    isInForeground = true
+                } catch (e: Throwable) {
+                    Log.w(TAG, "Could not promote :ai to foreground service", e)
+                }
+            } else {
+                try {
+                    getSystemService(NotificationManager::class.java)
+                        ?.notify(NOTIFICATION_ID_INDEXING, notification)
+                } catch (_: Throwable) {}
             }
-        } else {
-            try {
-                getSystemService(NotificationManager::class.java)
-                    ?.notify(NOTIFICATION_ID_INDEXING, notification)
-            } catch (_: Throwable) {}
         }
     }
 
     private fun demoteFromForeground() {
-        if (isInForeground) {
-            isInForeground = false
+        synchronized(foregroundLock) {
+            if (isInForeground) {
+                isInForeground = false
+                try {
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                } catch (_: Throwable) {}
+            }
             try {
-                stopForeground(STOP_FOREGROUND_REMOVE)
+                getSystemService(NotificationManager::class.java)?.cancel(NOTIFICATION_ID_INDEXING)
             } catch (_: Throwable) {}
         }
-        try {
-            getSystemService(NotificationManager::class.java)?.cancel(NOTIFICATION_ID_INDEXING)
-        } catch (_: Throwable) {}
     }
 
     private fun buildIndexingNotification(state: IndexingState): Notification {
         val openIntent = Intent(this, MainActivity::class.java).apply {
-            addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
         }
         val contentPi = PendingIntent.getActivity(
             this,
@@ -626,6 +688,7 @@ class AiWorkerService : Service() {
         private const val TAG = "AiWorkerService"
         private const val UNLOAD_TIMEOUT_MS = 4_000L
         private const val POST_DESTROY_KILL_DELAY_MS = 50L
+        private const val START_FOREGROUND_WATCHDOG_MS = 15_000L
         const val ACTION_START_FOREGROUND_INDEXING = "uk.usyless.usysnap.action.START_FOREGROUND_INDEXING"
         const val ACTION_CANCEL_INDEXING = "uk.usyless.usysnap.action.CANCEL_INDEXING"
         const val CHANNEL_INDEXING = "usysnap_indexing_progress"

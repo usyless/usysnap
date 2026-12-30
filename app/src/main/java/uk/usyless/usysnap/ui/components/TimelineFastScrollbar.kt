@@ -146,7 +146,7 @@ fun TimelineFastScrollbar(
 
     val displayFraction = if (isDragging) dragFraction else scrollMetrics.fraction
 
-    val activeDateLabel by remember(timelineStartIndex, rowDateLabels, displayFraction, isDragging) {
+    val activeDateLabel by remember(timelineStartIndex, rowDateLabels) {
         derivedStateOf {
             if (isDragging) {
                 val idx = (dragFraction * (rowDateLabels.size - 1)).roundToInt()

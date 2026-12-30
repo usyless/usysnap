@@ -3,6 +3,7 @@ package uk.usyless.usysnap.snapkey
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -37,6 +38,8 @@ class BootReceiver : BroadcastReceiver() {
                     unindexedCount = unindexed,
                     forceReschedule = true,
                 )
+            } catch (t: Throwable) {
+                Log.e("BootReceiver", "Failed handling $action", t)
             } finally {
                 pendingResult.finish()
             }

@@ -104,6 +104,10 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.isFinite
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import uk.usyless.usysnap.R
 import uk.usyless.usysnap.ai.IndexingPhase
 import uk.usyless.usysnap.ai.IndexingState
@@ -148,7 +152,7 @@ fun TimelineScreen(
     suggestions: List<TimelineSuggestion>,
     hiddenSuggestionsCount: Int,
     settings: AppSettings,
-    playbackState: PlaybackState,
+    playbackStateFlow: StateFlow<PlaybackState>,
     recordingState: LiveRecordingState,
     indexingState: IndexingState,
     runtimeStatus: ModelRuntimeStatus,
@@ -183,6 +187,14 @@ fun TimelineScreen(
     val focusManager = LocalFocusManager.current
     val haptics = LocalHapticFeedback.current
     val listState = rememberLazyListState()
+
+    // Emits ONLY when the active playing note ID starts/stops (0 Hz during playback!),
+    // preventing 25 Hz recomposition across the entire timeline list.
+    val playingNoteId by remember(playbackStateFlow) {
+        playbackStateFlow
+            .map { if (it.isPlaying) it.noteId else null }
+            .distinctUntilChanged()
+    }.collectAsStateWithLifecycle(initialValue = null)
 
     var selectedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     var showBatchDeleteDialog by remember { mutableStateOf(false) }
@@ -232,6 +244,17 @@ fun TimelineScreen(
         searchResult != null &&
         searchResult.structuredAnswer == null &&
         searchState.query.isNotBlank()
+    val liveSearchHits = remember(searchResult?.hits, items) {
+        val rawHits = searchResult?.hits.orEmpty()
+        if (rawHits.isEmpty()) {
+            emptyList()
+        } else {
+            val itemsById = items.associateBy { it.id }
+            rawHits.mapNotNull { hit ->
+                itemsById[hit.item.id]?.let { live -> hit.copy(item = live) }
+            }
+        }
+    }
 
     val filteredTimeline = displayState.filteredItems
     val displayRows = displayState.displayRows
@@ -562,7 +585,7 @@ fun TimelineScreen(
                     ) {
                         Text(
                             text = buildString {
-                                append("Matching Entries (${activeResult.hits.size})")
+                                append("Matching Entries (${liveSearchHits.size})")
                                 if (activeResult.usedSemanticSearch) append(" · Semantic + Time")
                                 activeResult.temporalLabel?.let { append(" · $it") }
                             },
@@ -576,7 +599,7 @@ fun TimelineScreen(
                     }
                 }
 
-                if (activeResult.hits.isEmpty()) {
+                if (liveSearchHits.isEmpty()) {
                     item(key = "no_hits", contentType = "empty") {
                         Card(
                             shape = RoundedCornerShape(24.dp),
@@ -605,15 +628,19 @@ fun TimelineScreen(
                     }
                 } else {
                     items(
-                        activeResult.hits,
+                        liveSearchHits,
                         key = { "hit_${it.item.id}" },
                         contentType = { if (it.item.isVoiceNote) "voice_card" else "shot_card" },
                     ) { hit ->
                         val isSelected = hit.item.id in selectedIds
+                        val thumbFile = remember(hit.item.id, hit.item.thumbFileName, hit.item.localImageFileName) {
+                            thumbFileFor(hit.item)
+                        }
                         TimelineEntryCard(
                             item = hit.item,
-                            playbackState = playbackState,
-                            thumbFile = thumbFileFor(hit.item),
+                            isThisItemPlaying = playingNoteId == hit.item.id,
+                            playbackStateFlow = playbackStateFlow,
+                            thumbFile = thumbFile,
                             matchBadge = "%.0f%% match".format((hit.score * 100f).coerceIn(1f, 99f)),
                             isIndexingRunning = indexingState.isRunning,
                             isSelected = isSelected,
@@ -777,10 +804,13 @@ fun TimelineScreen(
                                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                                 ) {
                                     row.items.forEach { entry ->
+                                        val thumbFile = remember(entry.id, entry.thumbFileName, entry.localImageFileName) {
+                                            thumbFileFor(entry)
+                                        }
                                         CompactGalleryTile(
                                             item = entry,
-                                            thumbFile = thumbFileFor(entry),
-                                            isPlaying = playbackState.noteId == entry.id && playbackState.isPlaying,
+                                            thumbFile = thumbFile,
+                                            isPlaying = playingNoteId == entry.id,
                                             isSelected = entry.id in selectedIds,
                                             modifier = Modifier.weight(1f),
                                             onClick = {
@@ -798,10 +828,14 @@ fun TimelineScreen(
 
                             is TimelineDisplayRow.SingleEntry -> {
                                 val entry = row.item
+                                val thumbFile = remember(entry.id, entry.thumbFileName, entry.localImageFileName) {
+                                    thumbFileFor(entry)
+                                }
                                 TimelineEntryCard(
                                     item = entry,
-                                    playbackState = playbackState,
-                                    thumbFile = thumbFileFor(entry),
+                                    isThisItemPlaying = playingNoteId == entry.id,
+                                    playbackStateFlow = playbackStateFlow,
+                                    thumbFile = thumbFile,
                                     matchBadge = null,
                                     isIndexingRunning = indexingState.isRunning,
                                     isSelected = entry.id in selectedIds,
@@ -1716,7 +1750,8 @@ private fun InsightsEntryBanner(
 @Composable
 private fun TimelineEntryCard(
     item: TimelineItem,
-    playbackState: PlaybackState,
+    isThisItemPlaying: Boolean,
+    playbackStateFlow: StateFlow<PlaybackState>,
     thumbFile: File?,
     matchBadge: String?,
     isIndexingRunning: Boolean,
@@ -1730,10 +1765,16 @@ private fun TimelineEntryCard(
     onRename: () -> Unit,
     onDelete: () -> Unit,
 ) {
-    val isCurrent = playbackState.noteId == item.id
-    val isPlaying = isCurrent && playbackState.isPlaying
-    val progress = if (isCurrent) playbackState.progress else 0f
-    val elapsedMs = if (isCurrent) playbackState.positionMs else 0L
+    // Only the single actively playing voice note subscribes to 25 Hz playback progress updates.
+    val activePlayback = if (item.isVoiceNote && isThisItemPlaying) {
+        playbackStateFlow.collectAsStateWithLifecycle().value
+    } else {
+        null
+    }
+    val isCurrent = activePlayback != null && activePlayback.noteId == item.id
+    val isPlaying = isCurrent && activePlayback.isPlaying
+    val progress = if (isCurrent) activePlayback.progress else 0f
+    val elapsedMs = if (isCurrent) activePlayback.positionMs else 0L
 
     Card(
         shape = RoundedCornerShape(24.dp),
@@ -2264,8 +2305,12 @@ internal fun TimelineDetailDialog(
         }
 
         val context = LocalContext.current
-        val thumbFile = thumbFileFor(activeItem)
-        val localImageFile = localImageFileFor(activeItem)
+        val thumbFile = remember(activeItem.id, activeItem.thumbFileName, activeItem.localImageFileName) {
+            thumbFileFor(activeItem)
+        }
+        val localImageFile = remember(activeItem.id, activeItem.localImageFileName) {
+            localImageFileFor(activeItem)
+        }
         var fullBitmap by remember(activeItem.id, localImageFile?.path, activeItem.mediaUri) {
             mutableStateOf(
                 if (activeItem.isVisualMedia) {

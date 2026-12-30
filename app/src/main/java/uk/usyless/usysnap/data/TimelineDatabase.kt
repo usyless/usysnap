@@ -498,6 +498,9 @@ class TimelineDatabase private constructor(
         embedModelSignature: String,
     ) = withDb { conn ->
         inWriteTransactionLocked(conn) {
+            // Item may have been deleted concurrently from the main process while `:ai` was embedding.
+            if (getItemByIdLocked(conn, itemId) == null) return@inWriteTransactionLocked
+
             conn.prepare("DELETE FROM timeline_chunks WHERE item_id = ?").use { stmt ->
                 stmt.bindText(1, itemId)
                 stmt.step()
@@ -1188,13 +1191,36 @@ class TimelineDatabase private constructor(
         """
 
         private const val UPSERT_ITEM_SQL = """
-            INSERT OR REPLACE INTO timeline_items (
+            INSERT INTO timeline_items (
                 id, type, title, is_default_title, created_at_ms, updated_at_ms,
                 audio_file_name, duration_ms, file_size_bytes, audio_meta_json,
                 media_uri, local_image_file_name, thumb_file_name, image_width, image_height,
                 content_text, summary, tags_json, signals_json,
                 processing_status, processing_error, llm_model_sig, embed_model_sig
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                type = excluded.type,
+                title = excluded.title,
+                is_default_title = excluded.is_default_title,
+                created_at_ms = excluded.created_at_ms,
+                updated_at_ms = excluded.updated_at_ms,
+                audio_file_name = excluded.audio_file_name,
+                duration_ms = excluded.duration_ms,
+                file_size_bytes = excluded.file_size_bytes,
+                audio_meta_json = excluded.audio_meta_json,
+                media_uri = excluded.media_uri,
+                local_image_file_name = excluded.local_image_file_name,
+                thumb_file_name = excluded.thumb_file_name,
+                image_width = excluded.image_width,
+                image_height = excluded.image_height,
+                content_text = excluded.content_text,
+                summary = excluded.summary,
+                tags_json = excluded.tags_json,
+                signals_json = excluded.signals_json,
+                processing_status = excluded.processing_status,
+                processing_error = excluded.processing_error,
+                llm_model_sig = excluded.llm_model_sig,
+                embed_model_sig = excluded.embed_model_sig
         """
 
         private val SEARCH_STOP_WORDS = setOf(

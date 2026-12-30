@@ -179,7 +179,7 @@ class SnapKeyListenerService : Service() {
                 isRunning = false,
                 lastEventMessage = "Missing READ_LOGS permission",
             )
-            stopSelf()
+            stopSelf(startId)
             return START_NOT_STICKY
         }
 
@@ -244,7 +244,7 @@ class SnapKeyListenerService : Service() {
                 } catch (_: Exception) {
                     // Process destroyed on stop
                 } finally {
-                    if (!stopRequested) {
+                    if (!stopRequested && logProcess === process) {
                         showResumeNotification(this@SnapKeyListenerService)
                         stopSelf()
                     }
@@ -408,7 +408,7 @@ class SnapKeyListenerService : Service() {
         text: String,
     ): Notification {
         val openIntent = Intent(this, MainActivity::class.java).apply {
-            addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
         }
         val contentPi = PendingIntent.getActivity(
             this,
@@ -530,7 +530,11 @@ class SnapKeyListenerService : Service() {
             val nm = context.getSystemService(NotificationManager::class.java) ?: return
             val intent = Intent(context, MainActivity::class.java).apply {
                 putExtra(MainActivity.EXTRA_START_LISTENER, true)
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                addFlags(
+                    Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                        Intent.FLAG_ACTIVITY_CLEAR_TOP,
+                )
             }
             val pi = PendingIntent.getActivity(
                 context,
