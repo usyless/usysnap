@@ -232,9 +232,11 @@ class TimelineIndexer(
 
             // Phase 1: Gemma 4 E4B (loaded ONCE for extraction + Mind Space insights, then unloaded!)
             val hasExistingIndexedText = allItems.any { !it.contentText.isNullOrBlank() }
+            val hasNeverGeneratedSuggestions = repository.suggestions.value.isEmpty() &&
+                repository.hiddenSuggestions.value.isEmpty()
             val mayRefreshSuggestions = gemmaPath != null &&
                 (itemsNeedingExtraction.isNotEmpty() || forceSuggestionsRefresh ||
-                    (hasExistingIndexedText && repository.suggestions.value.isEmpty()))
+                    (hasExistingIndexedText && hasNeverGeneratedSuggestions))
 
             if (gemmaPath != null && (itemsNeedingExtraction.isNotEmpty() || mayRefreshSuggestions)) {
                 val needsVision = itemsNeedingExtraction.any { it.isVisualMedia }
@@ -357,8 +359,10 @@ class TimelineIndexer(
 
                             // Generate fresh Mind Space suggestions while Gemma 4 is already warm in GPU RAM
                             val latestIndexed = repository.items.value.filter { !it.contentText.isNullOrBlank() }
+                            val stillNeverGenerated = repository.suggestions.value.isEmpty() &&
+                                repository.hiddenSuggestions.value.isEmpty()
                             val shouldRefreshSuggestions = latestIndexed.isNotEmpty() &&
-                                (extractedAny || forceSuggestionsRefresh || repository.suggestions.value.isEmpty())
+                                (extractedAny || forceSuggestionsRefresh || stillNeverGenerated)
 
                             if (shouldRefreshSuggestions) {
                                 _state.value = IndexingState(
@@ -837,6 +841,16 @@ class TimelineIndexer(
             .take(12)
 
         val nowLabel = FULL_TIME_FORMAT.format(Instant.ofEpochMilli(nowMs).atZone(ZoneId.systemDefault()))
+        val hiddenSuggestions = repository.hiddenSuggestions.value
+        val hiddenBlock = if (hiddenSuggestions.isNotEmpty()) {
+            val lines = hiddenSuggestions.take(20).joinToString("\n") { h ->
+                "- [${h.category.name}] ${h.title}: ${h.detail.take(80)}"
+            }
+            "\n\nAlready hidden/dismissed by the user (DO NOT repeat or rephrase these topics):\n$lines"
+        } else {
+            ""
+        }
+
         val entriesContext = recentPool.mapIndexed { idx, item ->
             val num = idx + 1
             val stamp = FULL_TIME_FORMAT.format(
@@ -866,9 +880,9 @@ class TimelineIndexer(
         val prompt = """
             Now: $nowLabel.
             Recent captures:
-            $entriesContext
+            $entriesContext$hiddenBlock
 
-            Return up to 4 most useful memory highlights from the captures above (ACTION_ITEM, UPCOMING, IDEA, LOCATION, or NOTE). Only include real items grounded in the captures; never suggest external apps.
+            Return up to 4 most useful NEW memory highlights from the captures above (ACTION_ITEM, UPCOMING, IDEA, LOCATION, or NOTE). Only include real items grounded in the captures; never suggest external apps; never repeat anything in the hidden/dismissed list (return an empty list if nothing new remains).
             Compact JSON only:
             {"suggestions":[{"category":"ACTION_ITEM|UPCOMING|IDEA|LOCATION|NOTE","title":"3-6 words","detail":"1 short sentence","timeHint":null,"locationHint":null,"sources":[1]}]}
         """.trimIndent()
@@ -889,9 +903,9 @@ class TimelineIndexer(
             }
         }.getOrNull()
 
-        val suggestions = parsed?.suggestions
+        val candidates = parsed?.suggestions
             ?.filter { it.title.isNotBlank() && it.detail.isNotBlank() }
-            ?.take(5)
+            ?.take(8)
             ?.map { dto ->
                 val cat = runCatching { SuggestionCategory.valueOf(dto.category.trim().uppercase()) }
                     .getOrDefault(SuggestionCategory.NOTE)
@@ -911,8 +925,14 @@ class TimelineIndexer(
             }
             .orEmpty()
 
-        if (suggestions.isNotEmpty()) {
-            repository.replaceSuggestions(suggestions)
+        val freshSuggestions = SuggestionDeduplicator.filterFreshSuggestions(
+            candidates = candidates,
+            hidden = hiddenSuggestions,
+            maxResults = MAX_ACTIVE_SUGGESTIONS,
+        )
+
+        if (parsed != null && (freshSuggestions.isNotEmpty() || hiddenSuggestions.isNotEmpty())) {
+            repository.replaceSuggestions(freshSuggestions)
         }
     }
 
@@ -962,6 +982,7 @@ class TimelineIndexer(
 
     companion object {
         private const val TAG = "TimelineIndexer"
+        internal const val MAX_ACTIVE_SUGGESTIONS = 5
 
         // Gemma 4 E4B screenshot OCR budget: ~1.3M pixels keeps small UI text crisp on 1272x2772 screenshots (~771x1680)
         internal const val LLM_VISION_MAX_PIXELS = 1_300_000

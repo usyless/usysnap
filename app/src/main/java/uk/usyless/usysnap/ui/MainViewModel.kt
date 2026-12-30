@@ -20,6 +20,7 @@ import uk.usyless.usysnap.ai.IndexingState
 import uk.usyless.usysnap.ai.InspectedModelInfo
 import uk.usyless.usysnap.ai.ModelRuntimeStatus
 import uk.usyless.usysnap.ai.ModelSlot
+import uk.usyless.usysnap.ai.ModelStorageManager
 import uk.usyless.usysnap.ai.SearchModePreference
 import uk.usyless.usysnap.ai.TimelineSearchResult
 import uk.usyless.usysnap.audio.AudioDeviceInspector
@@ -82,7 +83,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val listenerStatus: StateFlow<ListenerStatus> = SnapKeyListenerService.statusFlow
     val recordingState: StateFlow<LiveRecordingState> = container.audioRecorder.state
     val timelineItems: StateFlow<List<TimelineItem>> = coordinator.timelineItems
-    val suggestions: StateFlow<List<TimelineSuggestion>> = container.timelineRepository.suggestions
+    val suggestions: StateFlow<List<TimelineSuggestion>> = coordinator.suggestions
+    val hiddenSuggestions: StateFlow<List<TimelineSuggestion>> = coordinator.hiddenSuggestions
     val savedChats: StateFlow<List<SavedChat>> = coordinator.savedChats
     val playbackState: StateFlow<PlaybackState> = coordinator.playbackState
     val indexingState: StateFlow<IndexingState> = coordinator.indexingState
@@ -382,38 +384,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun buildMultiShareIntent(items: List<TimelineItem>): Intent? = coordinator.buildMultiShareIntent(items)
 
-    fun dismissSuggestion(suggestionId: String) {
-        viewModelScope.launch {
-            container.timelineRepository.dismissSuggestion(suggestionId)
-        }
-    }
+    fun dismissSuggestion(suggestionId: String) = coordinator.dismissSuggestion(suggestionId)
 
     // --- Manual Indexing (Zero background work) ---
 
-    fun toggleIndexing(forceSuggestionsRefresh: Boolean = false) {
-        if (indexingState.value.isRunning) {
-            if (!indexingState.value.isCancelling) {
-                container.aiWorkerClient.stopIndexing()
-            }
-            return
-        }
-        if (searchState.value.isSearching) {
-            coordinator.showMessage("Wait for the current search query to finish before indexing.")
-            return
-        }
-        val current = settings.value
-        val hasGemma = current.gemmaModelPath?.let { File(it).exists() } == true
-        val hasEmbed = current.embeddingModelPath?.let { File(it).exists() } == true
-        if (!hasGemma && !hasEmbed) {
-            coordinator.showMessage("Select Gemma 4 E4B & EmbeddingGemma 2 models in Settings first.")
-            return
-        }
-        if (forceSuggestionsRefresh && !hasGemma) {
-            coordinator.showMessage("Add Gemma 4 E4B in Settings to refresh Mind Space insights.")
-            return
-        }
-        container.aiWorkerClient.startIndexing(current, forceSuggestionsRefresh = forceSuggestionsRefresh)
-    }
+    fun toggleIndexing(forceSuggestionsRefresh: Boolean = false) =
+        coordinator.toggleIndexingOrInsights(forceSuggestionsRefresh = forceSuggestionsRefresh)
 
     // --- Search & Chat Delegations ---
 
@@ -560,6 +536,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     name = info.displayName,
                     signature = info.signature,
                 )
+                val recommendedBackend = if (ModelStorageManager.prefersNpuBackend(info.displayName, info.textBackends)) {
+                    AcceleratorBackend.NPU
+                } else {
+                    AcceleratorBackend.GPU
+                }
+                if (previousSig != info.signature || recommendedBackend == AcceleratorBackend.NPU) {
+                    container.settingsRepository.setEmbeddingBackend(recommendedBackend)
+                }
             }
         }
 

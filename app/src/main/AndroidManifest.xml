@@ -103,6 +103,16 @@
             android:exported="false"
             android:windowSoftInputMode="adjustResize" />
 
+        <activity
+            android:name=".ui.InsightsActivity"
+            android:exported="false"
+            android:windowSoftInputMode="adjustResize" />
+
+        <activity
+            android:name=".ui.HiddenInsightsActivity"
+            android:exported="false"
+            android:windowSoftInputMode="adjustResize" />
+
         <!-- Minimal Accessibility Service solely for lossless PNG screenshots & edge overlays -->
         <service
             android:name=".snapkey.SnapScreenshotService"

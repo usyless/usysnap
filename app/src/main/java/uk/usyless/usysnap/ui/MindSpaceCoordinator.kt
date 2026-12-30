@@ -37,6 +37,7 @@ import uk.usyless.usysnap.data.SettingsRepository
 import uk.usyless.usysnap.data.TimelineItem
 import uk.usyless.usysnap.data.TimelineItemType
 import uk.usyless.usysnap.data.TimelineRepository
+import uk.usyless.usysnap.data.TimelineSuggestion
 import java.io.File
 import java.util.UUID
 
@@ -60,6 +61,8 @@ class MindSpaceCoordinator(
         .stateIn(scope, SharingStarted.Eagerly, AppSettings())
 
     val timelineItems: StateFlow<List<TimelineItem>> = timelineRepository.items
+    val suggestions: StateFlow<List<TimelineSuggestion>> = timelineRepository.suggestions
+    val hiddenSuggestions: StateFlow<List<TimelineSuggestion>> = timelineRepository.hiddenSuggestions
     val savedChats: StateFlow<List<SavedChat>> = timelineRepository.savedChats
     val playbackState: StateFlow<PlaybackState> = audioPlayer.state
     val indexingState: StateFlow<IndexingState> = aiWorkerClient.indexingState
@@ -462,6 +465,61 @@ class MindSpaceCoordinator(
         if (indexingState.value.isRunning || _searchState.value.isSearching) return
         aiWorkerClient.shutdownWorkerNow()
         _messages.tryEmit("Unloaded AI model from memory")
+    }
+
+    // --- Mind Space Insights & Hidden Insights Actions ---
+
+    fun dismissSuggestion(suggestionId: String) {
+        scope.launch {
+            timelineRepository.dismissSuggestion(suggestionId)
+            _messages.tryEmit("Insight hidden")
+        }
+    }
+
+    fun restoreSuggestion(suggestionId: String) {
+        scope.launch {
+            timelineRepository.restoreSuggestion(suggestionId)
+            _messages.tryEmit("Insight restored")
+        }
+    }
+
+    fun deleteSuggestion(suggestionId: String) {
+        scope.launch {
+            timelineRepository.deleteSuggestion(suggestionId)
+            _messages.tryEmit("Insight permanently deleted")
+        }
+    }
+
+    fun clearHiddenSuggestions() {
+        scope.launch {
+            timelineRepository.clearHiddenSuggestions()
+            _messages.tryEmit("Cleared all hidden insights")
+        }
+    }
+
+    fun toggleIndexingOrInsights(forceSuggestionsRefresh: Boolean = false) {
+        if (indexingState.value.isRunning) {
+            if (!indexingState.value.isCancelling) {
+                aiWorkerClient.stopIndexing()
+            }
+            return
+        }
+        if (_searchState.value.isSearching) {
+            _messages.tryEmit("Wait for the current search query to finish before indexing.")
+            return
+        }
+        val current = settings.value
+        val hasGemma = current.gemmaModelPath?.let { File(it).exists() } == true
+        val hasEmbed = current.embeddingModelPath?.let { File(it).exists() } == true
+        if (!hasGemma && !hasEmbed) {
+            _messages.tryEmit("Select Gemma 4 E4B & EmbeddingGemma 2 models in Settings first.")
+            return
+        }
+        if (forceSuggestionsRefresh && !hasGemma) {
+            _messages.tryEmit("Add Gemma 4 E4B in Settings to refresh Mind Space insights.")
+            return
+        }
+        aiWorkerClient.startIndexing(current, forceSuggestionsRefresh = forceSuggestionsRefresh)
     }
 
     // --- Shared Timeline Item Actions (usable from Timeline & Mind Space Chat) ---

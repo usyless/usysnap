@@ -51,8 +51,8 @@ Inspired by the logcat mechanism in [snapkey-mapper](https://github.com/Damien-l
   - The **Timeline** navigation badge shows the count of **unindexed** entries (hidden when everything is indexed).
   - **Periodic indexing reminders** (configurable in **Settings**, default every **4 hours** inside a **12:00–00:00** active hours gate): uses non-waking inexact `AlarmManager.RTC` windows with zero wake locks, skips scheduling during quiet hours or when 0 items are unindexed, and checks `NotificationManager.activeNotifications` so it never re-sends a duplicate notification if one is already waiting in the shade.
   - While indexing runs, AI search and Mind Space chat controls are visibly disabled/greyed out so models never compete for RAM, while instant **Text** filtering remains available.
-  - At the end of an indexing run (or on demand via **Insights**), Gemma 4 generates concise **Mind Space Suggestions** at the top of the Timeline (to-dos, upcoming dates/times, ideas, and places mentioned in recent captures).
-  - **1-Tap Google Calendar & Google Tasks scheduling**: timed cards in **From Your Recent Captures** and expanded timeline entries with extracted dates/times include direct **Calendar** (unified Android `CalendarContract.Events` `ACTION_INSERT` intent with offline natural-language date/time parsing, targeting Google Calendar when installed) and **Task** (Google Tasks `ACTION_CREATE_REMINDER` / share intent) buttons with zero extra calendar permissions.
+  - At the end of an indexing run (or on demand via **Insights**), Gemma 4 generates up to 5 **Mind Space Insights** from up to 12 indexed captures in the last 14 days (to-dos, upcoming dates/times, ideas, and places). Insights open in their own full-screen `InsightsActivity`, and hiding an insight moves it to `HiddenInsightsActivity` where it stays suppressed across future Insights runs (with 30-day automatic expiry and a 50-item hidden cap so insights never grow unbounded).
+  - **1-Tap Google Calendar & Google Tasks scheduling**: timed cards in **Insights** and expanded timeline entries with extracted dates/times include direct **Calendar** (unified Android `CalendarContract.Events` `ACTION_INSERT` intent with offline natural-language date/time parsing, targeting Google Calendar when installed) and **Task** (Google Tasks `ACTION_CREATE_REMINDER` / share intent) buttons with zero extra calendar permissions.
 - **Global Offline Backup (Export / Import)**:
   - **Settings → Global Data Export & Import** packages all timeline entries, voice recordings, imported photos, screenshots, thumbnails, AI transcripts/summaries/signals, binary embeddings, suggestions, saved chats, and app preferences into a single portable `.zip` archive (excluding multi-GB `.litertlm` model weights) and restores cleanly via Android's Storage Access Framework.
 - **Instant text search, time-aware smart search & multi-turn Mind Space chat**:
@@ -70,7 +70,7 @@ Inspired by the logcat mechanism in [snapkey-mapper](https://github.com/Damien-l
 - **Never loads both models at once & never runs queries in parallel**: All inference is serialized through a single mutex; Gemma 4 E4B and EmbeddingGemma 2 are strictly mutually exclusive in RAM.
 - **Separate `:ai` process (`AiWorkerService`)**: All LiteRT-LM native execution (`liblitertlm_jni.so`, `libLiteRt.so`, OpenCL GPU drivers) runs inside `android:process=":ai"`, completely isolated from the always-running Snap Key listener process.
 - **Smart warm keep-alive + full OS reclamation**: After indexing completes, `:ai` shuts down immediately (~1.5 s). After search or Mind Space chat, `:ai` temporarily keeps the active model warm for up to **90 seconds** while the app stays in the foreground (shown as a clickable `(Warm) ×` pill in the header to unload manually anytime) so follow-up queries run without reloading weights, then automatically unloads and exits `:ai` on idle timeout or immediately when the app backgrounds / screen locks — letting Linux reclaim **100% of native C++, `mmap`, and Mali OpenCL GPU memory**.
-- Hardware accelerator defaults to **GPU** (`libOpenCL.so` + `libvndksupport.so` declared via `<uses-native-library android:required="false"/>`), with **CPU** and **NPU** toggles in Settings.
+- Hardware accelerator defaults to **GPU** (`libOpenCL.so` + `libvndksupport.so` declared via `<uses-native-library android:required="false"/>`), automatically switches to **NPU** by default for the recommended MT6993 NPU EmbeddingGemma 2 bundle, and provides **GPU**, **CPU**, and **NPU** toggles in Settings.
 
 ### 3. OPPO Find X9 Pro–Specific Log Reader
 UsySnap launches a strictly filtered native `logcat` stream:
@@ -131,7 +131,7 @@ The app detects missing permissions automatically on the **Snap Key** tab:
 # Run unit tests
 ./gradlew testDebugUnitTest
 
-# Build release APK into release/UsySnap-v1.2.1-4-release.apk
+# Build release APK into release/UsySnap-v1.3.0-5-release.apk
 ./gradlew collectReleaseArtifacts
 
 # Check gradle/libs.versions.toml against latest Maven releases (Python 3.11+)

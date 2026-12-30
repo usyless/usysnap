@@ -11,18 +11,15 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -63,7 +60,6 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -104,7 +100,6 @@ import uk.usyless.usysnap.audio.LiveRecordingState
 import uk.usyless.usysnap.audio.PlaybackState
 import uk.usyless.usysnap.data.AppSettings
 import uk.usyless.usysnap.data.ProcessingStatus
-import uk.usyless.usysnap.data.SuggestionCategory
 import uk.usyless.usysnap.data.TimelineItem
 import uk.usyless.usysnap.data.TimelineItemType
 import uk.usyless.usysnap.data.TimelineSuggestion
@@ -175,6 +170,7 @@ private val SCROLL_DATE_YEAR_FORMAT: DateTimeFormatter = DateTimeFormatter.ofPat
 fun TimelineScreen(
     items: List<TimelineItem>,
     suggestions: List<TimelineSuggestion>,
+    hiddenSuggestionsCount: Int,
     settings: AppSettings,
     playbackState: PlaybackState,
     recordingState: LiveRecordingState,
@@ -192,9 +188,9 @@ fun TimelineScreen(
     onCancelSearch: () -> Unit,
     onClearSearch: () -> Unit,
     onOpenChatHistory: () -> Unit,
+    onOpenInsights: () -> Unit,
     onUnloadWarmModels: () -> Unit,
     onToggleIndexing: (Boolean) -> Unit,
-    onDismissSuggestion: (String) -> Unit,
     onTogglePlay: (TimelineItem) -> Unit,
     onSeek: (TimelineItem, Float) -> Unit,
     onRename: (TimelineItem, String) -> Unit,
@@ -232,7 +228,6 @@ fun TimelineScreen(
     }
 
     val isSelectionMode = selectedIds.isNotEmpty()
-    val itemsById = remember(items) { items.associateBy { it.id } }
 
     fun toggleSelection(id: String) {
         selectedIds = if (id in selectedIds) selectedIds - id else selectedIds + id
@@ -589,6 +584,7 @@ fun TimelineScreen(
                     searchState = searchState,
                     indexingRunning = indexingState.isRunning,
                     savedChatsCount = savedChatsCount,
+                    insightsCount = suggestions.size,
                     onQueryChange = onUpdateSearchQuery,
                     onSelectMode = onSelectSearchMode,
                     onSubmit = {
@@ -601,6 +597,7 @@ fun TimelineScreen(
                         onClearSearch()
                     },
                     onOpenChatHistory = onOpenChatHistory,
+                    onOpenInsights = onOpenInsights,
                 )
             }
 
@@ -742,15 +739,13 @@ fun TimelineScreen(
                     }
                 }
             } else {
-                // Post-Index Suggestions Strip at the top of the Timeline
+                // Compact Insights Entry Banner (opens dedicated InsightsActivity)
                 if (showSuggestionsStrip) {
                     item(key = "suggestions_strip", contentType = "suggestions") {
-                        SuggestionsSection(
+                        InsightsEntryBanner(
                             suggestions = suggestions,
-                            itemsById = itemsById,
-                            onDismiss = onDismissSuggestion,
-                            onOpenSourceItem = { selectedDetailItem = it },
-                            onScheduleFeedback = onCopyFeedback,
+                            hiddenCount = hiddenSuggestionsCount,
+                            onClick = onOpenInsights,
                         )
                     }
                 }
@@ -1358,12 +1353,14 @@ private fun MindSpaceSearchBar(
     searchState: SearchUiState,
     indexingRunning: Boolean,
     savedChatsCount: Int,
+    insightsCount: Int,
     onQueryChange: (String) -> Unit,
     onSelectMode: (SearchModePreference) -> Unit,
     onSubmit: () -> Unit,
     onCancelSearch: () -> Unit,
     onClear: () -> Unit,
     onOpenChatHistory: () -> Unit,
+    onOpenInsights: () -> Unit,
 ) {
     val isTextMode = searchState.modePreference == SearchModePreference.TEXT_ONLY
     val isStandaloneMode = searchState.modePreference == SearchModePreference.STANDALONE_CHAT
@@ -1472,6 +1469,19 @@ private fun MindSpaceSearchBar(
                         label = { Text(mode.label) },
                     )
                 }
+                AssistChip(
+                    onClick = onOpenInsights,
+                    leadingIcon = {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_sparkle),
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    },
+                    label = {
+                        Text(if (insightsCount > 0) "Insights ($insightsCount)" else "Insights")
+                    },
+                )
                 AssistChip(
                     onClick = onOpenChatHistory,
                     enabled = !searchState.isSearching,
@@ -1752,231 +1762,73 @@ internal fun StructuredAnswerCard(
 }
 
 @Composable
-private fun SuggestionsSection(
+private fun InsightsEntryBanner(
     suggestions: List<TimelineSuggestion>,
-    itemsById: Map<String, TimelineItem>,
-    onDismiss: (String) -> Unit,
-    onOpenSourceItem: (TimelineItem) -> Unit,
-    onScheduleFeedback: (String) -> Unit,
+    hiddenCount: Int,
+    onClick: () -> Unit,
 ) {
-    val context = LocalContext.current
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            Icon(
-                painter = painterResource(R.drawable.ic_sparkle),
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.size(18.dp),
-            )
-            Text(
-                text = "From Your Recent Captures",
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.Bold,
-            )
-        }
-
+    val preview = suggestions.firstOrNull()?.title.orEmpty()
+    Card(
+        shape = RoundedCornerShape(22.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.secondaryContainer,
+            contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+        ),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(22.dp))
+            .clickable(onClick = onClick),
+    ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .horizontalScroll(rememberScrollState())
-                .height(IntrinsicSize.Max),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            suggestions.forEach { suggestion ->
-                key(suggestion.id) {
-                    val primarySource = suggestion.sourceItemIds.firstOrNull()?.let { itemsById[it] }
-                    val cardBg = when (suggestion.category) {
-                        SuggestionCategory.ACTION_ITEM -> MaterialTheme.colorScheme.primaryContainer
-                        SuggestionCategory.UPCOMING -> MaterialTheme.colorScheme.tertiaryContainer
-                        SuggestionCategory.LOCATION -> MaterialTheme.colorScheme.secondaryContainer
-                        SuggestionCategory.IDEA, SuggestionCategory.NOTE -> MaterialTheme.colorScheme.surfaceContainerHigh
-                    }
-                    val cardFg = when (suggestion.category) {
-                        SuggestionCategory.ACTION_ITEM -> MaterialTheme.colorScheme.onPrimaryContainer
-                        SuggestionCategory.UPCOMING -> MaterialTheme.colorScheme.onTertiaryContainer
-                        SuggestionCategory.LOCATION -> MaterialTheme.colorScheme.onSecondaryContainer
-                        SuggestionCategory.IDEA, SuggestionCategory.NOTE -> MaterialTheme.colorScheme.onSurface
-                    }
-                    val badgeBg = when (suggestion.category) {
-                        SuggestionCategory.ACTION_ITEM -> MaterialTheme.colorScheme.primary
-                        SuggestionCategory.UPCOMING -> MaterialTheme.colorScheme.tertiary
-                        SuggestionCategory.LOCATION -> MaterialTheme.colorScheme.secondary
-                        SuggestionCategory.IDEA, SuggestionCategory.NOTE -> MaterialTheme.colorScheme.surfaceContainerHighest
-                    }
-                    val badgeFg = when (suggestion.category) {
-                        SuggestionCategory.ACTION_ITEM -> MaterialTheme.colorScheme.onPrimary
-                        SuggestionCategory.UPCOMING -> MaterialTheme.colorScheme.onTertiary
-                        SuggestionCategory.LOCATION -> MaterialTheme.colorScheme.onSecondary
-                        SuggestionCategory.IDEA, SuggestionCategory.NOTE -> MaterialTheme.colorScheme.onSurface
-                    }
-
-                    Card(
-                        shape = RoundedCornerShape(22.dp),
-                        colors = CardDefaults.cardColors(
-                            containerColor = cardBg,
-                            contentColor = cardFg,
-                        ),
-                        modifier = Modifier
-                            .width(268.dp)
-                            .fillMaxHeight()
-                            .clip(RoundedCornerShape(22.dp))
-                            .clickable(enabled = primarySource != null) {
-                                primarySource?.let { onOpenSourceItem(it) }
-                            },
-                    ) {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxHeight()
-                                .padding(14.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Surface(
-                                    shape = RoundedCornerShape(50),
-                                    color = badgeBg,
-                                    contentColor = badgeFg,
-                                ) {
-                                    Text(
-                                        text = suggestion.category.label,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        fontWeight = FontWeight.Bold,
-                                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp),
-                                    )
-                                }
-                                IconButton(
-                                    onClick = { onDismiss(suggestion.id) },
-                                    modifier = Modifier.size(26.dp),
-                                ) {
-                                    Icon(
-                                        painter = painterResource(R.drawable.ic_close),
-                                        contentDescription = "Dismiss suggestion",
-                                        tint = cardFg,
-                                        modifier = Modifier.size(15.dp),
-                                    )
-                                }
-                            }
-                            Text(
-                                text = suggestion.title,
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.Bold,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            Text(
-                                text = suggestion.detail,
-                                style = MaterialTheme.typography.bodySmall,
-                                maxLines = 3,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            if (!suggestion.timeHint.isNullOrBlank() || !suggestion.locationHint.isNullOrBlank()) {
-                                val hintLine = listOfNotNull(
-                                    suggestion.timeHint?.let { "When: $it" },
-                                    suggestion.locationHint?.let { "Where: $it" },
-                                ).joinToString(" · ")
-                                Text(
-                                    text = hintLine,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontWeight = FontWeight.Medium,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-
-                            val isTimed = !suggestion.timeHint.isNullOrBlank() ||
-                                suggestion.category == SuggestionCategory.UPCOMING
-                            if (isTimed) {
-                                Spacer(modifier = Modifier.weight(1f))
-                                val refMs = primarySource?.createdAtEpochMs ?: suggestion.createdAtEpochMs
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                ) {
-                                    Surface(
-                                        shape = RoundedCornerShape(50),
-                                        color = badgeBg.copy(alpha = 0.16f),
-                                        contentColor = cardFg,
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .clip(RoundedCornerShape(50))
-                                            .clickable {
-                                                val ok = ScheduleIntentHelper.launchCalendarEvent(
-                                                    context = context,
-                                                    title = suggestion.title,
-                                                    description = suggestion.detail,
-                                                    location = suggestion.locationHint,
-                                                    timeHint = suggestion.timeHint,
-                                                    referenceEpochMs = refMs,
-                                                )
-                                                if (!ok) onScheduleFeedback("No Calendar app found")
-                                            },
-                                    ) {
-                                        Row(
-                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.Center,
-                                        ) {
-                                            Icon(
-                                                painter = painterResource(R.drawable.ic_calendar),
-                                                contentDescription = null,
-                                                modifier = Modifier.size(14.dp),
-                                            )
-                                            Spacer(modifier = Modifier.width(4.dp))
-                                            Text(
-                                                text = "Calendar",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                fontWeight = FontWeight.SemiBold,
-                                            )
-                                        }
-                                    }
-                                    Surface(
-                                        shape = RoundedCornerShape(50),
-                                        color = badgeBg.copy(alpha = 0.16f),
-                                        contentColor = cardFg,
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .clip(RoundedCornerShape(50))
-                                            .clickable {
-                                                val ok = ScheduleIntentHelper.launchGoogleTask(
-                                                    context = context,
-                                                    title = suggestion.title,
-                                                    details = suggestion.detail,
-                                                    timeHint = suggestion.timeHint,
-                                                    location = suggestion.locationHint,
-                                                )
-                                                if (!ok) onScheduleFeedback("No Tasks app found")
-                                            },
-                                    ) {
-                                        Row(
-                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.Center,
-                                        ) {
-                                            Icon(
-                                                painter = painterResource(R.drawable.ic_task),
-                                                contentDescription = null,
-                                                modifier = Modifier.size(14.dp),
-                                            )
-                                            Spacer(modifier = Modifier.width(4.dp))
-                                            Text(
-                                                text = "Task",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                fontWeight = FontWeight.SemiBold,
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = MaterialTheme.colorScheme.secondary,
+                contentColor = MaterialTheme.colorScheme.onSecondary,
+                modifier = Modifier.size(38.dp),
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_sparkle),
+                        contentDescription = null,
+                        modifier = Modifier.size(20.dp),
+                    )
                 }
             }
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "${suggestions.size} Mind Space Insight${if (suggestions.size == 1) "" else "s"}",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                )
+                val subtitle = buildString {
+                    if (preview.isNotBlank()) {
+                        append(preview)
+                        if (suggestions.size > 1) append(" · +${suggestions.size - 1} more")
+                    } else {
+                        append("Tap to review highlights from your recent captures")
+                    }
+                    if (hiddenCount > 0) append(" · $hiddenCount hidden")
+                }
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.8f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Text(
+                text = "View",
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.primary,
+            )
         }
     }
 }

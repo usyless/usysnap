@@ -231,6 +231,7 @@ private data class BackupSuggestionDto(
     val sourceItemIds: List<String> = emptyList(),
     val createdAtEpochMs: Long,
     val dismissed: Boolean = false,
+    val dismissedAtEpochMs: Long? = null,
 ) {
     fun toDomain(): TimelineSuggestion = TimelineSuggestion(
         id = id,
@@ -242,6 +243,7 @@ private data class BackupSuggestionDto(
         sourceItemIds = sourceItemIds,
         createdAtEpochMs = createdAtEpochMs,
         dismissed = dismissed,
+        dismissedAtEpochMs = dismissedAtEpochMs,
     )
 
     companion object {
@@ -255,6 +257,7 @@ private data class BackupSuggestionDto(
             sourceItemIds = s.sourceItemIds,
             createdAtEpochMs = s.createdAtEpochMs,
             dismissed = s.dismissed,
+            dismissedAtEpochMs = s.dismissedAtEpochMs,
         )
     }
 }

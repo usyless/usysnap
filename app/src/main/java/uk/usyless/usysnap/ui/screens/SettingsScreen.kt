@@ -206,6 +206,7 @@ fun SettingsScreen(
                         selectedName = settings.gemmaModelName,
                         inspectedInfo = gemmaModelInfo,
                         selectedBackend = settings.gemmaBackend,
+                        defaultBackend = AcceleratorBackend.GPU,
                         downloadOptions = ModelStorageManager.GEMMA_DOWNLOAD_LINKS,
                         isImporting = modelImportState.isImporting,
                         onPickFile = { onPickModelFile(ModelSlot.GEMMA_LLM) },
@@ -226,12 +227,24 @@ fun SettingsScreen(
 
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
 
+                    val embeddingDefaultBackend = if (
+                        ModelStorageManager.prefersNpuBackend(
+                            settings.embeddingModelName ?: settings.embeddingModelPath,
+                            embeddingModelInfo?.textBackends.orEmpty(),
+                        )
+                    ) {
+                        AcceleratorBackend.NPU
+                    } else {
+                        AcceleratorBackend.GPU
+                    }
+
                     ModelSlotConfigBlock(
                         slot = ModelSlot.EMBEDDING,
                         title = "EmbeddingGemma 2 (Semantic Timeline Search)",
                         selectedName = settings.embeddingModelName,
                         inspectedInfo = embeddingModelInfo,
                         selectedBackend = settings.embeddingBackend,
+                        defaultBackend = embeddingDefaultBackend,
                         downloadOptions = ModelStorageManager.EMBEDDING_DOWNLOAD_LINKS,
                         isImporting = modelImportState.isImporting,
                         onPickFile = { onPickModelFile(ModelSlot.EMBEDDING) },
@@ -1257,6 +1270,7 @@ private fun ModelSlotConfigBlock(
     selectedName: String?,
     inspectedInfo: InspectedModelInfo?,
     selectedBackend: AcceleratorBackend,
+    defaultBackend: AcceleratorBackend,
     downloadOptions: List<ModelDownloadOption>,
     isImporting: Boolean,
     onPickFile: () -> Unit,
@@ -1369,7 +1383,7 @@ private fun ModelSlotConfigBlock(
                     onClick = { onSelectBackend(backend) },
                     label = {
                         Text(
-                            if (backend == AcceleratorBackend.GPU) "${backend.label} (Default)" else backend.label,
+                            if (backend == defaultBackend) "${backend.label} (Default)" else backend.label,
                         )
                     },
                 )

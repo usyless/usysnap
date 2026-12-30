@@ -9,7 +9,7 @@ enum class AcceleratorBackend(
 ) {
     GPU("GPU", "Recommended default (OpenCL / Mali / Adreno)"),
     CPU("CPU", "Universal fallback via YNNPACK / XNNPACK"),
-    NPU("NPU", "Experimental MediaTek / NPU (requires NPU-compiled model)"),
+    NPU("NPU", "MediaTek Dimensity 9500 NPU (recommended for MT6993 NPU models)"),
 }
 
 @Serializable
@@ -154,6 +154,7 @@ data class TimelineSuggestion(
     val sourceItemIds: List<String> = emptyList(),
     val createdAtEpochMs: Long,
     val dismissed: Boolean = false,
+    val dismissedAtEpochMs: Long? = null,
 )
 
 data class StoredChunkSummary(

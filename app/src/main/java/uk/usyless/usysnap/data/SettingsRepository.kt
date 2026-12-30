@@ -12,6 +12,7 @@ import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import uk.usyless.usysnap.ai.ModelStorageManager
 
 private val Context.settingsDataStore: DataStore<Preferences> by preferencesDataStore(name = "usysnap_settings")
 
@@ -83,7 +84,14 @@ class SettingsRepository(private val context: Context) {
             embeddingModelSignature = prefs[Keys.EMBEDDING_MODEL_SIGNATURE],
             embeddingBackend = prefs[Keys.EMBEDDING_BACKEND]
                 ?.let { runCatching { AcceleratorBackend.valueOf(it) }.getOrNull() }
-                ?: AcceleratorBackend.GPU,
+                ?: if (ModelStorageManager.prefersNpuBackend(
+                        prefs[Keys.EMBEDDING_MODEL_NAME] ?: prefs[Keys.EMBEDDING_MODEL_PATH],
+                    )
+                ) {
+                    AcceleratorBackend.NPU
+                } else {
+                    AcceleratorBackend.GPU
+                },
             transcriptionLanguage = prefs[Keys.TRANSCRIPTION_LANGUAGE]?.takeIf { it.isNotBlank() } ?: "English",
             deleteOriginalModelAfterImport = prefs[Keys.DELETE_ORIGINAL_MODEL_AFTER_IMPORT] ?: false,
             indexingReminderEnabled = prefs[Keys.INDEXING_REMINDER_ENABLED] ?: true,

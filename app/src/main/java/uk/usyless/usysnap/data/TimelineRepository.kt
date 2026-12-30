@@ -40,6 +40,9 @@ class TimelineRepository(
     private val _suggestions = MutableStateFlow<List<TimelineSuggestion>>(emptyList())
     val suggestions: StateFlow<List<TimelineSuggestion>> = _suggestions.asStateFlow()
 
+    private val _hiddenSuggestions = MutableStateFlow<List<TimelineSuggestion>>(emptyList())
+    val hiddenSuggestions: StateFlow<List<TimelineSuggestion>> = _hiddenSuggestions.asStateFlow()
+
     private val _savedChats = MutableStateFlow<List<SavedChat>>(emptyList())
     val savedChats: StateFlow<List<SavedChat>> = _savedChats.asStateFlow()
 
@@ -60,10 +63,12 @@ class TimelineRepository(
             if (recoverInterrupted) {
                 database.recoverInterruptedProcessing()
             }
+            database.pruneExpiredSuggestions()
             val loaded = database.getAllItems()
             if (!pruneDeletedMedia) {
                 _items.value = loaded
                 _suggestions.value = database.getActiveSuggestions()
+                _hiddenSuggestions.value = database.getHiddenSuggestions()
                 _savedChats.value = database.getAllSavedChats()
                 return@withLock
             }
@@ -115,6 +120,7 @@ class TimelineRepository(
 
             _items.value = valid
             _suggestions.value = database.getActiveSuggestions()
+            _hiddenSuggestions.value = database.getHiddenSuggestions()
             _savedChats.value = database.getAllSavedChats()
         }
     }
@@ -624,7 +630,7 @@ class TimelineRepository(
             ExportSnapshot(
                 items = database.getAllItems(),
                 chunks = database.loadAllChunksFull(),
-                suggestions = database.getActiveSuggestions(),
+                suggestions = database.getAllSuggestions(),
                 savedChats = database.getAllSavedChats(),
             )
         }
@@ -644,8 +650,10 @@ class TimelineRepository(
                 suggestions = suggestions,
                 savedChats = savedChats,
             )
+            database.pruneExpiredSuggestions()
             _items.value = database.getAllItems()
             _suggestions.value = database.getActiveSuggestions()
+            _hiddenSuggestions.value = database.getHiddenSuggestions()
             _savedChats.value = database.getAllSavedChats()
         }
     }
@@ -669,6 +677,7 @@ class TimelineRepository(
             database.purgeAllAiIndex()
             _items.value = database.getAllItems()
             _suggestions.value = emptyList()
+            _hiddenSuggestions.value = emptyList()
         }
     }
 
@@ -681,15 +690,40 @@ class TimelineRepository(
 
     suspend fun replaceSuggestions(suggestions: List<TimelineSuggestion>) = withContext(Dispatchers.IO) {
         mutex.withLock {
-            database.replaceSuggestions(suggestions)
+            database.replaceActiveSuggestions(suggestions)
             _suggestions.value = database.getActiveSuggestions()
+            _hiddenSuggestions.value = database.getHiddenSuggestions()
         }
     }
 
     suspend fun dismissSuggestion(id: String) = withContext(Dispatchers.IO) {
         mutex.withLock {
             database.dismissSuggestion(id)
-            _suggestions.value = _suggestions.value.filterNot { it.id == id }
+            _suggestions.value = database.getActiveSuggestions()
+            _hiddenSuggestions.value = database.getHiddenSuggestions()
+        }
+    }
+
+    suspend fun restoreSuggestion(id: String) = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            database.restoreSuggestion(id)
+            _suggestions.value = database.getActiveSuggestions()
+            _hiddenSuggestions.value = database.getHiddenSuggestions()
+        }
+    }
+
+    suspend fun deleteSuggestion(id: String) = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            database.deleteSuggestion(id)
+            _suggestions.value = database.getActiveSuggestions()
+            _hiddenSuggestions.value = database.getHiddenSuggestions()
+        }
+    }
+
+    suspend fun clearHiddenSuggestions() = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            database.clearHiddenSuggestions()
+            _hiddenSuggestions.value = emptyList()
         }
     }
 

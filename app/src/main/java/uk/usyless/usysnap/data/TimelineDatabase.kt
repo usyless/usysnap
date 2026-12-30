@@ -50,6 +50,7 @@ class TimelineDatabase private constructor(
                 recreateSchemaLocked(conn)
             } else {
                 ensureSavedChatsTableLocked(conn)
+                ensureSuggestionsSchemaLocked(conn)
             }
             connection = conn
             return conn
@@ -145,11 +146,13 @@ class TimelineDatabase private constructor(
                     location_hint TEXT,
                     source_item_ids_json TEXT NOT NULL DEFAULT '[]',
                     created_at_ms INTEGER NOT NULL,
-                    dismissed INTEGER NOT NULL DEFAULT 0
+                    dismissed INTEGER NOT NULL DEFAULT 0,
+                    dismissed_at_ms INTEGER NOT NULL DEFAULT 0
                 )
                 """.trimIndent(),
             )
             conn.execSQL("CREATE INDEX idx_suggestions_created ON timeline_suggestions(created_at_ms DESC)")
+            conn.execSQL("CREATE INDEX idx_suggestions_dismissed ON timeline_suggestions(dismissed, dismissed_at_ms DESC, created_at_ms DESC)")
             ensureSavedChatsTableLocked(conn)
             conn.execSQL("PRAGMA user_version = $DB_VERSION")
         }
@@ -181,6 +184,24 @@ class TimelineDatabase private constructor(
             conn.execSQL("ALTER TABLE saved_chats ADD COLUMN is_standalone INTEGER NOT NULL DEFAULT 0")
         }
         conn.execSQL("CREATE INDEX IF NOT EXISTS idx_saved_chats_updated ON saved_chats(updated_at_ms DESC)")
+    }
+
+    private fun ensureSuggestionsSchemaLocked(conn: SQLiteConnection) {
+        var hasDismissedAtCol = false
+        conn.prepare("PRAGMA table_info(timeline_suggestions)").use { stmt ->
+            while (stmt.step()) {
+                if (stmt.getText(1) == "dismissed_at_ms") {
+                    hasDismissedAtCol = true
+                    break
+                }
+            }
+        }
+        if (!hasDismissedAtCol) {
+            conn.execSQL("ALTER TABLE timeline_suggestions ADD COLUMN dismissed_at_ms INTEGER NOT NULL DEFAULT 0")
+        }
+        conn.execSQL(
+            "CREATE INDEX IF NOT EXISTS idx_suggestions_dismissed ON timeline_suggestions(dismissed, dismissed_at_ms DESC, created_at_ms DESC)",
+        )
     }
 
     private inline fun <T> withDb(block: (SQLiteConnection) -> T): T = synchronized(dbLock) {
@@ -512,8 +533,8 @@ class TimelineDatabase private constructor(
             conn.prepare(
                 """
                 INSERT OR REPLACE INTO timeline_suggestions
-                    (id, category, title, detail, time_hint, location_hint, source_item_ids_json, created_at_ms, dismissed)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    (id, category, title, detail, time_hint, location_hint, source_item_ids_json, created_at_ms, dismissed, dismissed_at_ms)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """.trimIndent(),
             ).use { stmt ->
                 for (s in suggestions) {
@@ -528,6 +549,7 @@ class TimelineDatabase private constructor(
                     stmt.bindText(7, json.encodeToString(s.sourceItemIds))
                     stmt.bindLong(8, s.createdAtEpochMs)
                     stmt.bindLong(9, if (s.dismissed) 1L else 0L)
+                    stmt.bindLong(10, s.dismissedAtEpochMs ?: if (s.dismissed) s.createdAtEpochMs else 0L)
                     stmt.step()
                 }
             }
@@ -713,15 +735,43 @@ class TimelineDatabase private constructor(
     }
 
     fun getActiveSuggestions(): List<TimelineSuggestion> = withDb { conn ->
-        val result = ArrayList<TimelineSuggestion>()
-        conn.prepare(
+        querySuggestionsLocked(
+            conn,
             """
-            SELECT id, category, title, detail, time_hint, location_hint, source_item_ids_json, created_at_ms, dismissed
+            SELECT id, category, title, detail, time_hint, location_hint, source_item_ids_json, created_at_ms, dismissed, dismissed_at_ms
             FROM timeline_suggestions
             WHERE dismissed = 0
             ORDER BY created_at_ms DESC
             """.trimIndent(),
-        ).use { stmt ->
+        )
+    }
+
+    fun getHiddenSuggestions(): List<TimelineSuggestion> = withDb { conn ->
+        querySuggestionsLocked(
+            conn,
+            """
+            SELECT id, category, title, detail, time_hint, location_hint, source_item_ids_json, created_at_ms, dismissed, dismissed_at_ms
+            FROM timeline_suggestions
+            WHERE dismissed = 1
+            ORDER BY CASE WHEN dismissed_at_ms > 0 THEN dismissed_at_ms ELSE created_at_ms END DESC
+            """.trimIndent(),
+        )
+    }
+
+    fun getAllSuggestions(): List<TimelineSuggestion> = withDb { conn ->
+        querySuggestionsLocked(
+            conn,
+            """
+            SELECT id, category, title, detail, time_hint, location_hint, source_item_ids_json, created_at_ms, dismissed, dismissed_at_ms
+            FROM timeline_suggestions
+            ORDER BY dismissed ASC, created_at_ms DESC
+            """.trimIndent(),
+        )
+    }
+
+    private fun querySuggestionsLocked(conn: SQLiteConnection, sql: String): List<TimelineSuggestion> {
+        val result = ArrayList<TimelineSuggestion>()
+        conn.prepare(sql).use { stmt ->
             while (stmt.step()) {
                 val catName = stmt.getText(1)
                 val category = runCatching { SuggestionCategory.valueOf(catName) }
@@ -729,6 +779,7 @@ class TimelineDatabase private constructor(
                 val sourcesJson = stmt.getText(6)
                 val sources = runCatching { json.decodeFromString<List<String>>(sourcesJson) }
                     .getOrDefault(emptyList())
+                val dismissedAtRaw = stmt.getLong(9)
                 result.add(
                     TimelineSuggestion(
                         id = stmt.getText(0),
@@ -740,21 +791,30 @@ class TimelineDatabase private constructor(
                         sourceItemIds = sources,
                         createdAtEpochMs = stmt.getLong(7),
                         dismissed = stmt.getLong(8) != 0L,
+                        dismissedAtEpochMs = dismissedAtRaw.takeIf { it > 0L },
                     ),
                 )
             }
         }
-        result
+        return result
     }
 
-    fun replaceSuggestions(suggestions: List<TimelineSuggestion>) = withDb { conn ->
+    /**
+     * Replaces only active (`dismissed = 0`) insights while preserving hidden (`dismissed = 1`)
+     * insights so dismissed topics stay suppressed across runs. Also enforces the 30-day TTL
+     * and the 50-item cap on hidden insights so storage never grows unbounded.
+     */
+    fun replaceActiveSuggestions(
+        suggestions: List<TimelineSuggestion>,
+        nowMs: Long = System.currentTimeMillis(),
+    ) = withDb { conn ->
         inWriteTransactionLocked(conn) {
-            conn.execSQL("DELETE FROM timeline_suggestions")
+            conn.execSQL("DELETE FROM timeline_suggestions WHERE dismissed = 0")
             conn.prepare(
                 """
                 INSERT OR REPLACE INTO timeline_suggestions
-                    (id, category, title, detail, time_hint, location_hint, source_item_ids_json, created_at_ms, dismissed)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    (id, category, title, detail, time_hint, location_hint, source_item_ids_json, created_at_ms, dismissed, dismissed_at_ms)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0)
                 """.trimIndent(),
             ).use { stmt ->
                 for (s in suggestions) {
@@ -768,19 +828,87 @@ class TimelineDatabase private constructor(
                     stmt.bindTextOrNull(6, s.locationHint)
                     stmt.bindText(7, json.encodeToString(s.sourceItemIds))
                     stmt.bindLong(8, s.createdAtEpochMs)
-                    stmt.bindLong(9, if (s.dismissed) 1L else 0L)
                     stmt.step()
                 }
+            }
+            pruneSuggestionsLocked(conn, nowMs)
+        }
+    }
+
+    fun pruneExpiredSuggestions(nowMs: Long = System.currentTimeMillis()) = withDb { conn ->
+        inWriteTransactionLocked(conn) {
+            pruneSuggestionsLocked(conn, nowMs)
+        }
+    }
+
+    private fun pruneSuggestionsLocked(conn: SQLiteConnection, nowMs: Long) {
+        val cutoffMs = nowMs - SUGGESTION_RETENTION_MS
+        conn.prepare(
+            """
+            DELETE FROM timeline_suggestions
+            WHERE (dismissed = 0 AND created_at_ms < ?)
+               OR (dismissed = 1 AND (CASE WHEN dismissed_at_ms > 0 THEN dismissed_at_ms ELSE created_at_ms END) < ?)
+            """.trimIndent(),
+        ).use { stmt ->
+            stmt.bindLong(1, cutoffMs)
+            stmt.bindLong(2, cutoffMs)
+            stmt.step()
+        }
+
+        // Enforce a hard ceiling on hidden insights so they never grow infinitely
+        conn.prepare(
+            """
+            DELETE FROM timeline_suggestions
+            WHERE dismissed = 1
+              AND id NOT IN (
+                  SELECT id FROM timeline_suggestions
+                  WHERE dismissed = 1
+                  ORDER BY CASE WHEN dismissed_at_ms > 0 THEN dismissed_at_ms ELSE created_at_ms END DESC
+                  LIMIT ?
+              )
+            """.trimIndent(),
+        ).use { stmt ->
+            stmt.bindLong(1, MAX_HIDDEN_SUGGESTIONS.toLong())
+            stmt.step()
+        }
+    }
+
+    fun dismissSuggestion(id: String, nowMs: Long = System.currentTimeMillis()) = withDb { conn ->
+        inWriteTransactionLocked(conn) {
+            conn.prepare(
+                "UPDATE timeline_suggestions SET dismissed = 1, dismissed_at_ms = ? WHERE id = ?",
+            ).use { stmt ->
+                stmt.bindLong(1, nowMs)
+                stmt.bindText(2, id)
+                stmt.step()
+            }
+            pruneSuggestionsLocked(conn, nowMs)
+        }
+    }
+
+    fun restoreSuggestion(id: String) = withDb { conn ->
+        inWriteTransactionLocked(conn) {
+            conn.prepare(
+                "UPDATE timeline_suggestions SET dismissed = 0, dismissed_at_ms = 0 WHERE id = ?",
+            ).use { stmt ->
+                stmt.bindText(1, id)
+                stmt.step()
             }
         }
     }
 
-    fun dismissSuggestion(id: String) = withDb { conn ->
+    fun deleteSuggestion(id: String) = withDb { conn ->
         inWriteTransactionLocked(conn) {
-            conn.prepare("UPDATE timeline_suggestions SET dismissed = 1 WHERE id = ?").use { stmt ->
+            conn.prepare("DELETE FROM timeline_suggestions WHERE id = ?").use { stmt ->
                 stmt.bindText(1, id)
                 stmt.step()
             }
+        }
+    }
+
+    fun clearHiddenSuggestions() = withDb { conn ->
+        inWriteTransactionLocked(conn) {
+            conn.execSQL("DELETE FROM timeline_suggestions WHERE dismissed = 1")
         }
     }
 
@@ -915,6 +1043,9 @@ class TimelineDatabase private constructor(
     companion object {
         private const val DB_NAME = "usysnap_timeline.db"
         private const val DB_VERSION = 3
+        const val SUGGESTION_RETENTION_DAYS = 30
+        const val SUGGESTION_RETENTION_MS = SUGGESTION_RETENTION_DAYS * 86_400_000L
+        const val MAX_HIDDEN_SUGGESTIONS = 50
 
         private const val SELECT_ALL_ITEMS_SQL = """
             SELECT

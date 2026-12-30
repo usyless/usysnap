@@ -312,7 +312,13 @@ class ModelStorageManager(private val context: Context) {
 
         val EMBEDDING_DOWNLOAD_LINKS: List<ModelDownloadOption> = listOf(
             ModelDownloadOption(
-                title = "EmbeddingGemma 2 Text + Vision 440M (Recommended)",
+                title = "EmbeddingGemma 2 Text + Vision 440M · MT6993 NPU (Recommended)",
+                subtitle = "Direct .litertlm · MediaTek Dimensity 9500 NPU text + vision embeddings (FP16-safe)",
+                url = "https://huggingface.co/usyless/embeddinggemma-2-mt6993-npu/resolve/main/embeddinggemma-2-text-vision-440m_MT6993_FP16SAFE.litertlm?download=true",
+                repoUrl = "https://huggingface.co/usyless/embeddinggemma-2-mt6993-npu/blob/main/embeddinggemma-2-text-vision-440m_MT6993_FP16SAFE.litertlm",
+            ),
+            ModelDownloadOption(
+                title = "EmbeddingGemma 2 Text + Vision 440M (GPU / CPU)",
                 subtitle = "Direct .litertlm · Multimodal text & screenshot embeddings (~517 MB)",
                 url = "https://huggingface.co/litert-community/embeddinggemma-2-text-vision-440m-litert-lm/resolve/main/embeddinggemma-2-text-vision-440m.litertlm?download=true",
                 repoUrl = "https://huggingface.co/litert-community/embeddinggemma-2-text-vision-440m-litert-lm",
@@ -330,5 +336,20 @@ class ModelStorageManager(private val context: Context) {
                 repoUrl = "https://huggingface.co/litert-community/embeddinggemma-2-740m-litert-lm",
             ),
         )
+
+        /**
+         * Returns true when an EmbeddingGemma 2 bundle is compiled for the Find X9 Pro's
+         * MediaTek Dimensity 9500 (MT6993) NPU so NPU is chosen as its default accelerator backend.
+         */
+        fun prefersNpuBackend(
+            displayName: String?,
+            textBackends: List<BackendType> = emptyList(),
+        ): Boolean {
+            if (BackendType.NPU in textBackends) return true
+            val lower = displayName.orEmpty().lowercase()
+            return lower.contains("mt6993") ||
+                lower.contains("_npu") ||
+                lower.contains("-npu")
+        }
     }
 }

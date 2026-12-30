@@ -130,6 +130,9 @@ class MainActivity : ComponentActivity() {
                     onOpenSavedChats = {
                         startActivity(Intent(this@MainActivity, SavedChatsActivity::class.java))
                     },
+                    onOpenInsights = {
+                        startActivity(Intent(this@MainActivity, InsightsActivity::class.java))
+                    },
                 )
             }
         }

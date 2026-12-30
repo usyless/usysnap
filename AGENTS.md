@@ -25,7 +25,7 @@ When modifying or extending this codebase, strictly follow these principles:
      - ColorOS 17 saves native screenshots to `/sdcard/Pictures/Screenshots/` (and legacy screenshots in `/sdcard/DCIM/Screenshots/`). UsySnap has **zero** native screenshot polling or `ContentObserver` loops: `ScreenshotWorkflowController` encodes a lossless PNG in memory and routes it cleanly — tapping **Store in Timeline** saves privately inside `files/photos/` only by default (or also saves to `Pictures/Screenshots/` when `alsoSaveTimelineScreenshotsToGallery` is enabled in Settings), while dismissing, sharing, or editing without storing commits it to `Pictures/Screenshots/` via `MediaStore`.
      - Android 17 enforces a `Self-trigger check` in `VoiceInteractionManagerService` (`VIS self trigger not allowed`) that blocks background `VoiceInteractionService.showSession(..., SHOW_WITH_SCREENSHOT)` calls, so `AccessibilityService.takeScreenshot()` (`canTakeScreenshot="true"`, `canRetrieveWindowContent="false"`, `eventTypes` unset) is the clean, zero-focus-steal, zero-idle-CPU path for hardware-button lossless PNG screenshots.
      - Android's platform SQLite on Find X9 Pro does **not** include the `fts5` module (`SQLiteException: no such module: fts5`). UsySnap uses standalone **`androidx.sqlite:sqlite-bundled`** (`BundledSQLiteDriver`, no Room/KSP overhead, `arm64-v8a` only) to ship the latest SQLite with native **`fts5`** (`tokenize='porter unicode61 remove_diacritics 2'`, `prefix='2 3'`, weighted `bm25()`).
-     - ColorOS 17's `SideGestureDetector` does **not** stream live `onBackProgressed` updates for in-app `TYPE_CALLBACK` (`PredictiveBackHandler` / `OnBackAnimationCallback`), whereas real Activity transitions (`TYPE_CROSS_ACTIVITY`) natively animate live finger-tracked predictive back progress via `CrossActivityBackAnimation` / `CrossBackAnimationExt`. Mind Space Chat (`ui/MindChatActivity.kt`) and Saved Chats (`ui/SavedChatsActivity.kt`) are therefore dedicated `ComponentActivity` screens backed by the process-scoped `ui/MindSpaceCoordinator.kt` in `AppContainer`.
+     - ColorOS 17's `SideGestureDetector` does **not** stream live `onBackProgressed` updates for in-app `TYPE_CALLBACK` (`PredictiveBackHandler` / `OnBackAnimationCallback`), whereas real Activity transitions (`TYPE_CROSS_ACTIVITY`) natively animate live finger-tracked predictive back progress via `CrossActivityBackAnimation` / `CrossBackAnimationExt`. Mind Space Chat (`ui/MindChatActivity.kt`), Saved Chats (`ui/SavedChatsActivity.kt`), Insights (`ui/InsightsActivity.kt`), and Hidden Insights (`ui/HiddenInsightsActivity.kt`) are therefore dedicated `ComponentActivity` screens backed by the process-scoped `ui/MindSpaceCoordinator.kt` in `AppContainer`.
 
 3. **Minimal Permissions & No Network**
    - Never add `INTERNET`, wireless debugging / in-app ADB libraries, `SYSTEM_ALERT_WINDOW`, or `QUERY_ALL_PACKAGES`.
@@ -111,7 +111,7 @@ When modifying or extending this codebase, strictly follow these principles:
 ### ADB Device Commands
 ```bash
 # Install release APK preserving data and permissions
-adb install -r release/UsySnap-v1.2.0-3-release.apk
+adb install -r release/UsySnap-v1.3.0-5-release.apk
 
 # Grant READ_LOGS once (requires ColorOS "Disable permission monitoring" / "Disable system optimisation")
 adb shell pm grant uk.usyless.usysnap android.permission.READ_LOGS

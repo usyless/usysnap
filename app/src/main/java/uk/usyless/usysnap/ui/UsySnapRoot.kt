@@ -52,6 +52,7 @@ fun UsySnapRoot(
     onImportBackup: () -> Unit,
     onRequestTrashScreenshots: (List<TimelineItem>) -> Unit,
     onOpenSavedChats: () -> Unit,
+    onOpenInsights: () -> Unit,
 ) {
     var activeTab by rememberSaveable { mutableStateOf(AppTab.TIMELINE) }
     val snackbarHostState = remember { SnackbarHostState() }
@@ -63,6 +64,7 @@ fun UsySnapRoot(
     val recordingState by viewModel.recordingState.collectAsStateWithLifecycle()
     val timelineItems by viewModel.timelineItems.collectAsStateWithLifecycle()
     val suggestions by viewModel.suggestions.collectAsStateWithLifecycle()
+    val hiddenSuggestions by viewModel.hiddenSuggestions.collectAsStateWithLifecycle()
     val playbackState by viewModel.playbackState.collectAsStateWithLifecycle()
     val indexingState by viewModel.indexingState.collectAsStateWithLifecycle()
     val runtimeStatus by viewModel.modelRuntimeStatus.collectAsStateWithLifecycle()
@@ -172,6 +174,7 @@ fun UsySnapRoot(
                 AppTab.TIMELINE -> TimelineScreen(
                     items = timelineItems,
                     suggestions = suggestions,
+                    hiddenSuggestionsCount = hiddenSuggestions.size,
                     settings = settings,
                     playbackState = playbackState,
                     recordingState = recordingState,
@@ -189,9 +192,9 @@ fun UsySnapRoot(
                     onCancelSearch = viewModel::cancelSearch,
                     onClearSearch = viewModel::clearSearch,
                     onOpenChatHistory = onOpenSavedChats,
+                    onOpenInsights = onOpenInsights,
                     onUnloadWarmModels = viewModel::unloadWarmModels,
                     onToggleIndexing = viewModel::toggleIndexing,
-                    onDismissSuggestion = viewModel::dismissSuggestion,
                     onTogglePlay = viewModel::togglePlay,
                     onSeek = viewModel::seekPlay,
                     onRename = viewModel::renameItem,

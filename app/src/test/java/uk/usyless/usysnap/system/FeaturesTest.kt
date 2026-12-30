@@ -1,15 +1,20 @@
 package uk.usyless.usysnap.system
 
+import com.google.ai.edge.litertlm.BackendType
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import uk.usyless.usysnap.ai.ModelStorageManager
+import uk.usyless.usysnap.ai.SuggestionDeduplicator
 import uk.usyless.usysnap.data.AppSettings
 import uk.usyless.usysnap.data.ProcessingStatus
+import uk.usyless.usysnap.data.SuggestionCategory
 import uk.usyless.usysnap.data.TimelineItem
 import uk.usyless.usysnap.data.TimelineItemType
+import uk.usyless.usysnap.data.TimelineSuggestion
 import uk.usyless.usysnap.data.countUnindexedItems
 import uk.usyless.usysnap.data.isItemUnindexed
 import java.time.Instant
@@ -172,5 +177,92 @@ class FeaturesTest {
                 hasEmbedModel = true,
             ),
         )
+    }
+
+    @Test
+    fun recommendedEmbeddingModelUsesMt6993NpuDefault() {
+        val recommended = ModelStorageManager.EMBEDDING_DOWNLOAD_LINKS.first()
+        assertEquals(
+            "https://huggingface.co/usyless/embeddinggemma-2-mt6993-npu/resolve/main/embeddinggemma-2-text-vision-440m_MT6993_FP16SAFE.litertlm?download=true",
+            recommended.url,
+        )
+        assertEquals(
+            "https://huggingface.co/usyless/embeddinggemma-2-mt6993-npu/blob/main/embeddinggemma-2-text-vision-440m_MT6993_FP16SAFE.litertlm",
+            recommended.repoUrl,
+        )
+
+        assertTrue(
+            ModelStorageManager.prefersNpuBackend(
+                "embeddinggemma-2-text-vision-440m_MT6993_FP16SAFE.litertlm",
+            ),
+        )
+        assertTrue(
+            ModelStorageManager.prefersNpuBackend(
+                "custom-embedding.litertlm",
+                listOf(BackendType.NPU, BackendType.CPU),
+            ),
+        )
+        assertFalse(
+            ModelStorageManager.prefersNpuBackend(
+                "embeddinggemma-2-text-vision-440m.litertlm",
+                listOf(BackendType.GPU, BackendType.CPU),
+            ),
+        )
+    }
+
+    @Test
+    fun suggestionDeduplicatorSuppressesHiddenAndAllowsDistinctTopics() {
+        val hidden = listOf(
+            TimelineSuggestion(
+                id = "h1",
+                category = SuggestionCategory.ACTION_ITEM,
+                title = "Call dentist about cleaning",
+                detail = "Follow up with Dr. Smith for Tuesday teeth cleaning appointment.",
+                sourceItemIds = listOf("item-1"),
+                createdAtEpochMs = refMs,
+                dismissed = true,
+                dismissedAtEpochMs = refMs + 1000L,
+            ),
+        )
+
+        val exactRepeat = TimelineSuggestion(
+            id = "c1",
+            category = SuggestionCategory.ACTION_ITEM,
+            title = "Call dentist about cleaning!",
+            detail = "Book dental appointment.",
+            sourceItemIds = listOf("item-1"),
+            createdAtEpochMs = refMs + 2000L,
+        )
+        val rephrasedSameSource = TimelineSuggestion(
+            id = "c2",
+            category = SuggestionCategory.ACTION_ITEM,
+            title = "Book teeth cleaning",
+            detail = "Follow up with Dr. Smith on Tuesday for appointment.",
+            sourceItemIds = listOf("item-1"),
+            createdAtEpochMs = refMs + 2000L,
+        )
+        val distinctSameSource = TimelineSuggestion(
+            id = "c3",
+            category = SuggestionCategory.ACTION_ITEM,
+            title = "Buy weekend groceries",
+            detail = "Pick up milk and vegetables for Saturday dinner.",
+            sourceItemIds = listOf("item-1"),
+            createdAtEpochMs = refMs + 2000L,
+        )
+        val duplicateInBatch = TimelineSuggestion(
+            id = "c4",
+            category = SuggestionCategory.ACTION_ITEM,
+            title = "Buy weekend groceries",
+            detail = "Get milk and vegetables.",
+            sourceItemIds = listOf("item-1"),
+            createdAtEpochMs = refMs + 2000L,
+        )
+
+        val filtered = SuggestionDeduplicator.filterFreshSuggestions(
+            candidates = listOf(exactRepeat, rephrasedSameSource, distinctSameSource, duplicateInBatch),
+            hidden = hidden,
+            maxResults = 5,
+        )
+        assertEquals(listOf("c3"), filtered.map { it.id })
     }
 }
