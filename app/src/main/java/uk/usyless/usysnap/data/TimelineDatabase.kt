@@ -657,6 +657,45 @@ class TimelineDatabase private constructor(
             stmt.bindText(1, id)
             stmt.step()
         }
+        pruneOrphanedSuggestionsForItemLocked(conn, id)
+    }
+
+    /**
+     * Removes [deletedItemId] from any suggestion's source list; if a suggestion originally cited
+     * source captures and all of them have been deleted, remove that orphaned suggestion too.
+     */
+    private fun pruneOrphanedSuggestionsForItemLocked(conn: SQLiteConnection, deletedItemId: String) {
+        val toDelete = ArrayList<String>()
+        val toUpdate = ArrayList<Pair<String, String>>()
+        conn.prepare("SELECT id, source_item_ids_json FROM timeline_suggestions").use { stmt ->
+            while (stmt.step()) {
+                val sid = stmt.getText(0)
+                val sourcesJson = stmt.getText(1)
+                if (!sourcesJson.contains(deletedItemId)) continue
+                val sources = runCatching { json.decodeFromString<List<String>>(sourcesJson) }
+                    .getOrDefault(emptyList())
+                if (deletedItemId !in sources) continue
+                val remaining = sources.filterNot { it == deletedItemId }
+                if (remaining.isEmpty()) {
+                    toDelete.add(sid)
+                } else {
+                    toUpdate.add(sid to json.encodeToString(remaining))
+                }
+            }
+        }
+        for (sid in toDelete) {
+            conn.prepare("DELETE FROM timeline_suggestions WHERE id = ?").use { stmt ->
+                stmt.bindText(1, sid)
+                stmt.step()
+            }
+        }
+        for ((sid, updatedJson) in toUpdate) {
+            conn.prepare("UPDATE timeline_suggestions SET source_item_ids_json = ? WHERE id = ?").use { stmt ->
+                stmt.bindText(1, updatedJson)
+                stmt.bindText(2, sid)
+                stmt.step()
+            }
+        }
     }
 
     /**
@@ -800,16 +839,15 @@ class TimelineDatabase private constructor(
     }
 
     /**
-     * Replaces only active (`dismissed = 0`) insights while preserving hidden (`dismissed = 1`)
-     * insights so dismissed topics stay suppressed across runs. Also enforces the 30-day TTL
-     * and the 50-item cap on hidden insights so storage never grows unbounded.
+     * Appends/merges newly extracted active (`dismissed = 0`) insights WITHOUT deleting existing
+     * active or hidden insights, then enforces the 30-day TTL and active/hidden count ceilings so
+     * storage stays cleanly bounded.
      */
-    fun replaceActiveSuggestions(
+    fun addActiveSuggestions(
         suggestions: List<TimelineSuggestion>,
         nowMs: Long = System.currentTimeMillis(),
     ) = withDb { conn ->
         inWriteTransactionLocked(conn) {
-            conn.execSQL("DELETE FROM timeline_suggestions WHERE dismissed = 0")
             conn.prepare(
                 """
                 INSERT OR REPLACE INTO timeline_suggestions
@@ -855,7 +893,23 @@ class TimelineDatabase private constructor(
             stmt.step()
         }
 
-        // Enforce a hard ceiling on hidden insights so they never grow infinitely
+        // Enforce generous ceilings on both active and hidden insights so they never grow infinitely
+        conn.prepare(
+            """
+            DELETE FROM timeline_suggestions
+            WHERE dismissed = 0
+              AND id NOT IN (
+                  SELECT id FROM timeline_suggestions
+                  WHERE dismissed = 0
+                  ORDER BY created_at_ms DESC
+                  LIMIT ?
+              )
+            """.trimIndent(),
+        ).use { stmt ->
+            stmt.bindLong(1, MAX_ACTIVE_SUGGESTIONS.toLong())
+            stmt.step()
+        }
+
         conn.prepare(
             """
             DELETE FROM timeline_suggestions
@@ -1045,7 +1099,8 @@ class TimelineDatabase private constructor(
         private const val DB_VERSION = 3
         const val SUGGESTION_RETENTION_DAYS = 30
         const val SUGGESTION_RETENTION_MS = SUGGESTION_RETENTION_DAYS * 86_400_000L
-        const val MAX_HIDDEN_SUGGESTIONS = 50
+        const val MAX_ACTIVE_SUGGESTIONS = 50
+        const val MAX_HIDDEN_SUGGESTIONS = 100
 
         private const val SELECT_ALL_ITEMS_SQL = """
             SELECT

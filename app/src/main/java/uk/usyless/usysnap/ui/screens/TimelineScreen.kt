@@ -39,6 +39,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
+import androidx.compose.material3.AssistChipDefaults
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -47,6 +48,7 @@ import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -1211,15 +1213,29 @@ private fun ManualIndexingBar(
     val hasError = !indexingState.isRunning &&
         indexingState.phase == IndexingPhase.ERROR &&
         !indexingState.lastError.isNullOrBlank()
+    val containerColor = when {
+        isCancelling -> MaterialTheme.colorScheme.secondaryContainer
+        indexingState.isRunning -> MaterialTheme.colorScheme.primaryContainer
+        hasError -> MaterialTheme.colorScheme.errorContainer
+        else -> MaterialTheme.colorScheme.surfaceContainerHigh
+    }
+    val contentColor = when {
+        isCancelling -> MaterialTheme.colorScheme.onSecondaryContainer
+        indexingState.isRunning -> MaterialTheme.colorScheme.onPrimaryContainer
+        hasError -> MaterialTheme.colorScheme.onErrorContainer
+        else -> MaterialTheme.colorScheme.onSurface
+    }
+    val secondaryContentColor = when {
+        isCancelling -> MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.8f)
+        indexingState.isRunning -> MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f)
+        hasError -> MaterialTheme.colorScheme.onErrorContainer
+        else -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
     Card(
         shape = RoundedCornerShape(24.dp),
         colors = CardDefaults.cardColors(
-            containerColor = when {
-                isCancelling -> MaterialTheme.colorScheme.secondaryContainer
-                indexingState.isRunning -> MaterialTheme.colorScheme.primaryContainer
-                hasError -> MaterialTheme.colorScheme.errorContainer
-                else -> MaterialTheme.colorScheme.surfaceContainerHigh
-            },
+            containerColor = containerColor,
+            contentColor = contentColor,
         ),
         modifier = Modifier.fillMaxWidth(),
     ) {
@@ -1245,11 +1261,7 @@ private fun ManualIndexingBar(
                         },
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.Bold,
-                        color = if (hasError) {
-                            MaterialTheme.colorScheme.onErrorContainer
-                        } else {
-                            MaterialTheme.colorScheme.onSurface
-                        },
+                        color = contentColor,
                     )
                     Text(
                         text = when {
@@ -1259,15 +1271,11 @@ private fun ManualIndexingBar(
                             !modelsReady -> "Add Gemma 4 E4B & EmbeddingGemma 2 in Settings (100% offline, zero idle battery)."
                             !hasGemma -> "EmbeddingGemma 2 ready · Add Gemma 4 E4B for transcription & Q&A."
                             !hasEmbed -> "Gemma 4 E4B ready · Add EmbeddingGemma 2 for semantic search."
-                            pendingCount == 0 && totalItems > 0 -> "Up to date. Tap Insights to refresh Mind Space suggestions."
+                            pendingCount == 0 && totalItems > 0 -> "Up to date. Tap Insights to scan recent captures for new highlights."
                             else -> "Runs only when you toggle it on. Models unload automatically when finished."
                         },
                         style = MaterialTheme.typography.bodySmall,
-                        color = if (hasError) {
-                            MaterialTheme.colorScheme.onErrorContainer
-                        } else {
-                            MaterialTheme.colorScheme.onSurfaceVariant
-                        },
+                        color = secondaryContentColor,
                     )
                 }
 
@@ -1702,10 +1710,18 @@ internal fun StructuredAnswerCard(
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     answer.datesOrTimes.forEach { time ->
-                        InfoBadge("Time: $time")
+                        InfoBadge(
+                            text = "Time: $time",
+                            containerColor = MaterialTheme.colorScheme.surface,
+                            contentColor = MaterialTheme.colorScheme.onSurface,
+                        )
                     }
                     answer.locations.forEach { place ->
-                        InfoBadge("Place: $place")
+                        InfoBadge(
+                            text = "Place: $place",
+                            containerColor = MaterialTheme.colorScheme.surface,
+                            contentColor = MaterialTheme.colorScheme.onSurface,
+                        )
                     }
                 }
             }
@@ -1724,6 +1740,11 @@ internal fun StructuredAnswerCard(
                     answer.citedItems.forEach { item ->
                         AssistChip(
                             onClick = { onOpenItem(item) },
+                            colors = AssistChipDefaults.assistChipColors(
+                                containerColor = MaterialTheme.colorScheme.surface,
+                                labelColor = MaterialTheme.colorScheme.onSurface,
+                                leadingIconContentColor = MaterialTheme.colorScheme.primary,
+                            ),
                             label = {
                                 Text(
                                     text = item.title,
@@ -2452,6 +2473,7 @@ internal fun TimelineDetailDialog(
                     Surface(
                         shape = RoundedCornerShape(16.dp),
                         color = MaterialTheme.colorScheme.secondaryContainer,
+                        contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Text(
@@ -2519,8 +2541,8 @@ internal fun TimelineDetailDialog(
                     }
                     Surface(
                         shape = RoundedCornerShape(18.dp),
-                        color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.65f),
-                        contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        contentColor = MaterialTheme.colorScheme.onSurface,
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Column(
@@ -2531,6 +2553,7 @@ internal fun TimelineDetailDialog(
                                 text = "Schedule ($activeTime)",
                                 style = MaterialTheme.typography.labelLarge,
                                 fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.primary,
                             )
                             if (item.signals.datesOrTimes.size > 1) {
                                 FlowRow(
@@ -2541,6 +2564,12 @@ internal fun TimelineDetailDialog(
                                         FilterChip(
                                             selected = idx == selectedTimeIndex,
                                             onClick = { selectedTimeIndex = idx },
+                                            colors = FilterChipDefaults.filterChipColors(
+                                                containerColor = MaterialTheme.colorScheme.surface,
+                                                labelColor = MaterialTheme.colorScheme.onSurface,
+                                                selectedContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                                                selectedLabelColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                                            ),
                                             label = { Text(timeStr) },
                                         )
                                     }
@@ -2688,11 +2717,15 @@ private fun StatusPill(
 }
 
 @Composable
-private fun InfoBadge(text: String) {
+private fun InfoBadge(
+    text: String,
+    containerColor: androidx.compose.ui.graphics.Color = MaterialTheme.colorScheme.secondaryContainer,
+    contentColor: androidx.compose.ui.graphics.Color = MaterialTheme.colorScheme.onSecondaryContainer,
+) {
     Surface(
         shape = RoundedCornerShape(8.dp),
-        color = MaterialTheme.colorScheme.secondaryContainer,
-        contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+        color = containerColor,
+        contentColor = contentColor,
     ) {
         Text(
             text = text,

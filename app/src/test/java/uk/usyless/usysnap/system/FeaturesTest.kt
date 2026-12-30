@@ -260,9 +260,25 @@ class FeaturesTest {
 
         val filtered = SuggestionDeduplicator.filterFreshSuggestions(
             candidates = listOf(exactRepeat, rephrasedSameSource, distinctSameSource, duplicateInBatch),
-            hidden = hidden,
-            maxResults = 5,
+            existing = hidden,
         )
         assertEquals(listOf("c3"), filtered.map { it.id })
+
+        // Verify 10+ distinct new insights are all retained (no artificial 5-item cap)
+        val manyDistinct = (1..10).map { i ->
+            TimelineSuggestion(
+                id = "new-$i",
+                category = SuggestionCategory.ACTION_ITEM,
+                title = "Task number $i for project alpha$i",
+                detail = "Complete unique deliverable $i before Friday deadline.",
+                sourceItemIds = listOf("src-$i"),
+                createdAtEpochMs = refMs + i * 1000L,
+            )
+        }
+        val keptAll = SuggestionDeduplicator.filterFreshSuggestions(
+            candidates = manyDistinct,
+            existing = hidden,
+        )
+        assertEquals(10, keptAll.size)
     }
 }

@@ -538,6 +538,8 @@ class TimelineRepository(
                 target.thumbFileName?.let { File(thumbsDir, it).delete() }
                 database.deleteItem(id)
                 _items.value = _items.value.filterNot { it.id == id }
+                _suggestions.value = database.getActiveSuggestions()
+                _hiddenSuggestions.value = database.getHiddenSuggestions()
             }
         }
     }
@@ -688,9 +690,10 @@ class TimelineRepository(
         }
     }
 
-    suspend fun replaceSuggestions(suggestions: List<TimelineSuggestion>) = withContext(Dispatchers.IO) {
+    suspend fun addSuggestions(suggestions: List<TimelineSuggestion>) = withContext(Dispatchers.IO) {
+        if (suggestions.isEmpty()) return@withContext
         mutex.withLock {
-            database.replaceActiveSuggestions(suggestions)
+            database.addActiveSuggestions(suggestions)
             _suggestions.value = database.getActiveSuggestions()
             _hiddenSuggestions.value = database.getHiddenSuggestions()
         }

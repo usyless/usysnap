@@ -33,6 +33,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
+import androidx.compose.material3.AssistChipDefaults
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -460,8 +461,10 @@ private fun InsightsScreenContent(
                             .padding(top = 4.dp),
                     ) {
                         Text(
-                            text = "Generated from up to 12 indexed captures in the last 14 days (up to 5 active). " +
-                                "Hiding an insight suppresses it on future runs for ${TimelineDatabase.SUGGESTION_RETENTION_DAYS} days (max ${TimelineDatabase.MAX_HIDDEN_SUGGESTIONS} hidden).",
+                            text = "New captures add insights incrementally without replacing existing ones. " +
+                                "Active insights (up to ${TimelineDatabase.MAX_ACTIVE_SUGGESTIONS}) and hidden insights " +
+                                "(up to ${TimelineDatabase.MAX_HIDDEN_SUGGESTIONS}) auto-expire after " +
+                                "${TimelineDatabase.SUGGESTION_RETENTION_DAYS} days.",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.padding(14.dp),
@@ -494,30 +497,17 @@ internal fun InsightFullCard(
     val cardBg = if (isHiddenView) {
         MaterialTheme.colorScheme.surfaceContainerLow
     } else {
-        when (suggestion.category) {
-            SuggestionCategory.ACTION_ITEM -> MaterialTheme.colorScheme.primaryContainer
-            SuggestionCategory.UPCOMING -> MaterialTheme.colorScheme.tertiaryContainer
-            SuggestionCategory.LOCATION -> MaterialTheme.colorScheme.secondaryContainer
-            SuggestionCategory.IDEA, SuggestionCategory.NOTE -> MaterialTheme.colorScheme.surfaceContainerHigh
-        }
+        MaterialTheme.colorScheme.surfaceContainerHigh
     }
-    val cardFg = if (isHiddenView) {
-        MaterialTheme.colorScheme.onSurface
-    } else {
-        when (suggestion.category) {
-            SuggestionCategory.ACTION_ITEM -> MaterialTheme.colorScheme.onPrimaryContainer
-            SuggestionCategory.UPCOMING -> MaterialTheme.colorScheme.onTertiaryContainer
-            SuggestionCategory.LOCATION -> MaterialTheme.colorScheme.onSecondaryContainer
-            SuggestionCategory.IDEA, SuggestionCategory.NOTE -> MaterialTheme.colorScheme.onSurface
-        }
-    }
+    val cardFg = MaterialTheme.colorScheme.onSurface
+    val mutedFg = MaterialTheme.colorScheme.onSurfaceVariant
     val badgeBg = if (isHiddenView) {
         MaterialTheme.colorScheme.surfaceContainerHighest
     } else {
         when (suggestion.category) {
-            SuggestionCategory.ACTION_ITEM -> MaterialTheme.colorScheme.primary
-            SuggestionCategory.UPCOMING -> MaterialTheme.colorScheme.tertiary
-            SuggestionCategory.LOCATION -> MaterialTheme.colorScheme.secondary
+            SuggestionCategory.ACTION_ITEM -> MaterialTheme.colorScheme.primaryContainer
+            SuggestionCategory.UPCOMING -> MaterialTheme.colorScheme.tertiaryContainer
+            SuggestionCategory.LOCATION -> MaterialTheme.colorScheme.secondaryContainer
             SuggestionCategory.IDEA, SuggestionCategory.NOTE -> MaterialTheme.colorScheme.surfaceContainerHighest
         }
     }
@@ -525,9 +515,9 @@ internal fun InsightFullCard(
         MaterialTheme.colorScheme.onSurfaceVariant
     } else {
         when (suggestion.category) {
-            SuggestionCategory.ACTION_ITEM -> MaterialTheme.colorScheme.onPrimary
-            SuggestionCategory.UPCOMING -> MaterialTheme.colorScheme.onTertiary
-            SuggestionCategory.LOCATION -> MaterialTheme.colorScheme.onSecondary
+            SuggestionCategory.ACTION_ITEM -> MaterialTheme.colorScheme.onPrimaryContainer
+            SuggestionCategory.UPCOMING -> MaterialTheme.colorScheme.onTertiaryContainer
+            SuggestionCategory.LOCATION -> MaterialTheme.colorScheme.onSecondaryContainer
             SuggestionCategory.IDEA, SuggestionCategory.NOTE -> MaterialTheme.colorScheme.onSurface
         }
     }
@@ -587,7 +577,7 @@ internal fun InsightFullCard(
                     Text(
                         text = timestampText,
                         style = MaterialTheme.typography.labelSmall,
-                        color = cardFg.copy(alpha = 0.72f),
+                        color = mutedFg,
                     )
                 }
 
@@ -599,7 +589,7 @@ internal fun InsightFullCard(
                         Icon(
                             painter = painterResource(R.drawable.ic_visibility_off),
                             contentDescription = "Hide insight",
-                            tint = cardFg,
+                            tint = mutedFg,
                             modifier = Modifier.size(18.dp),
                         )
                     }
@@ -615,6 +605,7 @@ internal fun InsightFullCard(
             Text(
                 text = suggestion.detail,
                 style = MaterialTheme.typography.bodyMedium,
+                color = mutedFg,
             )
 
             if (!suggestion.timeHint.isNullOrBlank() || !suggestion.locationHint.isNullOrBlank()) {
@@ -626,7 +617,7 @@ internal fun InsightFullCard(
                     text = hintLine,
                     style = MaterialTheme.typography.labelMedium,
                     fontWeight = FontWeight.Medium,
-                    color = cardFg.copy(alpha = 0.85f),
+                    color = MaterialTheme.colorScheme.primary,
                 )
             }
 
@@ -638,6 +629,11 @@ internal fun InsightFullCard(
                     resolvedSources.forEach { source ->
                         AssistChip(
                             onClick = { onOpenSourceItem(source) },
+                            colors = AssistChipDefaults.assistChipColors(
+                                containerColor = MaterialTheme.colorScheme.surface,
+                                labelColor = MaterialTheme.colorScheme.onSurface,
+                                leadingIconContentColor = MaterialTheme.colorScheme.primary,
+                            ),
                             leadingIcon = {
                                 Icon(
                                     painter = painterResource(
@@ -672,78 +668,58 @@ internal fun InsightFullCard(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Surface(
-                        shape = RoundedCornerShape(50),
-                        color = badgeBg.copy(alpha = 0.16f),
-                        contentColor = cardFg,
-                        modifier = Modifier
-                            .weight(1f)
-                            .clip(RoundedCornerShape(50))
-                            .clickable {
-                                val ok = ScheduleIntentHelper.launchCalendarEvent(
-                                    context = context,
-                                    title = suggestion.title,
-                                    description = suggestion.detail,
-                                    location = suggestion.locationHint,
-                                    timeHint = suggestion.timeHint,
-                                    referenceEpochMs = refMs,
-                                )
-                                if (!ok) onScheduleFeedback("No Calendar app found")
-                            },
+                    FilledTonalButton(
+                        onClick = {
+                            val ok = ScheduleIntentHelper.launchCalendarEvent(
+                                context = context,
+                                title = suggestion.title,
+                                description = suggestion.detail,
+                                location = suggestion.locationHint,
+                                timeHint = suggestion.timeHint,
+                                referenceEpochMs = refMs,
+                            )
+                            if (!ok) onScheduleFeedback("No Calendar app found")
+                        },
+                        modifier = Modifier.weight(1f),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
                     ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.Center,
-                        ) {
-                            Icon(
-                                painter = painterResource(R.drawable.ic_calendar),
-                                contentDescription = null,
-                                modifier = Modifier.size(15.dp),
-                            )
-                            Spacer(modifier = Modifier.width(5.dp))
-                            Text(
-                                text = "Calendar",
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                        }
+                        Icon(
+                            painter = painterResource(R.drawable.ic_calendar),
+                            contentDescription = null,
+                            modifier = Modifier.size(15.dp),
+                        )
+                        Spacer(modifier = Modifier.width(5.dp))
+                        Text(
+                            text = "Calendar",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                        )
                     }
-                    Surface(
-                        shape = RoundedCornerShape(50),
-                        color = badgeBg.copy(alpha = 0.16f),
-                        contentColor = cardFg,
-                        modifier = Modifier
-                            .weight(1f)
-                            .clip(RoundedCornerShape(50))
-                            .clickable {
-                                val ok = ScheduleIntentHelper.launchGoogleTask(
-                                    context = context,
-                                    title = suggestion.title,
-                                    details = suggestion.detail,
-                                    timeHint = suggestion.timeHint,
-                                    location = suggestion.locationHint,
-                                )
-                                if (!ok) onScheduleFeedback("No Tasks app found")
-                            },
+                    FilledTonalButton(
+                        onClick = {
+                            val ok = ScheduleIntentHelper.launchGoogleTask(
+                                context = context,
+                                title = suggestion.title,
+                                details = suggestion.detail,
+                                timeHint = suggestion.timeHint,
+                                location = suggestion.locationHint,
+                            )
+                            if (!ok) onScheduleFeedback("No Tasks app found")
+                        },
+                        modifier = Modifier.weight(1f),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
                     ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.Center,
-                        ) {
-                            Icon(
-                                painter = painterResource(R.drawable.ic_task),
-                                contentDescription = null,
-                                modifier = Modifier.size(15.dp),
-                            )
-                            Spacer(modifier = Modifier.width(5.dp))
-                            Text(
-                                text = "Task",
-                                style = MaterialTheme.typography.labelMedium,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                        }
+                        Icon(
+                            painter = painterResource(R.drawable.ic_task),
+                            contentDescription = null,
+                            modifier = Modifier.size(15.dp),
+                        )
+                        Spacer(modifier = Modifier.width(5.dp))
+                        Text(
+                            text = "Task",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                        )
                     }
                 }
             }

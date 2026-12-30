@@ -21,13 +21,13 @@ object SuggestionDeduplicator {
 
     fun filterFreshSuggestions(
         candidates: List<TimelineSuggestion>,
-        hidden: List<TimelineSuggestion>,
-        maxResults: Int = 5,
+        existing: List<TimelineSuggestion>,
+        maxResults: Int = Int.MAX_VALUE,
     ): List<TimelineSuggestion> {
-        val kept = ArrayList<TimelineSuggestion>(minOf(candidates.size, maxResults))
+        val kept = ArrayList<TimelineSuggestion>(candidates.size)
         for (candidate in candidates) {
             if (kept.size >= maxResults) break
-            if (isDuplicateOfAny(candidate, hidden)) continue
+            if (isDuplicateOfAny(candidate, existing)) continue
             if (isDuplicateOfAny(candidate, kept)) continue
             kept.add(candidate)
         }
@@ -47,6 +47,10 @@ object SuggestionDeduplicator {
         val normTitleB = normalizeExact(b.title)
         if (normTitleA.isNotEmpty() && normTitleA == normTitleB) return true
 
+        val sharesSource = a.sourceItemIds.isNotEmpty() &&
+            b.sourceItemIds.isNotEmpty() &&
+            a.sourceItemIds.any { it in b.sourceItemIds }
+
         val titleTokensA = tokenize(a.title)
         val titleTokensB = tokenize(b.title)
         if (titleTokensA.isNotEmpty() && titleTokensB.isNotEmpty()) {
@@ -55,14 +59,18 @@ object SuggestionDeduplicator {
             val unionSize = titleTokensA.size + titleTokensB.size - inter
             val jaccard = inter.toDouble() / unionSize.coerceAtLeast(1).toDouble()
             val containment = inter.toDouble() / minSize.coerceAtLeast(1).toDouble()
-            if (inter >= 2 && (jaccard >= 0.55 || containment >= 0.75)) {
-                return true
+            if (sharesSource) {
+                if (inter >= 2 && (jaccard >= 0.55 || containment >= 0.75)) {
+                    return true
+                }
+            } else {
+                // Across distinct captures, require tighter title similarity so similarly structured
+                // items (e.g. two different appointments or project tasks) are not collapsed together.
+                if (inter >= 2 && jaccard >= 0.70) {
+                    return true
+                }
             }
         }
-
-        val sharesSource = a.sourceItemIds.isNotEmpty() &&
-            b.sourceItemIds.isNotEmpty() &&
-            a.sourceItemIds.any { it in b.sourceItemIds }
 
         if (sharesSource) {
             val bodyTokensA = tokenize("${a.title} ${a.detail}")

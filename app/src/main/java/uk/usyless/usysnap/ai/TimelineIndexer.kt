@@ -209,7 +209,7 @@ class TimelineIndexer(
         embedPath: String?,
         forceSuggestionsRefresh: Boolean,
     ) {
-        var extractedAny = false
+        val newlyExtractedIds = LinkedHashSet<String>()
         try {
             // Re-sync with SQLite, recover any rows interrupted by a prior force-stop/crash,
             // and prune any missing voice notes or system-deleted screenshots before indexing.
@@ -337,7 +337,7 @@ class TimelineIndexer(
                                         )
                                     }
                                     Log.i(TAG, "Extracted ${item.type.name} ${item.id} in ${System.currentTimeMillis() - itemStartMs} ms")
-                                    extractedAny = true
+                                    newlyExtractedIds.add(item.id)
                                 } catch (ce: CancellationException) {
                                     repository.updateProcessingStatus(item.id, ProcessingStatus.NONE)
                                     throw ce
@@ -357,24 +357,28 @@ class TimelineIndexer(
 
                             currentCoroutineContext().ensureActive()
 
-                            // Generate fresh Mind Space suggestions while Gemma 4 is already warm in GPU RAM
+                            // Generate incremental Mind Space insights while Gemma 4 is already warm in GPU RAM.
+                            // On normal indexing runs, ONLY newly extracted items are scanned and merged into
+                            // existing active insights so older still-relevant insights are never wiped.
                             val latestIndexed = repository.items.value.filter { !it.contentText.isNullOrBlank() }
                             val stillNeverGenerated = repository.suggestions.value.isEmpty() &&
                                 repository.hiddenSuggestions.value.isEmpty()
                             val shouldRefreshSuggestions = latestIndexed.isNotEmpty() &&
-                                (extractedAny || forceSuggestionsRefresh || stillNeverGenerated)
+                                (newlyExtractedIds.isNotEmpty() || forceSuggestionsRefresh || stillNeverGenerated)
 
                             if (shouldRefreshSuggestions) {
-                                _state.value = IndexingState(
-                                    isRunning = true,
-                                    phase = IndexingPhase.GENERATING_SUGGESTIONS,
-                                    completedCount = 0,
-                                    totalCount = 1,
-                                    currentDetail = "Generating Mind Space suggestions with Gemma 4…",
-                                )
+                                val targetPool = if (forceSuggestionsRefresh || newlyExtractedIds.isEmpty()) {
+                                    val fourteenDaysAgo = System.currentTimeMillis() - 14L * 86_400_000L
+                                    latestIndexed
+                                        .filter { it.createdAtEpochMs >= fourteenDaysAgo }
+                                        .ifEmpty { latestIndexed }
+                                        .take(MAX_MANUAL_REFRESH_ITEMS)
+                                } else {
+                                    latestIndexed.filter { it.id in newlyExtractedIds }
+                                }
                                 generateSuggestionsWithRunner(
                                     gemma = gemma,
-                                    indexedItems = latestIndexed,
+                                    targetItems = targetPool,
                                 )
                             }
                         }
@@ -830,109 +834,133 @@ class TimelineIndexer(
 
     private suspend fun generateSuggestionsWithRunner(
         gemma: GemmaSessionRunner,
-        indexedItems: List<TimelineItem>,
+        targetItems: List<TimelineItem>,
     ) {
+        if (targetItems.isEmpty()) return
         val startMs = System.currentTimeMillis()
         val nowMs = startMs
-        val fourteenDaysAgo = nowMs - 14L * 86_400_000L
-        val recentPool = indexedItems
-            .filter { it.createdAtEpochMs >= fourteenDaysAgo }
-            .ifEmpty { indexedItems }
-            .take(12)
-
         val nowLabel = FULL_TIME_FORMAT.format(Instant.ofEpochMilli(nowMs).atZone(ZoneId.systemDefault()))
-        val hiddenSuggestions = repository.hiddenSuggestions.value
-        val hiddenBlock = if (hiddenSuggestions.isNotEmpty()) {
-            val lines = hiddenSuggestions.take(20).joinToString("\n") { h ->
-                "- [${h.category.name}] ${h.title}: ${h.detail.take(80)}"
+
+        val batches = targetItems.chunked(SUGGESTION_BATCH_SIZE)
+        val knownExisting = ArrayList<TimelineSuggestion>(
+            repository.suggestions.value.size + repository.hiddenSuggestions.value.size + targetItems.size,
+        ).apply {
+            addAll(repository.suggestions.value)
+            addAll(repository.hiddenSuggestions.value)
+        }
+        val mergedNewInsights = ArrayList<TimelineSuggestion>()
+
+        batches.forEachIndexed { batchIdx, batch ->
+            currentCoroutineContext().ensureActive()
+            _state.value = IndexingState(
+                isRunning = true,
+                phase = IndexingPhase.GENERATING_SUGGESTIONS,
+                completedCount = batchIdx,
+                totalCount = batches.size,
+                currentDetail = if (batches.size > 1) {
+                    "Finding Mind Space insights (batch ${batchIdx + 1}/${batches.size})…"
+                } else {
+                    "Finding Mind Space insights with Gemma 4…"
+                },
+            )
+
+            val avoidBlock = if (knownExisting.isNotEmpty()) {
+                val lines = knownExisting.take(25).joinToString("\n") { s ->
+                    "- [${s.category.name}] ${s.title}: ${s.detail.take(70)}"
+                }
+                "\n\nAlready tracked or hidden by the user (DO NOT repeat or rephrase these):\n$lines"
+            } else {
+                ""
             }
-            "\n\nAlready hidden/dismissed by the user (DO NOT repeat or rephrase these topics):\n$lines"
-        } else {
-            ""
+
+            val entriesContext = batch.mapIndexed { idx, item ->
+                val num = idx + 1
+                val stamp = FULL_TIME_FORMAT.format(
+                    Instant.ofEpochMilli(item.createdAtEpochMs).atZone(ZoneId.systemDefault()),
+                )
+                val snippet = item.contentText.orEmpty().take(240)
+                val signalsLine = buildList {
+                    if (item.signals.actionItems.isNotEmpty()) add("tasks=${item.signals.actionItems.joinToString("; ")}")
+                    if (item.signals.datesOrTimes.isNotEmpty()) add("times=${item.signals.datesOrTimes.joinToString("; ")}")
+                    if (item.signals.locations.isNotEmpty()) add("places=${item.signals.locations.joinToString("; ")}")
+                    if (item.signals.ideas.isNotEmpty()) add("ideas=${item.signals.ideas.joinToString("; ")}")
+                }.joinToString(" | ")
+                val kindTag = when (item.type) {
+                    TimelineItemType.VOICE_NOTE -> "Voice"
+                    TimelineItemType.SCREENSHOT -> "Shot"
+                    TimelineItemType.PHOTO -> "Photo"
+                    TimelineItemType.TEXT_NOTE -> "Note"
+                }
+                buildString {
+                    append("[$num] $kindTag ($stamp): ${item.title}")
+                    if (!item.summary.isNullOrBlank()) append("\nSummary: ${item.summary}")
+                    if (snippet.isNotBlank()) append("\nText: $snippet")
+                    if (signalsLine.isNotEmpty()) append("\nSignals: $signalsLine")
+                }
+            }.joinToString("\n\n")
+
+            val prompt = """
+                Now: $nowLabel.
+                Captures:
+                $entriesContext$avoidBlock
+
+                Extract every genuinely useful NEW memory highlight from the captures above (ACTION_ITEM, UPCOMING, IDEA, LOCATION, or NOTE). Skip trivial captures with nothing actionable or notable; never suggest external apps; never repeat anything in the already tracked/hidden list (return {"suggestions":[]} if nothing new).
+                Compact JSON only:
+                {"suggestions":[{"category":"ACTION_ITEM|UPCOMING|IDEA|LOCATION|NOTE","title":"3-6 words","detail":"1 short sentence","timeHint":null,"locationHint":null,"sources":[1]}]}
+            """.trimIndent()
+
+            val parsed = runCatching {
+                val raw = gemma.generateText(
+                    prompt = prompt,
+                    systemInstruction = "Output compact valid JSON only. Use integer capture numbers in sources.",
+                    maxOutputTokens = LiteRtModelManager.SUGGESTIONS_MAX_OUTPUT_TOKENS,
+                    temperature = 0.2,
+                )
+                Log.i(
+                    TAG,
+                    "Generated insights batch ${batchIdx + 1}/${batches.size} in ${System.currentTimeMillis() - startMs} ms (${raw.length} chars)",
+                )
+                val jsonText = LlmJsonExtractor.extractObject(raw) ?: raw
+                json.decodeFromString<SuggestionsWrapperDto>(jsonText)
+            }.onFailure {
+                if (!cancelRequested) {
+                    Log.w(TAG, "Suggestion generation failed on batch ${batchIdx + 1}/${batches.size}", it)
+                }
+            }.getOrNull()
+
+            val batchCandidates = parsed?.suggestions
+                ?.filter { it.title.isNotBlank() && it.detail.isNotBlank() }
+                ?.mapIndexed { offset, dto ->
+                    val cat = runCatching { SuggestionCategory.valueOf(dto.category.trim().uppercase()) }
+                        .getOrDefault(SuggestionCategory.NOTE)
+                    val resolvedSourceIds = dto.sources
+                        .mapNotNull { num -> batch.getOrNull(num - 1)?.id }
+                        .distinct()
+                    TimelineSuggestion(
+                        id = UUID.randomUUID().toString(),
+                        category = cat,
+                        title = dto.title.trim(),
+                        detail = dto.detail.trim(),
+                        timeHint = dto.timeHint?.trim()?.takeIf { it.isNotEmpty() && !it.equals("null", true) },
+                        locationHint = dto.locationHint?.trim()?.takeIf { it.isNotEmpty() && !it.equals("null", true) },
+                        sourceItemIds = resolvedSourceIds,
+                        createdAtEpochMs = nowMs + batchIdx * 100L + offset,
+                    )
+                }
+                .orEmpty()
+
+            val freshForBatch = SuggestionDeduplicator.filterFreshSuggestions(
+                candidates = batchCandidates,
+                existing = knownExisting,
+            )
+            if (freshForBatch.isNotEmpty()) {
+                mergedNewInsights.addAll(freshForBatch)
+                knownExisting.addAll(0, freshForBatch)
+            }
         }
 
-        val entriesContext = recentPool.mapIndexed { idx, item ->
-            val num = idx + 1
-            val stamp = FULL_TIME_FORMAT.format(
-                Instant.ofEpochMilli(item.createdAtEpochMs).atZone(ZoneId.systemDefault()),
-            )
-            val snippet = item.contentText.orEmpty().take(260)
-            val signalsLine = buildList {
-                if (item.signals.actionItems.isNotEmpty()) add("tasks=${item.signals.actionItems.joinToString("; ")}")
-                if (item.signals.datesOrTimes.isNotEmpty()) add("times=${item.signals.datesOrTimes.joinToString("; ")}")
-                if (item.signals.locations.isNotEmpty()) add("places=${item.signals.locations.joinToString("; ")}")
-                if (item.signals.ideas.isNotEmpty()) add("ideas=${item.signals.ideas.joinToString("; ")}")
-            }.joinToString(" | ")
-            val kindTag = when (item.type) {
-                TimelineItemType.VOICE_NOTE -> "Voice"
-                TimelineItemType.SCREENSHOT -> "Shot"
-                TimelineItemType.PHOTO -> "Photo"
-                TimelineItemType.TEXT_NOTE -> "Note"
-            }
-            buildString {
-                append("[$num] $kindTag ($stamp): ${item.title}")
-                if (!item.summary.isNullOrBlank()) append("\nSummary: ${item.summary}")
-                if (snippet.isNotBlank()) append("\nText: $snippet")
-                if (signalsLine.isNotEmpty()) append("\nSignals: $signalsLine")
-            }
-        }.joinToString("\n\n")
-
-        val prompt = """
-            Now: $nowLabel.
-            Recent captures:
-            $entriesContext$hiddenBlock
-
-            Return up to 4 most useful NEW memory highlights from the captures above (ACTION_ITEM, UPCOMING, IDEA, LOCATION, or NOTE). Only include real items grounded in the captures; never suggest external apps; never repeat anything in the hidden/dismissed list (return an empty list if nothing new remains).
-            Compact JSON only:
-            {"suggestions":[{"category":"ACTION_ITEM|UPCOMING|IDEA|LOCATION|NOTE","title":"3-6 words","detail":"1 short sentence","timeHint":null,"locationHint":null,"sources":[1]}]}
-        """.trimIndent()
-
-        val parsed = runCatching {
-            val raw = gemma.generateText(
-                prompt = prompt,
-                systemInstruction = "Output compact valid JSON only. Use integer capture numbers in sources.",
-                maxOutputTokens = LiteRtModelManager.SUGGESTIONS_MAX_OUTPUT_TOKENS,
-                temperature = 0.2,
-            )
-            Log.i(TAG, "Generated Mind Space suggestions in ${System.currentTimeMillis() - startMs} ms (${raw.length} chars)")
-            val jsonText = LlmJsonExtractor.extractObject(raw) ?: raw
-            json.decodeFromString<SuggestionsWrapperDto>(jsonText)
-        }.onFailure {
-            if (!cancelRequested) {
-                Log.w(TAG, "Suggestion generation failed", it)
-            }
-        }.getOrNull()
-
-        val candidates = parsed?.suggestions
-            ?.filter { it.title.isNotBlank() && it.detail.isNotBlank() }
-            ?.take(8)
-            ?.map { dto ->
-                val cat = runCatching { SuggestionCategory.valueOf(dto.category.trim().uppercase()) }
-                    .getOrDefault(SuggestionCategory.NOTE)
-                val resolvedSourceIds = dto.sources
-                    .mapNotNull { num -> recentPool.getOrNull(num - 1)?.id }
-                    .distinct()
-                TimelineSuggestion(
-                    id = UUID.randomUUID().toString(),
-                    category = cat,
-                    title = dto.title.trim(),
-                    detail = dto.detail.trim(),
-                    timeHint = dto.timeHint?.trim()?.takeIf { it.isNotEmpty() && !it.equals("null", true) },
-                    locationHint = dto.locationHint?.trim()?.takeIf { it.isNotEmpty() && !it.equals("null", true) },
-                    sourceItemIds = resolvedSourceIds,
-                    createdAtEpochMs = nowMs,
-                )
-            }
-            .orEmpty()
-
-        val freshSuggestions = SuggestionDeduplicator.filterFreshSuggestions(
-            candidates = candidates,
-            hidden = hiddenSuggestions,
-            maxResults = MAX_ACTIVE_SUGGESTIONS,
-        )
-
-        if (parsed != null && (freshSuggestions.isNotEmpty() || hiddenSuggestions.isNotEmpty())) {
-            repository.replaceSuggestions(freshSuggestions)
+        if (mergedNewInsights.isNotEmpty()) {
+            repository.addSuggestions(mergedNewInsights)
         }
     }
 
@@ -982,7 +1010,8 @@ class TimelineIndexer(
 
     companion object {
         private const val TAG = "TimelineIndexer"
-        internal const val MAX_ACTIVE_SUGGESTIONS = 5
+        internal const val SUGGESTION_BATCH_SIZE = 6
+        internal const val MAX_MANUAL_REFRESH_ITEMS = 24
 
         // Gemma 4 E4B screenshot OCR budget: ~1.3M pixels keeps small UI text crisp on 1272x2772 screenshots (~771x1680)
         internal const val LLM_VISION_MAX_PIXELS = 1_300_000
