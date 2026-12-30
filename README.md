@@ -22,9 +22,9 @@ Inspired by the logcat mechanism in [snapkey-mapper](https://github.com/Damien-l
     <td align="center"><b>Settings</b></td>
   </tr>
   <tr>
-    <td align="center"><img src="assets/snap-key.jpg" alt="Snap Key screen" width="260" /></td>
-    <td align="center"><img src="assets/mind-timeline.jpg" alt="Mind Timeline screen" width="260" /></td>
-    <td align="center"><img src="assets/settings.jpg" alt="Settings screen" width="260" /></td>
+    <td align="center"><img src="assets/snap-key.png" alt="Snap Key screen" width="260" /></td>
+    <td align="center"><img src="assets/mind-timeline.png" alt="Mind Timeline screen" width="260" /></td>
+    <td align="center"><img src="assets/settings.png" alt="Settings screen" width="260" /></td>
   </tr>
 </table>
 
@@ -131,7 +131,7 @@ The app detects missing permissions automatically on the **Snap Key** tab:
 # Run unit tests
 ./gradlew testDebugUnitTest
 
-# Build release APK into release/UsySnap-v1.3.0-5-release.apk
+# Build release APK into release/UsySnap-v1.3.1-6-release.apk
 ./gradlew collectReleaseArtifacts
 
 # Check gradle/libs.versions.toml against latest Maven releases (Python 3.11+)

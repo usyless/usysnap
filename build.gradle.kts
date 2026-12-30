@@ -4,8 +4,8 @@ plugins {
     alias(libs.plugins.kotlin.serialization) apply false
 }
 
-val appVersionName = "1.3.0"
-val appVersionCode = 5
+val appVersionName = "1.3.1"
+val appVersionCode = 6
 
 extra.set("appVersionName", appVersionName)
 extra.set("appVersionCode", appVersionCode)
