@@ -494,7 +494,9 @@ class TimelineSearchEngine(
         val parsed = runCatching {
             val jsonText = LlmJsonExtractor.extractObject(rawResponse) ?: rawResponse
             json.decodeFromString<StructuredAnswerDto>(jsonText)
-        }.getOrNull()
+        }.getOrNull() ?: LlmJsonExtractor.salvageTruncatedObject(rawResponse)?.let { salvaged ->
+            runCatching { json.decodeFromString<StructuredAnswerDto>(salvaged) }.getOrNull()
+        }
 
         val fallbackCited = scoredHits.take(3).map { it.item }
             .ifEmpty { citationIndexToItem.values.take(3).toList() }

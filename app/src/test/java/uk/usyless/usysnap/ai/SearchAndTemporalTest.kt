@@ -226,13 +226,74 @@ class SearchAndTemporalTest {
     }
 
     @Test
-    fun contextLimitErrorMatcherIgnoresOpenClContextErrors() {
+    fun contextLimitErrorMatcherIgnoresOpenClAndBufferErrors() {
         assertFalse(GemmaSessionRunner.isContextLimitError("CL_INVALID_CONTEXT"))
         assertFalse(GemmaSessionRunner.isContextLimitError("Failed to create OpenCL context on GPU"))
         assertFalse(GemmaSessionRunner.isContextLimitError("EGL context lost"))
+        assertFalse(GemmaSessionRunner.isContextLimitError("Tensor bytes exceeds max buffer size of 256MB"))
+        assertFalse(GemmaSessionRunner.isContextLimitError("Host allocation limit exceeded"))
+
         assertTrue(GemmaSessionRunner.isContextLimitError("Input exceeds max_num_tokens (3072)"))
         assertTrue(GemmaSessionRunner.isContextLimitError("KV cache exhausted"))
         assertTrue(GemmaSessionRunner.isContextLimitError("Prompt exceeds context window limit"))
+        assertTrue(GemmaSessionRunner.isContextLimitError("Sequence exceeds cache capacity (3072)"))
+        assertTrue(GemmaSessionRunner.isContextLimitError("Input (4000) exceeds max sequence length (3072)"))
+        assertTrue(GemmaSessionRunner.isContextLimitError("Total vision tokens (including end), which exceeds the maximum allowed 280"))
+
+        val wrapped = RuntimeException("Inference failed", IllegalStateException("Input exceeds max_num_tokens (3072)"))
+        assertTrue(GemmaSessionRunner.isContextLimitError(wrapped))
+    }
+
+    @Test
+    fun jsonExtractorSalvagesTruncatedObjectsCleanly() {
+        // Truncated inside string value
+        assertEquals(
+            """{"title":"Dentist","extractedText":"Friday at 3pm"}""",
+            LlmJsonExtractor.salvageTruncatedObject("""{"title":"Dentist","extractedText":"Friday at 3pm"""),
+        )
+        // Truncated with dangling escape and incomplete unicode escape
+        assertEquals(
+            """{"title":"Note","summary":"Line 1"}""",
+            LlmJsonExtractor.salvageTruncatedObject("""{"title":"Note","summary":"Line 1\"""),
+        )
+        assertEquals(
+            """{"title":"Note","summary":"Cafe"}""",
+            LlmJsonExtractor.salvageTruncatedObject("""{"title":"Note","summary":"Cafe\u00"""),
+        )
+        // Truncated mid-key or after colon or mid-primitive
+        assertEquals(
+            """{"title":"Grocery List"}""",
+            LlmJsonExtractor.salvageTruncatedObject("""{"title":"Grocery List","sum"""),
+        )
+        assertEquals(
+            """{"title":"Grocery List"}""",
+            LlmJsonExtractor.salvageTruncatedObject("""{"title":"Grocery List","tags":"""),
+        )
+        assertEquals(
+            """{"title":"Grocery List"}""",
+            LlmJsonExtractor.salvageTruncatedObject("""{"title":"Grocery List","done":tr"""),
+        )
+        // Truncated inside array and nested suggestions list
+        assertEquals(
+            """{"title":"Receipt","tags":["coffee","blue"]}""",
+            LlmJsonExtractor.salvageTruncatedObject("""{"title":"Receipt","tags":["coffee","blue"""),
+        )
+        assertEquals(
+            """{"title":"Receipt","tags":["coffee"]}""",
+            LlmJsonExtractor.salvageTruncatedObject("""{"title":"Receipt","tags":["coffee","""),
+        )
+        assertEquals(
+            """{"suggestions":[{"category":"NOTE","title":"A","detail":"B"},{"category":"ACT"}]}""",
+            LlmJsonExtractor.salvageTruncatedObject("""{"suggestions":[{"category":"NOTE","title":"A","detail":"B"},{"category":"ACT"""),
+        )
+        // Unsalvageable / empty stubs return null
+        assertNull(LlmJsonExtractor.salvageTruncatedObject("""{"ti"""))
+        assertNull(LlmJsonExtractor.salvageTruncatedObject("not json at all"))
+    }
+
+    @Test
+    fun cpuBackendThreadCountIsConfiguredToSix() {
+        assertEquals(6, LiteRtModelManager.CPU_THREAD_COUNT)
     }
 
     @Test

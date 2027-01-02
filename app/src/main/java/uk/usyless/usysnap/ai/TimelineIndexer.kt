@@ -96,6 +96,11 @@ private data class ScreenshotExtractionDto(
             !extractedText.isNullOrBlank() ||
             !description.isNullOrBlank() ||
             !summary.isNullOrBlank()
+
+    fun hasSubstantialContent(): Boolean =
+        !extractedText.isNullOrBlank() ||
+            !description.isNullOrBlank() ||
+            !summary.isNullOrBlank()
 }
 
 @Serializable
@@ -765,6 +770,114 @@ class TimelineIndexer(
         )
     }.getOrNull()
 
+    private inline fun <reified T> decodeLlmJson(
+        raw: String,
+        onSalvaged: () -> Unit = {},
+    ): T? {
+        val strictText = LlmJsonExtractor.extractObject(raw) ?: raw
+        runCatching { json.decodeFromString<T>(strictText) }.getOrNull()?.let { return it }
+        val salvaged = LlmJsonExtractor.salvageTruncatedObject(raw) ?: return null
+        return runCatching { json.decodeFromString<T>(salvaged) }.getOrNull()?.also { onSalvaged() }
+    }
+
+    private suspend fun extractTextMetadataWithRetry(
+        item: TimelineItem,
+        fullText: String,
+        kindLabel: String,
+        bodyHeading: String,
+        timestampLabel: String,
+        gemma: GemmaSessionRunner,
+    ): VoiceExtractionDto? {
+        for (attemptIdx in METADATA_RETRY_CHAR_BUDGETS.indices) {
+            currentCoroutineContext().ensureActive()
+            val charBudget = METADATA_RETRY_CHAR_BUDGETS[attemptIdx]
+            val promptBody = truncateForPrompt(fullText, charBudget)
+            val metaPrompt = """
+                Analyze this personal $kindLabel on $timestampLabel.
+                $bodyHeading:
+                $promptBody
+
+                Respond ONLY with minified single-line JSON (no markdown, no extra whitespace):
+                {"title":"3-6 word title","summary":"1 concise sentence","tags":["up to 4 lowercase tags"],"actionItems":[],"datesOrTimes":[],"locations":[],"ideas":[]}
+            """.trimIndent()
+
+            val raw = try {
+                gemma.generateText(
+                    prompt = metaPrompt,
+                    systemInstruction = "Extract concise personal memory metadata as minified single-line valid JSON only.",
+                    maxOutputTokens = LiteRtModelManager.METADATA_MAX_OUTPUT_TOKENS,
+                    temperature = 0.1,
+                )
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (err: Throwable) {
+                if (cancelRequested) throw CancellationException("Indexing cancelled", err)
+                val nextBudget = METADATA_RETRY_CHAR_BUDGETS.getOrNull(attemptIdx + 1)
+                if (GemmaSessionRunner.isContextLimitError(err) && nextBudget != null && fullText.length > nextBudget) {
+                    Log.w(
+                        TAG,
+                        "Context limit hit summarizing ${item.type.name} ${item.id} at $charBudget chars; retrying with $nextBudget chars",
+                    )
+                    continue
+                }
+                Log.w(TAG, "${item.type.name} metadata generation failed for ${item.id}: ${err.message}")
+                return null
+            }
+
+            val parsed = decodeLlmJson<VoiceExtractionDto>(raw) {
+                Log.i(TAG, "Salvaged truncated metadata JSON for ${item.type.name} ${item.id}")
+            }
+            if (parsed != null) return parsed
+            Log.w(TAG, "${item.type.name} metadata JSON parse failed for ${item.id} (rawLen=${raw.length})")
+            return null
+        }
+        return null
+    }
+
+    private suspend fun analyzeVisualWithContextRetry(
+        item: TimelineItem,
+        primaryImageBytes: ByteArray,
+        prompt: String,
+        systemInstruction: String?,
+        maxOutputTokens: Int,
+        temperature: Double = 0.15,
+        gemma: GemmaSessionRunner,
+    ): String {
+        return try {
+            gemma.analyzeImage(
+                imageBytes = primaryImageBytes,
+                prompt = prompt,
+                systemInstruction = systemInstruction,
+                maxOutputTokens = maxOutputTokens,
+                temperature = temperature,
+            )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (err: Throwable) {
+            if (cancelRequested) throw CancellationException("Indexing cancelled", err)
+            if (!GemmaSessionRunner.isContextLimitError(err)) throw err
+
+            Log.w(
+                TAG,
+                "Context limit hit analyzing ${item.type.name} ${item.id}; retrying with smaller image budget",
+            )
+            currentCoroutineContext().ensureActive()
+            val smallerBytes = loadVisualJpegBytes(
+                item = item,
+                maxPixels = LLM_VISION_FALLBACK_MAX_PIXELS,
+                maxEdgePx = LLM_VISION_FALLBACK_MAX_EDGE_PX,
+                jpegQuality = LLM_VISION_FALLBACK_JPEG_QUALITY,
+            ) ?: primaryImageBytes
+            gemma.analyzeImage(
+                imageBytes = smallerBytes,
+                prompt = prompt,
+                systemInstruction = systemInstruction,
+                maxOutputTokens = minOf(maxOutputTokens, LiteRtModelManager.METADATA_MAX_OUTPUT_TOKENS),
+                temperature = temperature,
+            )
+        }
+    }
+
     private suspend fun processTranscribedVoiceNote(
         item: TimelineItem,
         gemma: GemmaSessionRunner,
@@ -789,31 +902,14 @@ class TimelineIndexer(
             Instant.ofEpochMilli(item.createdAtEpochMs).atZone(ZoneId.systemDefault()),
         )
 
-        val promptTranscript = truncateForPrompt(fullTranscript, MAX_METADATA_INPUT_CHARS)
-        val metaPrompt = """
-            Analyze this personal voice note recorded on $timestampLabel.
-            Transcript:
-            $promptTranscript
-
-            Respond ONLY with minified single-line JSON (no markdown, no extra whitespace):
-            {"title":"3-6 word title","summary":"1 concise sentence","tags":["up to 4 lowercase tags"],"actionItems":[],"datesOrTimes":[],"locations":[],"ideas":[]}
-        """.trimIndent()
-
-        val extracted = runCatching {
-            val raw = gemma.generateText(
-                prompt = metaPrompt,
-                systemInstruction = "Extract concise personal memory metadata as minified single-line valid JSON only.",
-                maxOutputTokens = LiteRtModelManager.METADATA_MAX_OUTPUT_TOKENS,
-                temperature = 0.1,
-            )
-            val jsonText = LlmJsonExtractor.extractObject(raw) ?: raw
-            json.decodeFromString<VoiceExtractionDto>(jsonText)
-        }.onFailure { err ->
-            if (err is CancellationException || cancelRequested) {
-                throw CancellationException("Indexing cancelled")
-            }
-            Log.w(TAG, "Voice metadata JSON parse failed for ${item.id}: ${err.message}")
-        }.getOrNull()
+        val extracted = extractTextMetadataWithRetry(
+            item = item,
+            fullText = fullTranscript,
+            kindLabel = "voice note recorded",
+            bodyHeading = "Transcript",
+            timestampLabel = timestampLabel,
+            gemma = gemma,
+        )
 
         currentCoroutineContext().ensureActive()
         if (cancelRequested) throw CancellationException("Indexing cancelled")
@@ -862,11 +958,13 @@ class TimelineIndexer(
             {"title":"3-6 word title","extractedText":"key readable text (concise, up to ~120 words)","description":"brief visual context (scene, object, app, receipt, map, message, webpage)","summary":"1 concise sentence","tags":["up to 4 lowercase tags"],"actionItems":[],"datesOrTimes":[],"locations":[],"ideas":[]}
         """.trimIndent()
 
-        val raw = gemma.analyzeImage(
-            imageBytes = imageBytes,
+        val raw = analyzeVisualWithContextRetry(
+            item = item,
+            primaryImageBytes = imageBytes,
             prompt = visionPrompt,
             systemInstruction = "Extract concise OCR text and memory metadata from images as minified single-line valid JSON only.",
             maxOutputTokens = LiteRtModelManager.VISION_MAX_OUTPUT_TOKENS,
+            gemma = gemma,
         )
 
         var extracted = runCatching {
@@ -874,42 +972,68 @@ class TimelineIndexer(
             json.decodeFromString<ScreenshotExtractionDto>(jsonText)
         }.getOrNull()?.takeIf { it.hasUsableContent() }
 
+        if (extracted == null) {
+            val salvaged = LlmJsonExtractor.salvageTruncatedObject(raw)?.let { repaired ->
+                runCatching { json.decodeFromString<ScreenshotExtractionDto>(repaired) }.getOrNull()
+            }?.takeIf { it.hasSubstantialContent() }
+            if (salvaged != null) {
+                Log.i(TAG, "Salvaged truncated visual OCR JSON for ${item.id} (rawLen=${raw.length})")
+                extracted = salvaged
+            }
+        }
+
         var fallbackPlainText: String? = null
         if (extracted == null) {
             Log.w(TAG, "Visual JSON extraction unusable for ${item.id} (rawLen=${raw.length}); retrying with plain-text description")
             currentCoroutineContext().ensureActive()
             val plainPrompt = "Describe what is shown in this $subject and list any clearly readable text in 2-4 concise sentences."
-            val plainRaw = gemma.analyzeImage(
-                imageBytes = imageBytes,
+            val plainRaw = analyzeVisualWithContextRetry(
+                item = item,
+                primaryImageBytes = imageBytes,
                 prompt = plainPrompt,
                 systemInstruction = null,
                 maxOutputTokens = LiteRtModelManager.VISION_MAX_OUTPUT_TOKENS,
                 temperature = 0.2,
+                gemma = gemma,
             )
             if (plainRaw.isNotBlank()) {
                 fallbackPlainText = plainRaw
-                currentCoroutineContext().ensureActive()
-                val promptDesc = truncateForPrompt(plainRaw, MAX_FALLBACK_DESC_CHARS)
-                val metaPrompt = """
-                    Convert this $subject description (captured on $timestampLabel) into minified single-line JSON only (no markdown):
-                    $promptDesc
+                for (attemptIdx in FALLBACK_DESC_RETRY_CHAR_BUDGETS.indices) {
+                    currentCoroutineContext().ensureActive()
+                    val descBudget = FALLBACK_DESC_RETRY_CHAR_BUDGETS[attemptIdx]
+                    val promptDesc = truncateForPrompt(plainRaw, descBudget)
+                    val metaPrompt = """
+                        Convert this $subject description (captured on $timestampLabel) into minified single-line JSON only (no markdown):
+                        $promptDesc
 
-                    {"title":"3-6 word title","extractedText":"key readable text if any","description":"brief visual context","summary":"1 concise sentence","tags":["up to 4 lowercase tags"],"actionItems":[],"datesOrTimes":[],"locations":[],"ideas":[]}
-                """.trimIndent()
-                extracted = runCatching {
-                    val metaRaw = gemma.generateText(
-                        prompt = metaPrompt,
-                        systemInstruction = "Extract concise personal memory metadata as minified single-line valid JSON only.",
-                        maxOutputTokens = LiteRtModelManager.METADATA_MAX_OUTPUT_TOKENS,
-                        temperature = 0.1,
-                    )
-                    val jsonText = LlmJsonExtractor.extractObject(metaRaw) ?: metaRaw
-                    json.decodeFromString<ScreenshotExtractionDto>(jsonText)
-                }.onFailure { err ->
-                    if (err is CancellationException || cancelRequested) {
-                        throw CancellationException("Indexing cancelled")
+                        {"title":"3-6 word title","extractedText":"key readable text if any","description":"brief visual context","summary":"1 concise sentence","tags":["up to 4 lowercase tags"],"actionItems":[],"datesOrTimes":[],"locations":[],"ideas":[]}
+                    """.trimIndent()
+                    val metaRaw = try {
+                        gemma.generateText(
+                            prompt = metaPrompt,
+                            systemInstruction = "Extract concise personal memory metadata as minified single-line valid JSON only.",
+                            maxOutputTokens = LiteRtModelManager.METADATA_MAX_OUTPUT_TOKENS,
+                            temperature = 0.1,
+                        )
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (err: Throwable) {
+                        if (cancelRequested) throw CancellationException("Indexing cancelled", err)
+                        val nextBudget = FALLBACK_DESC_RETRY_CHAR_BUDGETS.getOrNull(attemptIdx + 1)
+                        if (GemmaSessionRunner.isContextLimitError(err) && nextBudget != null && plainRaw.length > nextBudget) {
+                            Log.w(
+                                TAG,
+                                "Context limit hit structuring visual fallback for ${item.id} at $descBudget chars; retrying with $nextBudget chars",
+                            )
+                            continue
+                        }
+                        break
                     }
-                }.getOrNull()?.takeIf { it.hasUsableContent() }
+                    extracted = decodeLlmJson<ScreenshotExtractionDto>(metaRaw) {
+                        Log.i(TAG, "Salvaged truncated fallback metadata JSON for ${item.id}")
+                    }?.takeIf { it.hasUsableContent() }
+                    break
+                }
             }
         }
 
@@ -965,31 +1089,14 @@ class TimelineIndexer(
             Instant.ofEpochMilli(item.createdAtEpochMs).atZone(ZoneId.systemDefault()),
         )
 
-        val promptNote = truncateForPrompt(noteText, MAX_METADATA_INPUT_CHARS)
-        val metaPrompt = """
-            Analyze this personal text note written on $timestampLabel.
-            Note:
-            $promptNote
-
-            Respond ONLY with minified single-line JSON (no markdown, no extra whitespace):
-            {"title":"3-6 word title","summary":"1 concise sentence","tags":["up to 4 lowercase tags"],"actionItems":[],"datesOrTimes":[],"locations":[],"ideas":[]}
-        """.trimIndent()
-
-        val extracted = runCatching {
-            val raw = gemma.generateText(
-                prompt = metaPrompt,
-                systemInstruction = "Extract concise personal memory metadata as minified single-line valid JSON only.",
-                maxOutputTokens = LiteRtModelManager.METADATA_MAX_OUTPUT_TOKENS,
-                temperature = 0.1,
-            )
-            val jsonText = LlmJsonExtractor.extractObject(raw) ?: raw
-            json.decodeFromString<VoiceExtractionDto>(jsonText)
-        }.onFailure { err ->
-            if (err is CancellationException || cancelRequested) {
-                throw CancellationException("Indexing cancelled")
-            }
-            Log.w(TAG, "Text note metadata JSON parse failed for ${item.id}: ${err.message}")
-        }.getOrNull()
+        val extracted = extractTextMetadataWithRetry(
+            item = item,
+            fullText = noteText,
+            kindLabel = "text note written",
+            bodyHeading = "Note",
+            timestampLabel = timestampLabel,
+            gemma = gemma,
+        )
 
         currentCoroutineContext().ensureActive()
         if (cancelRequested) throw CancellationException("Indexing cancelled")
@@ -1010,6 +1117,77 @@ class TimelineIndexer(
             llmModelSignature = settings.gemmaModelSignature.orEmpty(),
             status = if (hasEmbeddingModel) ProcessingStatus.QUEUED else ProcessingStatus.COMPLETED,
         )
+    }
+
+    private fun buildSuggestionsPrompt(
+        batch: List<TimelineItem>,
+        knownExisting: List<TimelineSuggestion>,
+        nowLabel: String,
+        maxContextChars: Int,
+        maxAvoidChars: Int,
+    ): String {
+        val avoidBlock = if (knownExisting.isNotEmpty() && maxAvoidChars > 0) {
+            val sb = StringBuilder()
+            for (s in knownExisting.take(15)) {
+                val line = "- [${s.category.name}] ${s.title.take(50)}: ${s.detail.take(60)}"
+                if (sb.length + line.length + 1 > maxAvoidChars) break
+                if (sb.isNotEmpty()) sb.append('\n')
+                sb.append(line)
+            }
+            if (sb.isNotEmpty()) {
+                "\n\nAlready tracked or hidden by the user (DO NOT repeat or rephrase these):\n$sb"
+            } else {
+                ""
+            }
+        } else {
+            ""
+        }
+
+        val snippetCap = if (maxContextChars < MAX_SUGGESTIONS_CONTEXT_CHARS) 120 else 220
+        val entriesBuilder = StringBuilder()
+        batch.forEachIndexed { idx, item ->
+            val num = idx + 1
+            val stamp = FULL_TIME_FORMAT.format(
+                Instant.ofEpochMilli(item.createdAtEpochMs).atZone(ZoneId.systemDefault()),
+            )
+            val snippet = item.contentText.orEmpty().take(snippetCap)
+            val signalsLine = buildList {
+                if (item.signals.actionItems.isNotEmpty()) add("tasks=${item.signals.actionItems.joinToString("; ")}")
+                if (item.signals.datesOrTimes.isNotEmpty()) add("times=${item.signals.datesOrTimes.joinToString("; ")}")
+                if (item.signals.locations.isNotEmpty()) add("places=${item.signals.locations.joinToString("; ")}")
+                if (item.signals.ideas.isNotEmpty()) add("ideas=${item.signals.ideas.joinToString("; ")}")
+            }.joinToString(" | ").take(snippetCap)
+            val kindTag = when (item.type) {
+                TimelineItemType.VOICE_NOTE -> "Voice"
+                TimelineItemType.SCREENSHOT -> "Shot"
+                TimelineItemType.PHOTO -> "Photo"
+                TimelineItemType.TEXT_NOTE -> "Note"
+            }
+            val entry = buildString {
+                append("[$num] $kindTag ($stamp): ${item.title.take(80)}")
+                if (!item.summary.isNullOrBlank()) append("\nSummary: ${item.summary.take(160)}")
+                if (snippet.isNotBlank()) append("\nText: $snippet")
+                if (signalsLine.isNotEmpty()) append("\nSignals: $signalsLine")
+            }
+            if (entriesBuilder.isNotEmpty() &&
+                entriesBuilder.length + entry.length + 2 > maxContextChars
+            ) {
+                return@forEachIndexed
+            }
+            if (entriesBuilder.isNotEmpty()) entriesBuilder.append("\n\n")
+            entriesBuilder.append(entry)
+        }
+        val entriesContext = entriesBuilder.toString()
+
+        return """
+            Now: $nowLabel.
+            Captures:
+            $entriesContext$avoidBlock
+
+            Extract every genuinely useful NEW memory highlight from the captures above (ACTION_ITEM, UPCOMING, IDEA, LOCATION, or NOTE). Skip trivial captures with nothing actionable or notable; never suggest external apps; never repeat anything in the already tracked/hidden list (return {"suggestions":[]} if nothing new). Resolve relative dates like "tomorrow" against each capture's timestamp and compare against Now ($nowLabel): NEVER classify an already-past date/time as UPCOMING (skip past events unless follow-up is still needed as ACTION_ITEM or NOTE). Format timeHint concisely (e.g. "Thu, Dec 31 · 15:00"), not raw ISO timestamps.
+            Compact JSON only:
+            {"suggestions":[{"category":"ACTION_ITEM|UPCOMING|IDEA|LOCATION|NOTE","title":"3-6 words","detail":"1 short sentence","timeHint":null,"locationHint":null,"sources":[1]}]}
+        """.trimIndent()
     }
 
     private suspend fun generateSuggestionsWithRunner(
@@ -1044,86 +1222,48 @@ class TimelineIndexer(
                 },
             )
 
-            val avoidBlock = if (knownExisting.isNotEmpty()) {
-                val sb = StringBuilder()
-                for (s in knownExisting.take(15)) {
-                    val line = "- [${s.category.name}] ${s.title.take(50)}: ${s.detail.take(60)}"
-                    if (sb.length + line.length + 1 > MAX_AVOID_BLOCK_CHARS) break
-                    if (sb.isNotEmpty()) sb.append('\n')
-                    sb.append(line)
-                }
-                if (sb.isNotEmpty()) {
-                    "\n\nAlready tracked or hidden by the user (DO NOT repeat or rephrase these):\n$sb"
-                } else {
-                    ""
-                }
-            } else {
-                ""
-            }
-
-            val entriesBuilder = StringBuilder()
-            batch.forEachIndexed { idx, item ->
-                val num = idx + 1
-                val stamp = FULL_TIME_FORMAT.format(
-                    Instant.ofEpochMilli(item.createdAtEpochMs).atZone(ZoneId.systemDefault()),
+            var parsed: SuggestionsWrapperDto? = null
+            for (attemptIdx in SUGGESTION_RETRY_BUDGETS.indices) {
+                currentCoroutineContext().ensureActive()
+                val (contextBudget, avoidBudget) = SUGGESTION_RETRY_BUDGETS[attemptIdx]
+                val prompt = buildSuggestionsPrompt(
+                    batch = batch,
+                    knownExisting = knownExisting,
+                    nowLabel = nowLabel,
+                    maxContextChars = contextBudget,
+                    maxAvoidChars = avoidBudget,
                 )
-                val snippet = item.contentText.orEmpty().take(220)
-                val signalsLine = buildList {
-                    if (item.signals.actionItems.isNotEmpty()) add("tasks=${item.signals.actionItems.joinToString("; ")}")
-                    if (item.signals.datesOrTimes.isNotEmpty()) add("times=${item.signals.datesOrTimes.joinToString("; ")}")
-                    if (item.signals.locations.isNotEmpty()) add("places=${item.signals.locations.joinToString("; ")}")
-                    if (item.signals.ideas.isNotEmpty()) add("ideas=${item.signals.ideas.joinToString("; ")}")
-                }.joinToString(" | ").take(220)
-                val kindTag = when (item.type) {
-                    TimelineItemType.VOICE_NOTE -> "Voice"
-                    TimelineItemType.SCREENSHOT -> "Shot"
-                    TimelineItemType.PHOTO -> "Photo"
-                    TimelineItemType.TEXT_NOTE -> "Note"
+                val raw = try {
+                    gemma.generateText(
+                        prompt = prompt,
+                        systemInstruction = "Output compact valid JSON only. Use integer capture numbers in sources.",
+                        maxOutputTokens = LiteRtModelManager.SUGGESTIONS_MAX_OUTPUT_TOKENS,
+                        temperature = 0.2,
+                    )
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (err: Throwable) {
+                    if (cancelRequested) throw CancellationException("Indexing cancelled", err)
+                    val nextBudget = SUGGESTION_RETRY_BUDGETS.getOrNull(attemptIdx + 1)
+                    if (GemmaSessionRunner.isContextLimitError(err) && nextBudget != null) {
+                        Log.w(
+                            TAG,
+                            "Context limit hit on insights batch ${batchIdx + 1}/${batches.size} ($contextBudget/$avoidBudget chars); retrying with ${nextBudget.first}/${nextBudget.second} chars",
+                        )
+                        continue
+                    }
+                    Log.w(TAG, "Suggestion generation failed on batch ${batchIdx + 1}/${batches.size}", err)
+                    break
                 }
-                val entry = buildString {
-                    append("[$num] $kindTag ($stamp): ${item.title.take(80)}")
-                    if (!item.summary.isNullOrBlank()) append("\nSummary: ${item.summary.take(160)}")
-                    if (snippet.isNotBlank()) append("\nText: $snippet")
-                    if (signalsLine.isNotEmpty()) append("\nSignals: $signalsLine")
-                }
-                if (entriesBuilder.isNotEmpty() &&
-                    entriesBuilder.length + entry.length + 2 > MAX_SUGGESTIONS_CONTEXT_CHARS
-                ) {
-                    return@forEachIndexed
-                }
-                if (entriesBuilder.isNotEmpty()) entriesBuilder.append("\n\n")
-                entriesBuilder.append(entry)
-            }
-            val entriesContext = entriesBuilder.toString()
-
-            val prompt = """
-                Now: $nowLabel.
-                Captures:
-                $entriesContext$avoidBlock
-
-                Extract every genuinely useful NEW memory highlight from the captures above (ACTION_ITEM, UPCOMING, IDEA, LOCATION, or NOTE). Skip trivial captures with nothing actionable or notable; never suggest external apps; never repeat anything in the already tracked/hidden list (return {"suggestions":[]} if nothing new). Resolve relative dates like "tomorrow" against each capture's timestamp and compare against Now ($nowLabel): NEVER classify an already-past date/time as UPCOMING (skip past events unless follow-up is still needed as ACTION_ITEM or NOTE). Format timeHint concisely (e.g. "Thu, Dec 31 · 15:00"), not raw ISO timestamps.
-                Compact JSON only:
-                {"suggestions":[{"category":"ACTION_ITEM|UPCOMING|IDEA|LOCATION|NOTE","title":"3-6 words","detail":"1 short sentence","timeHint":null,"locationHint":null,"sources":[1]}]}
-            """.trimIndent()
-
-            val parsed = runCatching {
-                val raw = gemma.generateText(
-                    prompt = prompt,
-                    systemInstruction = "Output compact valid JSON only. Use integer capture numbers in sources.",
-                    maxOutputTokens = LiteRtModelManager.SUGGESTIONS_MAX_OUTPUT_TOKENS,
-                    temperature = 0.2,
-                )
                 Log.i(
                     TAG,
                     "Generated insights batch ${batchIdx + 1}/${batches.size} in ${System.currentTimeMillis() - startMs} ms (${raw.length} chars)",
                 )
-                val jsonText = LlmJsonExtractor.extractObject(raw) ?: raw
-                json.decodeFromString<SuggestionsWrapperDto>(jsonText)
-            }.onFailure {
-                if (!cancelRequested) {
-                    Log.w(TAG, "Suggestion generation failed on batch ${batchIdx + 1}/${batches.size}", it)
+                parsed = decodeLlmJson<SuggestionsWrapperDto>(raw) {
+                    Log.i(TAG, "Salvaged truncated insights JSON on batch ${batchIdx + 1}/${batches.size}")
                 }
-            }.getOrNull()
+                break
+            }
 
             val batchCandidates = parsed?.suggestions
                 ?.filter { it.title.isNotBlank() && it.detail.isNotBlank() }
@@ -1226,9 +1366,15 @@ class TimelineIndexer(
         internal const val SUGGESTION_BATCH_SIZE = 6
         internal const val MAX_MANUAL_REFRESH_ITEMS = 24
         internal const val MAX_METADATA_INPUT_CHARS = 5_200
+        private val METADATA_RETRY_CHAR_BUDGETS = intArrayOf(MAX_METADATA_INPUT_CHARS, 2_600, 1_200)
         private const val MAX_FALLBACK_DESC_CHARS = 3_000
+        private val FALLBACK_DESC_RETRY_CHAR_BUDGETS = intArrayOf(MAX_FALLBACK_DESC_CHARS, 1_500)
         private const val MAX_AVOID_BLOCK_CHARS = 1_400
         private const val MAX_SUGGESTIONS_CONTEXT_CHARS = 4_000
+        private val SUGGESTION_RETRY_BUDGETS = listOf(
+            MAX_SUGGESTIONS_CONTEXT_CHARS to MAX_AVOID_BLOCK_CHARS,
+            2_000 to 700,
+        )
 
         /**
          * Bounds long transcripts or notes so prompts always fit comfortably inside
@@ -1248,6 +1394,11 @@ class TimelineIndexer(
         internal const val LLM_VISION_MAX_PIXELS = 1_300_000
         internal const val LLM_VISION_MAX_EDGE_PX = 1680
         private const val LLM_VISION_JPEG_QUALITY = 92
+
+        // Compact retry budget if a visual prompt hits Gemma 4's context or vision-token ceiling
+        internal const val LLM_VISION_FALLBACK_MAX_PIXELS = 645_120
+        internal const val LLM_VISION_FALLBACK_MAX_EDGE_PX = 1280
+        private const val LLM_VISION_FALLBACK_JPEG_QUALITY = 85
 
         // EmbeddingGemma 2 native 280-soft-token pixel ceiling: 280 * 9 * 256 = 645,120 px (~544x1186 on Find X9 Pro)
         internal const val EMBED_VISION_MAX_PIXELS = 645_120

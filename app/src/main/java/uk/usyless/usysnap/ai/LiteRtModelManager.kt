@@ -894,7 +894,7 @@ class GemmaSessionRunner(
                 abortedBeforeSend = false,
             )
         } catch (t: Throwable) {
-            if (isContextLimitError(t.message)) {
+            if (isContextLimitError(t)) {
                 val postTokens = runCatching { conversation.getTokenCount() }.getOrDefault(maxNumTokens)
                 clearWarmConversation()
                 return ChatGenerationResult(
@@ -956,18 +956,39 @@ class GemmaSessionRunner(
     }
 
     companion object {
+        internal fun isContextLimitError(throwable: Throwable?): Boolean {
+            var cur = throwable
+            var depth = 0
+            while (cur != null && depth < 5) {
+                if (isContextLimitError(cur.message)) return true
+                cur = cur.cause
+                depth++
+            }
+            return false
+        }
+
         internal fun isContextLimitError(message: String?): Boolean {
             val msg = message?.lowercase() ?: return false
-            if (msg.contains("cl_invalid") || msg.contains("opencl") || msg.contains("egl")) {
+            if (msg.contains("cl_invalid") ||
+                msg.contains("opencl") ||
+                msg.contains("egl") ||
+                msg.contains("buffer size") ||
+                msg.contains("allocation limit")
+            ) {
                 return false
             }
             return msg.contains("max_num_tokens") ||
+                msg.contains("max_num_patches") ||
+                msg.contains("max sequence length") ||
                 msg.contains("context length") ||
                 msg.contains("context window") ||
                 msg.contains("context limit") ||
                 msg.contains("context size") ||
                 msg.contains("context is full") ||
+                msg.contains("cache capacity") ||
                 msg.contains("token limit") ||
+                msg.contains("vision_tokens_per_image") ||
+                (msg.contains("vision tokens") && msg.contains("exceed")) ||
                 msg.contains("exceeds max") ||
                 msg.contains("kv cache")
         }

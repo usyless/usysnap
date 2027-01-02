@@ -49,17 +49,96 @@ object TextChunker {
 
 /**
  * Extracts the first top-level JSON object `{...}` or array `[...]` from an LLM response,
- * handling markdown fences and stray prefix/suffix text gracefully.
+ * handling markdown fences, stray prefix/suffix text, and mid-response token truncation.
  */
 object LlmJsonExtractor {
+    private val JSON_NUMBER_REGEX = Regex("^-?(?:0|[1-9]\\d*)(?:\\.\\d+)?(?:[eE][+-]?\\d+)?$")
+    private val INCOMPLETE_UNICODE_ESCAPE_REGEX = Regex("\\\\u[0-9a-fA-F]{0,3}$")
+
     fun extractObject(raw: String): String? = extractBalanced(raw, '{', '}')
     fun extractArray(raw: String): String? = extractBalanced(raw, '[', ']')
 
+    /**
+     * Best-effort repair for a JSON object that was cut off mid-generation (e.g. hitting
+     * `maxOutputToken` or `maxNumTokens`). Closes any unclosed string, strips an incomplete
+     * trailing key/colon/comma/primitive, and closes open `[` / `{` containers.
+     *
+     * Returns `null` if no JSON object start exists or nothing beyond `{}` can be recovered.
+     */
+    fun salvageTruncatedObject(raw: String): String? {
+        extractObject(raw)?.let { return it }
+
+        val stripped = stripMarkdownFences(raw)
+        val start = stripped.indexOf('{')
+        if (start < 0) return null
+
+        val out = StringBuilder(stripped.length - start + 16)
+        val stack = ArrayDeque<Char>()
+        var inString = false
+        var escaped = false
+
+        for (i in start until stripped.length) {
+            val ch = stripped[i]
+            out.append(ch)
+            if (inString) {
+                if (escaped) {
+                    escaped = false
+                } else if (ch == '\\') {
+                    escaped = true
+                } else if (ch == '"') {
+                    inString = false
+                }
+            } else {
+                when (ch) {
+                    '"' -> inString = true
+                    '{', '[' -> stack.addLast(ch)
+                    '}' -> {
+                        if (stack.lastOrNull() == '{') {
+                            stack.removeLast()
+                            if (stack.isEmpty()) return out.toString()
+                        } else {
+                            return null
+                        }
+                    }
+                    ']' -> {
+                        if (stack.lastOrNull() == '[') {
+                            stack.removeLast()
+                        } else {
+                            return null
+                        }
+                    }
+                }
+            }
+        }
+
+        if (stack.isEmpty()) return null
+
+        if (inString) {
+            trimIncompleteStringTail(out)
+            out.append('"')
+        }
+
+        var firstContainer = true
+        while (stack.isNotEmpty()) {
+            val container = stack.removeLast()
+            if (firstContainer) {
+                trimIncompleteContainerTail(out, container)
+                firstContainer = false
+            }
+            out.append(if (container == '{') '}' else ']')
+        }
+
+        val repaired = out.toString().trim()
+        return if (repaired == "{}") null else repaired
+    }
+
+    private fun stripMarkdownFences(raw: String): String = raw
+        .replace(Regex("```(?:json)?\\s*", RegexOption.IGNORE_CASE), "")
+        .replace("```", "")
+        .trim()
+
     private fun extractBalanced(raw: String, open: Char, close: Char): String? {
-        val stripped = raw
-            .replace(Regex("```(?:json)?\\s*", RegexOption.IGNORE_CASE), "")
-            .replace("```", "")
-            .trim()
+        val stripped = stripMarkdownFences(raw)
         val start = stripped.indexOf(open)
         if (start < 0) return null
 
@@ -90,6 +169,136 @@ object LlmJsonExtractor {
             }
         }
         return null
+    }
+
+    private fun countPrecedingBackslashes(sb: StringBuilder, indexExclusive: Int): Int {
+        var count = 0
+        var i = indexExclusive - 1
+        while (i >= 0 && sb[i] == '\\') {
+            count++
+            i--
+        }
+        return count
+    }
+
+    private fun trimIncompleteStringTail(out: StringBuilder) {
+        val unicodeMatch = INCOMPLETE_UNICODE_ESCAPE_REGEX.find(out)
+        if (unicodeMatch != null && countPrecedingBackslashes(out, unicodeMatch.range.first) % 2 == 0) {
+            out.setLength(unicodeMatch.range.first)
+        }
+        if (countPrecedingBackslashes(out, out.length) % 2 == 1) {
+            out.setLength(out.length - 1)
+        }
+    }
+
+    private fun trimTrailingWhitespace(sb: StringBuilder) {
+        while (sb.isNotEmpty() && sb[sb.length - 1].isWhitespace()) {
+            sb.setLength(sb.length - 1)
+        }
+    }
+
+    private fun findOpeningQuote(sb: StringBuilder, closingQuoteIdx: Int): Int {
+        var i = closingQuoteIdx - 1
+        while (i >= 0) {
+            if (sb[i] == '"' && countPrecedingBackslashes(sb, i) % 2 == 0) {
+                return i
+            }
+            i--
+        }
+        return -1
+    }
+
+    private fun trimTrailingComma(sb: StringBuilder) {
+        trimTrailingWhitespace(sb)
+        if (sb.isNotEmpty() && sb[sb.length - 1] == ',') {
+            sb.setLength(sb.length - 1)
+            trimTrailingWhitespace(sb)
+        }
+    }
+
+    private fun dropPrecedingKeyAndColon(sb: StringBuilder) {
+        trimTrailingWhitespace(sb)
+        if (sb.isEmpty() || sb[sb.length - 1] != ':') return
+        sb.setLength(sb.length - 1) // drop ':'
+        trimTrailingWhitespace(sb)
+        if (sb.isNotEmpty() && sb[sb.length - 1] == '"') {
+            val openIdx = findOpeningQuote(sb, sb.length - 1)
+            if (openIdx >= 0) {
+                sb.setLength(openIdx)
+                trimTrailingComma(sb)
+            }
+        }
+    }
+
+    private fun isCompleteJsonPrimitive(token: String): Boolean =
+        token == "true" || token == "false" || token == "null" || JSON_NUMBER_REGEX.matches(token)
+
+    private fun trimIncompleteContainerTail(out: StringBuilder, container: Char) {
+        trimTrailingWhitespace(out)
+        if (out.isEmpty()) return
+        val last = out[out.length - 1]
+        if (last == container) return
+        if (last == ',') {
+            out.setLength(out.length - 1)
+            trimTrailingWhitespace(out)
+            return
+        }
+
+        if (container == '{') {
+            when (last) {
+                '}', ']' -> return
+                ':' -> {
+                    dropPrecedingKeyAndColon(out)
+                    return
+                }
+                '"' -> {
+                    val openIdx = findOpeningQuote(out, out.length - 1)
+                    if (openIdx < 0) return
+                    var prev = openIdx - 1
+                    while (prev >= 0 && out[prev].isWhitespace()) prev--
+                    // If not preceded by ':', this string is an incomplete object key with no value.
+                    if (prev < 0 || out[prev] != ':') {
+                        out.setLength(openIdx)
+                        trimTrailingComma(out)
+                    }
+                    return
+                }
+                else -> {
+                    var tokenStart = out.length
+                    while (tokenStart > 0) {
+                        val c = out[tokenStart - 1]
+                        if (c.isWhitespace() || c == ':' || c == ',' || c == '{') break
+                        tokenStart--
+                    }
+                    val token = out.substring(tokenStart)
+                    var prev = tokenStart - 1
+                    while (prev >= 0 && out[prev].isWhitespace()) prev--
+                    val afterColon = prev >= 0 && out[prev] == ':'
+                    if (afterColon && isCompleteJsonPrimitive(token)) {
+                        return
+                    }
+                    out.setLength(tokenStart)
+                    if (afterColon) {
+                        dropPrecedingKeyAndColon(out)
+                    } else {
+                        trimTrailingComma(out)
+                    }
+                }
+            }
+        } else {
+            // Inside an array '['
+            if (last == '"' || last == '}' || last == ']') return
+            var tokenStart = out.length
+            while (tokenStart > 0) {
+                val c = out[tokenStart - 1]
+                if (c.isWhitespace() || c == ',' || c == '[') break
+                tokenStart--
+            }
+            val token = out.substring(tokenStart)
+            if (isCompleteJsonPrimitive(token)) return
+            out.setLength(tokenStart)
+            trimTrailingComma(out)
+        }
     }
 }
 
