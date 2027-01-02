@@ -619,6 +619,11 @@ class GemmaSessionRunner(
 
     /**
      * Transcribes a <=30s 16 kHz mono WAV segment using the official Gemma 4 ASR prompt.
+     *
+     * Uses deterministic greedy decoding (`temperature = 0.0, topK = 1`) as the primary pass to
+     * prevent random token sampling errors on soft or muffled phonemes. If a degenerate repetition
+     * loop is detected, retries once with mild temperature (`0.25`) to break out of the loop and
+     * sanitizes any remaining runaway repetitions.
      */
     fun transcribeAudioChunk(
         wavBytes: ByteArray,
@@ -626,8 +631,45 @@ class GemmaSessionRunner(
         maxOutputTokens: Int = LiteRtModelManager.ASR_MAX_OUTPUT_TOKENS,
     ): String {
         val prompt = officialTranscriptionPrompt(language)
+        val primaryText = runAsrPass(
+            wavBytes = wavBytes,
+            prompt = prompt,
+            samplerConfig = SamplerConfig(topK = 1, topP = 1.0, temperature = 0.0),
+            maxOutputTokens = maxOutputTokens,
+            benchLabel = "asr",
+        )
+        if (!TranscriptionSanitizer.hasDegenerateRepetition(primaryText)) {
+            return primaryText
+        }
+
+        Log.w(
+            "LiteRtModelManager",
+            "ASR greedy pass produced degenerate repetition (${primaryText.length} chars); retrying with fallback temperature",
+        )
+        val retryText = runAsrPass(
+            wavBytes = wavBytes,
+            prompt = prompt,
+            samplerConfig = SamplerConfig(topK = 32, topP = 0.92, temperature = 0.25),
+            maxOutputTokens = maxOutputTokens,
+            benchLabel = "asr_retry",
+        )
+        val chosen = when {
+            retryText.isNotBlank() && !TranscriptionSanitizer.hasDegenerateRepetition(retryText) -> retryText
+            retryText.isNotBlank() -> TranscriptionSanitizer.collapseRepetitionLoops(retryText)
+            else -> TranscriptionSanitizer.collapseRepetitionLoops(primaryText)
+        }
+        return chosen
+    }
+
+    private fun runAsrPass(
+        wavBytes: ByteArray,
+        prompt: String,
+        samplerConfig: SamplerConfig,
+        maxOutputTokens: Int,
+        benchLabel: String,
+    ): String {
         val config = ConversationConfig(
-            samplerConfig = SamplerConfig(topK = 20, topP = 0.9, temperature = 0.05),
+            samplerConfig = samplerConfig,
             maxOutputToken = maxOutputTokens,
             thinkingConfig = ThinkingConfig(enableThinking = false),
             speculativeDecodingConfig = speculativeDecodingConfig,
@@ -641,12 +683,12 @@ class GemmaSessionRunner(
                         Content.Text(prompt),
                     ),
                 )
-                logBenchmark("asr", conversation)
+                logBenchmark(benchLabel, conversation)
                 val text = response.extractPlainText()
                     .replace('\n', ' ')
                     .replace(Regex("\\s+"), " ")
                     .trim()
-                logChannelDiagnostics("asr", text, response, maxOutputTokens)
+                logChannelDiagnostics(benchLabel, text, response, maxOutputTokens)
                 return text
             } finally {
                 onActiveConversation(null)

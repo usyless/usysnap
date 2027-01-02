@@ -86,6 +86,7 @@ class AudioChunkerTest {
                 sourceRateHz = rate,
                 targetRateHz = 16_000,
                 initialCapacity = 64, // force growth
+                antiAlias = false,
             )
             for (s in src) streaming.pushSample(s)
             val actual = streaming.finish()
@@ -118,7 +119,7 @@ class AudioChunkerTest {
                     written += batch
                 }
             }
-            val chunksFloat = AudioChunker.decodeAndChunkToWav(tmpFloat)
+            val chunksFloat = AudioChunker.decodeAndChunkToWav(tmpFloat, enhanceSpeech = false)
             assertEquals(1, chunksFloat.size)
             val outSamplesFloat = (chunksFloat[0].size - 44) / 2
             assertEquals(16_000 * 2, outSamplesFloat)
@@ -143,7 +144,7 @@ class AudioChunkerTest {
                 for (i in 0 until 1000) System.arraycopy(frame, 0, block, i * 6, 6)
                 repeat(frames48k / 1000) { out.write(block) }
             }
-            val chunks24 = AudioChunker.decodeAndChunkToWav(tmp24)
+            val chunks24 = AudioChunker.decodeAndChunkToWav(tmp24, enhanceSpeech = false)
             assertEquals(1, chunks24.size)
             assertEquals(16_000 * 2, (chunks24[0].size - 44) / 2)
             val midSample24 = ByteBuffer.wrap(chunks24[0]).order(ByteOrder.LITTLE_ENDIAN).getShort(44 + 16_000 * 2)
@@ -161,7 +162,7 @@ class AudioChunkerTest {
                 val rem = frames44k % 1000
                 if (rem > 0) out.write(bb.array(), 0, rem * 2)
             }
-            val chunks16 = AudioChunker.decodeAndChunkToWav(tmp16)
+            val chunks16 = AudioChunker.decodeAndChunkToWav(tmp16, enhanceSpeech = false)
             assertEquals(1, chunks16.size)
             assertEquals(16_000 * 2, (chunks16[0].size - 44) / 2)
             val midSample16 = ByteBuffer.wrap(chunks16[0]).order(ByteOrder.LITTLE_ENDIAN).getShort(44 + 16_000 * 2)

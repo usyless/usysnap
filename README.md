@@ -36,7 +36,7 @@ Inspired by the logcat mechanism in [snapkey-mapper](https://github.com/Damien-l
 - **User-supplied `.litertlm` models**: UsySnap has no network permissions; **Settings → On-Device AI Models** provides 1-tap direct `.litertlm` download links (opening your browser) plus Hugging Face repo links, lets you import via the system picker with an optional **Delete original after import** toggle, or drop files zero-copy into `Android/data/uk.usyless.usysnap/files/models/`.
 - **Gemma 4 E4B multimodal indexing & GPU acceleration**:
   - Automatically enables **MTP speculative decoding (`ADAPTIVE`)** when supported by the `.litertlm` bundle, selectively loads only the needed vision/audio sub-models (text-only **Insights** and **Mind Space Chat** skip both encoders), keeps a uniform **3072-token KV budget** across all runs so LiteRT-LM's OpenCL GPU delegate always hits the same compiled shader cache, overlaps CPU audio/image decoding with GPU inference via 1-item async prefetch, and generates Mind Space suggestions in the same warm Gemma 4 session as extraction before unloading.
-  - Voice notes (WAV 32f/24/16-bit or AAC M4A) are decoded to 16 kHz mono WAV, split into ≤ 30-second silence-aware chunks, and transcribed with the official Gemma 4 ASR prompt, followed by structured title/summary/tag/signal extraction.
+  - Voice notes (WAV 32f/24/16-bit or AAC M4A) are decoded in 32-bit float with 6th-order Butterworth anti-aliased resampling to 16 kHz mono, passed through an adaptive pre-transcription speech clarity DSP chain (DC removal + 85 Hz high-pass filter, gentle Wiener stationary noise reduction, adaptive de-muffle 3.1 kHz vocal clarity EQ + 260 Hz mud trim, soft-knee dynamic range leveling, -18 dBFS active-speech RMS normalization, smooth soft peak limiting, and silence trimming / long-pause compaction), split into ≤ 30-second silence-aware chunks, and transcribed with greedy decoding + repetition-loop recovery using the official Gemma 4 ASR prompt, followed by structured title/summary/tag/signal extraction.
   - Screenshots and **imported gallery photos** (multi-selected via Android's zero-permission Photo Picker into app-owned storage) are scaled to a ~1.3M pixel OCR budget (preserving Find X9 Pro's tall aspect ratio) and analyzed with Gemma 4 vision for OCR text, visual context, summary, tags, dates/times, locations, and action items.
   - **Written text notes**: compose text messages directly from the Timeline header; Gemma 4 generates a concise title (if left blank), summary, tags, and extracted signals on index, and EmbeddingGemma 2 embeds them for semantic search (purging the AI index preserves your original written note text).
 - **EmbeddingGemma 2 (Text or Text + Vision) with 256d MRL**:
@@ -131,7 +131,7 @@ The app detects missing permissions automatically on the **Snap Key** tab:
 # Run unit tests
 ./gradlew testDebugUnitTest
 
-# Build release APK into release/UsySnap-v1.3.1-6-release.apk
+# Build release APK into release/UsySnap-v1.4.0-7-release.apk
 ./gradlew collectReleaseArtifacts
 
 # Check gradle/libs.versions.toml against latest Maven releases (Python 3.11+)

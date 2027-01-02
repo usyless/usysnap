@@ -328,7 +328,7 @@ class TimelineIndexer(
                                             gemma = gemma,
                                             settings = settings,
                                             hasEmbeddingModel = embedPath != null,
-                                            prefetchedWavChunks = (currentPrepared as? PreparedMedia.Audio)?.wavChunks,
+                                            prefetchedAudio = (currentPrepared as? PreparedMedia.Audio)?.audio,
                                         )
 
                                         TimelineItemType.SCREENSHOT,
@@ -619,7 +619,7 @@ class TimelineIndexer(
     }
 
     private sealed class PreparedMedia {
-        data class Audio(val wavChunks: List<ByteArray>) : PreparedMedia()
+        data class Audio(val audio: AudioChunker.PreparedTranscriptionAudio) : PreparedMedia()
         data class Image(val jpegBytes: ByteArray) : PreparedMedia()
     }
 
@@ -627,7 +627,7 @@ class TimelineIndexer(
         when (item.type) {
             TimelineItemType.VOICE_NOTE -> {
                 val file = repository.audioFileFor(item)?.takeIf { it.exists() } ?: return null
-                PreparedMedia.Audio(AudioChunker.decodeAndChunkToWav(file, AudioChunker.MAX_CHUNK_SECONDS))
+                PreparedMedia.Audio(AudioChunker.decodeAndChunkForTranscription(file, AudioChunker.MAX_CHUNK_SECONDS))
             }
             TimelineItemType.SCREENSHOT,
             TimelineItemType.PHOTO -> {
@@ -648,16 +648,36 @@ class TimelineIndexer(
         gemma: GemmaSessionRunner,
         settings: AppSettings,
         hasEmbeddingModel: Boolean,
-        prefetchedWavChunks: List<ByteArray>? = null,
+        prefetchedAudio: AudioChunker.PreparedTranscriptionAudio? = null,
     ) {
-        val wavChunks = prefetchedWavChunks ?: run {
+        val prepared = prefetchedAudio ?: run {
             val file = repository.audioFileFor(item)
                 ?: error("Audio file missing for ${item.title}")
             require(file.exists()) { "Audio file not found: ${file.name}" }
-            AudioChunker.decodeAndChunkToWav(file, AudioChunker.MAX_CHUNK_SECONDS)
+            AudioChunker.decodeAndChunkForTranscription(file, AudioChunker.MAX_CHUNK_SECONDS)
         }
-        require(wavChunks.isNotEmpty()) { "Audio recording contained no decodable samples." }
+        require(prepared.hasDecodableAudio) { "Audio recording contained no decodable samples." }
 
+        prepared.metrics?.let { m ->
+            Log.i(
+                TAG,
+                "Audio DSP[${item.id}]: peak=%.4f outRms=%.3f tilt=%.1fdB eq=+%.1f/-%.1fdB denoise=%s gain=%.1fdB trim=%d->%d chunks=%d"
+                    .format(
+                        m.inputPeak,
+                        m.outputRms,
+                        m.spectralTiltDb,
+                        m.presenceBoostDb,
+                        m.mudTrimDb,
+                        m.appliedDenoise,
+                        m.appliedGainDb,
+                        m.trimmedFromSamples,
+                        m.trimmedToSamples,
+                        prepared.wavChunks.size,
+                    ),
+            )
+        }
+
+        val wavChunks = prepared.wavChunks
         val transcriptParts = ArrayList<String>(wavChunks.size)
         wavChunks.forEachIndexed { idx, wavBytes ->
             currentCoroutineContext().ensureActive()
@@ -675,8 +695,21 @@ class TimelineIndexer(
         currentCoroutineContext().ensureActive()
         if (cancelRequested) throw CancellationException("Indexing cancelled")
 
-        val fullTranscript = transcriptParts.joinToString(" ").trim()
-            .ifEmpty { "(No speech detected)" }
+        val rawTranscript = transcriptParts.joinToString(" ").trim()
+        if (rawTranscript.isEmpty()) {
+            repository.saveLlmExtraction(
+                id = item.id,
+                newTitle = null,
+                contentText = "(No speech detected)",
+                summary = null,
+                tags = emptyList(),
+                signals = ExtractedSignals(),
+                llmModelSignature = settings.gemmaModelSignature.orEmpty(),
+                status = if (hasEmbeddingModel) ProcessingStatus.QUEUED else ProcessingStatus.COMPLETED,
+            )
+            return
+        }
+        val fullTranscript = rawTranscript
 
         val timestampLabel = FULL_TIME_FORMAT.format(
             Instant.ofEpochMilli(item.createdAtEpochMs).atZone(ZoneId.systemDefault()),
