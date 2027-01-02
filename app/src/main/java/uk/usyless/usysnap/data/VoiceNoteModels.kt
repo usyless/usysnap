@@ -195,11 +195,12 @@ data class VoiceNote(
 )
 
 data class AppSettings(
-    val audioSource: AudioSourceOption = AudioSourceOption.UNPROCESSED,
+    val audioSource: AudioSourceOption = AudioSourceOption.VOICE_RECOGNITION,
     val sampleRate: SampleRateOption = SampleRateOption.HZ_48000,
-    val encoding: AudioEncodingOption = AudioEncodingOption.PCM_FLOAT_32,
+    val encoding: AudioEncodingOption = AudioEncodingOption.AAC_256,
     val channelMode: ChannelModeOption = ChannelModeOption.MONO,
     val preferredInputDeviceId: Int? = null,
+    val preferExternalMicrophone: Boolean = false,
     val holdThresholdMs: Long = 280L,
     val multiPressWindowMs: Long = 300L,
     val hapticsEnabled: Boolean = true,

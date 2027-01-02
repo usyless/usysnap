@@ -109,6 +109,7 @@ fun SettingsScreen(
     onSelectEncoding: (AudioEncodingOption) -> Unit,
     onSelectChannelMode: (ChannelModeOption) -> Unit,
     onSelectInputDevice: (Int?) -> Unit,
+    onTogglePreferExternalMic: (Boolean) -> Unit,
     onChangeHoldThreshold: (Long) -> Unit,
     onChangeMultiPressWindow: (Long) -> Unit,
     onToggleHaptics: (Boolean) -> Unit,
@@ -749,6 +750,34 @@ fun SettingsScreen(
                             Text("Refresh")
                         }
                     }
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onTogglePreferExternalMic(!settings.preferExternalMicrophone) }
+                            .padding(vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 12.dp),
+                        ) {
+                            Text("Prefer external", style = MaterialTheme.typography.titleSmall)
+                            Text(
+                                "Use a connected external mic when available, otherwise fall back to your selection below.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Switch(
+                            checked = settings.preferExternalMicrophone,
+                            onCheckedChange = onTogglePreferExternalMic,
+                        )
+                    }
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
 
                     Row(
                         modifier = Modifier

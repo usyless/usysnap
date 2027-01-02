@@ -1,5 +1,6 @@
 package uk.usyless.usysnap.system
 
+import android.media.AudioDeviceInfo
 import com.google.ai.edge.litertlm.BackendType
 import com.google.ai.edge.litertlm.ModelType
 import kotlinx.serialization.encodeToString
@@ -16,9 +17,13 @@ import uk.usyless.usysnap.ai.ModelSlot
 import uk.usyless.usysnap.ai.ModelStorageManager
 import uk.usyless.usysnap.ai.SuggestionDeduplicator
 import uk.usyless.usysnap.ai.TimelineIndexer
+import uk.usyless.usysnap.audio.AudioDeviceInspector
+import uk.usyless.usysnap.audio.InputDeviceCandidate
 import java.io.File
 import java.nio.file.Files
 import uk.usyless.usysnap.data.AppSettings
+import uk.usyless.usysnap.data.AudioEncodingOption
+import uk.usyless.usysnap.data.AudioSourceOption
 import uk.usyless.usysnap.data.ProcessingStatus
 import uk.usyless.usysnap.data.SuggestionCategory
 import uk.usyless.usysnap.data.TimelineItem
@@ -599,5 +604,96 @@ class FeaturesTest {
         } finally {
             dir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun defaultAudioSettingsUseVoiceRecognitionAac256AndPreferExternalOff() {
+        val defaults = AppSettings()
+        assertEquals(AudioSourceOption.VOICE_RECOGNITION, defaults.audioSource)
+        assertEquals(AudioEncodingOption.AAC_256, defaults.encoding)
+        assertFalse(defaults.preferExternalMicrophone)
+        assertNull(defaults.preferredInputDeviceId)
+    }
+
+    @Test
+    fun preferExternalMicrophoneSelectsExternalWhenConnectedAndFallsBackOtherwise() {
+        val builtInBottom = InputDeviceCandidate(id = 1, type = AudioDeviceInfo.TYPE_BUILTIN_MIC)
+        val builtInBack = InputDeviceCandidate(id = 2, type = AudioDeviceInfo.TYPE_BUILTIN_MIC)
+        val telephony = InputDeviceCandidate(id = 3, type = AudioDeviceInfo.TYPE_TELEPHONY)
+        val btSco = InputDeviceCandidate(id = 4, type = AudioDeviceInfo.TYPE_BLUETOOTH_SCO)
+        val bleHeadset = InputDeviceCandidate(id = 5, type = AudioDeviceInfo.TYPE_BLE_HEADSET)
+        val wiredHeadset = InputDeviceCandidate(id = 6, type = AudioDeviceInfo.TYPE_WIRED_HEADSET)
+        val usbMic = InputDeviceCandidate(id = 7, type = AudioDeviceInfo.TYPE_USB_DEVICE)
+        val usbHeadset = InputDeviceCandidate(id = 8, type = AudioDeviceInfo.TYPE_USB_HEADSET)
+
+        assertFalse(AudioDeviceInspector.isExternalInputDeviceType(AudioDeviceInfo.TYPE_BUILTIN_MIC))
+        assertFalse(AudioDeviceInspector.isExternalInputDeviceType(AudioDeviceInfo.TYPE_TELEPHONY))
+        assertFalse(AudioDeviceInspector.isExternalInputDeviceType(AudioDeviceInfo.TYPE_REMOTE_SUBMIX))
+        assertTrue(AudioDeviceInspector.isExternalInputDeviceType(AudioDeviceInfo.TYPE_USB_HEADSET))
+        assertTrue(AudioDeviceInspector.isExternalInputDeviceType(AudioDeviceInfo.TYPE_USB_DEVICE))
+        assertTrue(AudioDeviceInspector.isExternalInputDeviceType(AudioDeviceInfo.TYPE_WIRED_HEADSET))
+        assertTrue(AudioDeviceInspector.isExternalInputDeviceType(AudioDeviceInfo.TYPE_BLE_HEADSET))
+        assertTrue(AudioDeviceInspector.isExternalInputDeviceType(AudioDeviceInfo.TYPE_BLUETOOTH_SCO))
+
+        val internalOnly = listOf(builtInBottom, builtInBack, telephony)
+        val withBtAndUsb = listOf(builtInBottom, telephony, btSco, bleHeadset, wiredHeadset, usbMic, usbHeadset)
+
+        // preferExternal = false -> uses explicit selection or null (Auto) even if external devices exist
+        assertNull(
+            AudioDeviceInspector.selectPreferredInputDeviceId(withBtAndUsb, preferredInputDeviceId = null, preferExternal = false),
+        )
+        assertEquals(
+            builtInBottom.id,
+            AudioDeviceInspector.selectPreferredInputDeviceId(withBtAndUsb, preferredInputDeviceId = builtInBottom.id, preferExternal = false),
+        )
+
+        // preferExternal = true, no external connected -> falls back to default (Auto -> null, or explicit built-in)
+        assertNull(
+            AudioDeviceInspector.selectPreferredInputDeviceId(internalOnly, preferredInputDeviceId = null, preferExternal = true),
+        )
+        assertEquals(
+            builtInBack.id,
+            AudioDeviceInspector.selectPreferredInputDeviceId(internalOnly, preferredInputDeviceId = builtInBack.id, preferExternal = true),
+        )
+
+        // preferExternal = true, external connected -> overrides Auto and built-in selection by priority
+        assertEquals(
+            usbHeadset.id,
+            AudioDeviceInspector.selectPreferredInputDeviceId(withBtAndUsb, preferredInputDeviceId = null, preferExternal = true),
+        )
+        assertEquals(
+            usbHeadset.id,
+            AudioDeviceInspector.selectPreferredInputDeviceId(withBtAndUsb, preferredInputDeviceId = builtInBottom.id, preferExternal = true),
+        )
+        assertEquals(
+            wiredHeadset.id,
+            AudioDeviceInspector.selectPreferredInputDeviceId(
+                listOf(builtInBottom, btSco, bleHeadset, wiredHeadset),
+                preferredInputDeviceId = builtInBottom.id,
+                preferExternal = true,
+            ),
+        )
+        assertEquals(
+            bleHeadset.id,
+            AudioDeviceInspector.selectPreferredInputDeviceId(
+                listOf(builtInBottom, btSco, bleHeadset),
+                preferredInputDeviceId = builtInBottom.id,
+                preferExternal = true,
+            ),
+        )
+        assertEquals(
+            btSco.id,
+            AudioDeviceInspector.selectPreferredInputDeviceId(
+                listOf(builtInBottom, btSco),
+                preferredInputDeviceId = builtInBottom.id,
+                preferExternal = true,
+            ),
+        )
+
+        // preferExternal = true with an explicit connected external mic -> respects that explicit external mic
+        assertEquals(
+            bleHeadset.id,
+            AudioDeviceInspector.selectPreferredInputDeviceId(withBtAndUsb, preferredInputDeviceId = bleHeadset.id, preferExternal = true),
+        )
     }
 }

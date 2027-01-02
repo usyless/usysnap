@@ -277,6 +277,7 @@ fun UsySnapRoot(
                             onSelectEncoding = viewModel::setEncoding,
                             onSelectChannelMode = viewModel::setChannelMode,
                             onSelectInputDevice = viewModel::setPreferredInputDevice,
+                            onTogglePreferExternalMic = viewModel::setPreferExternalMicrophone,
                             onChangeHoldThreshold = viewModel::setHoldThresholdMs,
                             onChangeMultiPressWindow = viewModel::setMultiPressWindowMs,
                             onToggleHaptics = viewModel::setHapticsEnabled,

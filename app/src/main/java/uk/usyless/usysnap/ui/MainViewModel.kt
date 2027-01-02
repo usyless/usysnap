@@ -1012,6 +1012,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch { container.settingsRepository.setPreferredInputDeviceId(deviceId) }
     }
 
+    fun setPreferExternalMicrophone(enabled: Boolean) {
+        viewModelScope.launch { container.settingsRepository.setPreferExternalMicrophone(enabled) }
+    }
+
     fun setHoldThresholdMs(ms: Long) {
         viewModelScope.launch { container.settingsRepository.setHoldThresholdMs(ms) }
     }

@@ -99,11 +99,26 @@ class HighQualityAudioRecorder(
             return false
         }
 
-        AudioDeviceInspector.findInputDevice(context, settings.preferredInputDeviceId)?.let { dev ->
-            try {
-                record.setPreferredDevice(dev)
-            } catch (_: Exception) {
-                // Keep default routing if HAL rejects preferred device
+        val chosenDevice = AudioDeviceInspector.resolvePreferredInputDevice(
+            context = context,
+            preferredInputDeviceId = settings.preferredInputDeviceId,
+            preferExternal = settings.preferExternalMicrophone,
+        )
+        val appliedPreferred = if (chosenDevice != null) {
+            runCatching { record.setPreferredDevice(chosenDevice) }.getOrDefault(false)
+        } else {
+            false
+        }
+        if (!appliedPreferred && settings.preferExternalMicrophone &&
+            settings.preferredInputDeviceId != null &&
+            chosenDevice?.id != settings.preferredInputDeviceId
+        ) {
+            AudioDeviceInspector.findInputDevice(context, settings.preferredInputDeviceId)?.let { fallbackDev ->
+                try {
+                    record.setPreferredDevice(fallbackDev)
+                } catch (_: Exception) {
+                    // Keep default routing if HAL rejects fallback device
+                }
             }
         }
 
