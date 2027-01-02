@@ -518,17 +518,17 @@ class LiteRtModelManager(private val context: Context) {
         }
         if (preferredType in supported) return toLiteRtBackend(preferred)
         if (BackendType.GPU in supported && defaultFallback == AcceleratorBackend.GPU) return Backend.GPU()
-        if (BackendType.CPU in supported) return Backend.CPU()
+        if (BackendType.CPU in supported) return toLiteRtBackend(AcceleratorBackend.CPU)
         return when (supported.first()) {
             BackendType.GPU -> Backend.GPU()
             BackendType.NPU -> Backend.NPU(context.applicationInfo.nativeLibraryDir)
-            BackendType.CPU -> Backend.CPU()
+            BackendType.CPU -> toLiteRtBackend(AcceleratorBackend.CPU)
         }
     }
 
     private fun toLiteRtBackend(backend: AcceleratorBackend): Backend = when (backend) {
         AcceleratorBackend.GPU -> Backend.GPU()
-        AcceleratorBackend.CPU -> Backend.CPU()
+        AcceleratorBackend.CPU -> Backend.CPU(threadCount = CPU_THREAD_COUNT)
         AcceleratorBackend.NPU -> Backend.NPU(context.applicationInfo.nativeLibraryDir)
     }
 
@@ -614,6 +614,8 @@ class LiteRtModelManager(private val context: Context) {
 
     companion object {
         private const val TAG = "LiteRtModelManager"
+        /** Explicit CPU thread count for LiteRT-LM (`Backend.CPU`) to improve Gemma 4 CPU throughput. */
+        const val CPU_THREAD_COUNT = 6
         /**
          * Keep a single uniform `maxNumTokens` across indexing, Insights, and Mind Space chat so
          * LiteRT-LM's OpenCL GPU delegate always hits the same on-disk compiled shader cache
