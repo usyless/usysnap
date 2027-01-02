@@ -38,6 +38,7 @@ enum class LoadedModelKind {
     NONE,
     GEMMA_LLM,
     EMBEDDING_GEMMA,
+    PARAKEET_ASR,
 }
 
 data class ModelRuntimeStatus(
@@ -80,6 +81,10 @@ class LiteRtModelManager(private val context: Context) {
     private var loadedEmbeddingKey: String? = null
     private var loadedEmbeddingSupportsVision: Boolean = false
     private var loadedEmbeddingVisionTokens: Int? = null
+
+    @Volatile
+    private var parakeetEngine: ParakeetAsrEngine? = null
+    private var loadedParakeetKey: String? = null
 
     init {
         enableBenchmarkFlag()
@@ -125,9 +130,9 @@ class LiteRtModelManager(private val context: Context) {
     }
 
     /**
-     * Runs a serialized block with Gemma 4 E4B loaded (and EmbeddingGemma 2 guaranteed unloaded).
-     * Only initializes vision/audio sub-models when [requireVision] / [requireAudio] is true so
-     * text-only runs (Insights, Mind Space Q&A) initialize significantly faster.
+     * Runs a serialized block with Gemma 4 E4B loaded (and EmbeddingGemma 2 + Parakeet TDT
+     * guaranteed unloaded). Only initializes the vision sub-model when [requireVision] is true;
+     * voice transcription is handled exclusively by Parakeet TDT, so Gemma 4 never loads audio.
      * Automatically unloads Gemma 4 afterward when [unloadAfter] is true.
      */
     suspend fun <T> withGemmaLlm(
@@ -135,7 +140,6 @@ class LiteRtModelManager(private val context: Context) {
         preferredBackend: AcceleratorBackend,
         reason: String,
         requireVision: Boolean = false,
-        requireAudio: Boolean = false,
         maxNumTokens: Int = DEFAULT_TEXT_MAX_TOKENS,
         unloadAfter: Boolean = false,
         block: suspend (GemmaSessionRunner) -> T,
@@ -151,7 +155,6 @@ class LiteRtModelManager(private val context: Context) {
                     modelPath = modelPath,
                     preferredBackend = preferredBackend,
                     requireVision = requireVision,
-                    requireAudio = requireAudio,
                     maxNumTokens = maxNumTokens,
                 )
                 val runner = GemmaSessionRunner(
@@ -248,10 +251,55 @@ class LiteRtModelManager(private val context: Context) {
     }
 
     /**
-     * Interrupts any in-flight Gemma 4 native generation immediately so cancellation does not
-     * wait for the full maxOutputTokens decode loop to finish.
+     * Runs a serialized block with Parakeet TDT 0.6B v3 loaded (and Gemma 4 E4B + EmbeddingGemma 2
+     * guaranteed unloaded). Automatically unloads Parakeet afterward when [unloadAfter] is true.
+     */
+    suspend fun <T> withParakeetAsr(
+        modelPath: String,
+        preferredBackend: AcceleratorBackend,
+        reason: String,
+        unloadAfter: Boolean = true,
+        block: suspend (ParakeetAsrEngine) -> T,
+    ): T = withContext(Dispatchers.IO) {
+        inferenceMutex.withLock {
+            _runtimeStatus.value = ModelRuntimeStatus(
+                loadedModel = LoadedModelKind.PARAKEET_ASR,
+                activeBackend = preferredBackend,
+                busyReason = reason,
+            )
+            try {
+                val engine = ensureParakeetLoadedLocked(
+                    modelPath = modelPath,
+                    preferredBackend = preferredBackend,
+                )
+                block(engine)
+            } finally {
+                if (unloadAfter) {
+                    unloadAllLocked()
+                } else {
+                    _runtimeStatus.value = ModelRuntimeStatus(
+                        loadedModel = if (parakeetEngine != null) LoadedModelKind.PARAKEET_ASR else LoadedModelKind.NONE,
+                        activeBackend = if (parakeetEngine != null) preferredBackend else null,
+                        busyReason = null,
+                    )
+                }
+            }
+        }
+    }
+
+    /**
+     * Interrupts any in-flight Gemma 4 or Parakeet TDT native inference immediately so cancellation
+     * does not wait for the full decode loop to finish.
      */
     fun cancelActiveInference() {
+        parakeetEngine?.let { engine ->
+            Log.i(TAG, "Interrupting active Parakeet TDT transcription")
+            try {
+                engine.cancel()
+            } catch (t: Throwable) {
+                Log.w(TAG, "parakeet.cancel() threw", t)
+            }
+        }
         val conv = activeConversation ?: return
         Log.i(TAG, "Interrupting active Gemma 4 conversation via cancelProcess()")
         try {
@@ -289,13 +337,13 @@ class LiteRtModelManager(private val context: Context) {
         modelPath: String,
         preferredBackend: AcceleratorBackend,
         requireVision: Boolean,
-        requireAudio: Boolean,
         maxNumTokens: Int,
     ): Engine {
-        // Strict invariant: NEVER have EmbeddingGemma loaded at the same time as Gemma 4
+        // Strict invariant: NEVER have EmbeddingGemma or Parakeet loaded at the same time as Gemma 4
         closeEmbeddingLocked()
+        closeParakeetLocked()
 
-        val key = "$modelPath|${preferredBackend.name}|v=$requireVision|a=$requireAudio|tok=$maxNumTokens"
+        val key = "$modelPath|${preferredBackend.name}|v=$requireVision|tok=$maxNumTokens"
         val existing = llmEngine
         if (existing != null && loadedLlmKey == key && existing.isInitialized()) {
             return existing
@@ -306,24 +354,17 @@ class LiteRtModelManager(private val context: Context) {
         require(file.exists() && file.isFile) { "Gemma 4 model file not found at $modelPath" }
 
         var supportsVision = false
-        var supportsAudio = false
         var supportsSpeculative = false
         var visionSupportedBackends: List<BackendType> = emptyList()
-        var audioSupportedBackends: List<BackendType> = emptyList()
         try {
             ModelInfo.from(modelPath).use { info ->
                 val mod = info.inputModalities()
                 supportsVision = mod.vision
-                supportsAudio = mod.audio
                 supportsSpeculative = runCatching {
                     (info as? ModelInfo.Llm)?.hasSpeculativeDecodingSupport() == true
                 }.getOrDefault(false)
                 if (requireVision && supportsVision) {
                     visionSupportedBackends = runCatching { info.supportedBackends(Modality.VISION) }
-                        .getOrDefault(emptyList())
-                }
-                if (requireAudio && supportsAudio) {
-                    audioSupportedBackends = runCatching { info.supportedBackends(Modality.AUDIO) }
                         .getOrDefault(emptyList())
                 }
             }
@@ -339,16 +380,6 @@ class LiteRtModelManager(private val context: Context) {
         } else {
             null
         }
-        val audioBackend = if (requireAudio && supportsAudio) {
-            // Gemma 4 audio encoder runs on CPU in standard .litertlm bundles unless GPU/NPU is declared
-            pickSubModalityBackend(
-                preferred = preferredBackend,
-                supported = audioSupportedBackends,
-                defaultFallback = AcceleratorBackend.CPU,
-            )
-        } else {
-            null
-        }
         val speculativeConfig = if (supportsSpeculative) {
             SpeculativeDecodingConfig(mode = SpeculativeDecodingMode.ADAPTIVE)
         } else {
@@ -360,14 +391,14 @@ class LiteRtModelManager(private val context: Context) {
         Log.i(
             TAG,
             "Initializing Gemma 4 LLM: main=${mainBackend.name} vision=${visionBackend?.name} " +
-                "audio=${audioBackend?.name} maxTokens=$maxNumTokens speculative=$supportsSpeculative",
+                "maxTokens=$maxNumTokens speculative=$supportsSpeculative",
         )
 
         val config = EngineConfig(
             modelPath = modelPath,
             backend = mainBackend,
             visionBackend = visionBackend,
-            audioBackend = audioBackend,
+            audioBackend = null,
             maxNumTokens = maxNumTokens,
             maxNumImages = if (visionBackend != null) 1 else null,
             cacheDir = cacheDir,
@@ -394,8 +425,9 @@ class LiteRtModelManager(private val context: Context) {
         preferredBackend: AcceleratorBackend,
         requireVision: Boolean,
     ): EmbeddingEngine {
-        // Strict invariant: NEVER have Gemma 4 loaded at the same time as EmbeddingGemma 2
+        // Strict invariant: NEVER have Gemma 4 or Parakeet loaded at the same time as EmbeddingGemma 2
         closeLlmLocked()
+        closeParakeetLocked()
 
         val key = "$modelPath|${preferredBackend.name}|v=$requireVision"
         val existing = embeddingEngine
@@ -535,9 +567,44 @@ class LiteRtModelManager(private val context: Context) {
         loadedEmbeddingVisionTokens = null
     }
 
+    private fun ensureParakeetLoadedLocked(
+        modelPath: String,
+        preferredBackend: AcceleratorBackend,
+    ): ParakeetAsrEngine {
+        // Strict invariant: NEVER have Gemma 4 or EmbeddingGemma loaded at the same time as Parakeet
+        closeLlmLocked()
+        closeEmbeddingLocked()
+
+        val key = "$modelPath|${preferredBackend.name}"
+        val existing = parakeetEngine
+        if (existing != null && loadedParakeetKey == key) {
+            return existing
+        }
+        closeParakeetLocked()
+
+        val engine = ParakeetAsrEngine(
+            context = context,
+            modelPath = modelPath,
+            backend = preferredBackend,
+        )
+        parakeetEngine = engine
+        loadedParakeetKey = key
+        return engine
+    }
+
+    private fun closeParakeetLocked() {
+        parakeetEngine?.let {
+            Log.i(TAG, "Unloading Parakeet TDT ASR engine")
+            try { it.close() } catch (_: Throwable) {}
+        }
+        parakeetEngine = null
+        loadedParakeetKey = null
+    }
+
     private fun unloadAllLocked() {
         closeLlmLocked()
         closeEmbeddingLocked()
+        closeParakeetLocked()
         _runtimeStatus.value = ModelRuntimeStatus(
             loadedModel = LoadedModelKind.NONE,
             activeBackend = null,

@@ -39,6 +39,7 @@ import uk.usyless.usysnap.data.TimelineItem
 import uk.usyless.usysnap.data.TimelineItemType
 import uk.usyless.usysnap.data.TimelineRepository
 import uk.usyless.usysnap.data.TimelineSuggestion
+import uk.usyless.usysnap.data.checkRequiredModels
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
@@ -589,14 +590,11 @@ class MindSpaceCoordinator(
             return
         }
         val current = settings.value
-        val hasGemma = current.gemmaModelPath?.let { File(it).exists() } == true
-        val hasEmbed = current.embeddingModelPath?.let { File(it).exists() } == true
-        if (!hasGemma && !hasEmbed) {
-            _messages.tryEmit("Select Gemma 4 E4B & EmbeddingGemma 2 models in Settings first.")
-            return
-        }
-        if (forceSuggestionsRefresh && !hasGemma) {
-            _messages.tryEmit("Add Gemma 4 E4B in Settings to refresh Mind Space insights.")
+        val required = checkRequiredModels(current)
+        if (!required.allReady) {
+            _messages.tryEmit(
+                "Configure all required AI models in Settings first (${required.missingLabels.joinToString(", ")}).",
+            )
             return
         }
         aiWorkerClient.startIndexing(current, forceSuggestionsRefresh = forceSuggestionsRefresh)

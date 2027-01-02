@@ -121,9 +121,11 @@ import uk.usyless.usysnap.audio.LiveRecordingState
 import uk.usyless.usysnap.audio.PlaybackState
 import uk.usyless.usysnap.data.AppSettings
 import uk.usyless.usysnap.data.ProcessingStatus
+import uk.usyless.usysnap.data.RequiredModelsStatus
 import uk.usyless.usysnap.data.TimelineItem
 import uk.usyless.usysnap.data.TimelineItemType
 import uk.usyless.usysnap.data.TimelineSuggestion
+import uk.usyless.usysnap.data.checkRequiredModels
 import uk.usyless.usysnap.data.countUnindexedItems
 import uk.usyless.usysnap.system.DateTimeHintParser
 import uk.usyless.usysnap.system.ScheduleIntentHelper
@@ -222,18 +224,28 @@ fun TimelineScreen(
         selectedIds = selectedIds + id
     }
 
-    val modelsConfigured = remember(settings.gemmaModelPath, settings.embeddingModelPath) {
-        val hasGemma = settings.gemmaModelPath?.let { File(it).exists() } == true
-        val hasEmbed = settings.embeddingModelPath?.let { File(it).exists() } == true
-        hasGemma to hasEmbed
+    val requiredModels = remember(
+        settings.gemmaModelPath,
+        settings.embeddingModelPath,
+        settings.embeddingModelName,
+        settings.embeddingModelInfoJson,
+        settings.parakeetModelPath,
+    ) {
+        checkRequiredModels(settings)
     }
-    val hasAnyModel = modelsConfigured.first || modelsConfigured.second
-    val pendingCount = remember(items, settings.gemmaModelSignature, settings.embeddingModelSignature, modelsConfigured) {
+    val pendingCount = remember(
+        items,
+        settings.gemmaModelSignature,
+        settings.embeddingModelSignature,
+        settings.parakeetModelSignature,
+        requiredModels,
+    ) {
         countUnindexedItems(
             items = items,
             settings = settings,
-            hasGemmaModel = modelsConfigured.first,
-            hasEmbedModel = modelsConfigured.second,
+            hasGemmaModel = requiredModels.hasGemma,
+            hasEmbedModel = requiredModels.hasValidEmbed,
+            hasParakeetModel = requiredModels.hasParakeet,
         )
     }
 
@@ -430,6 +442,9 @@ fun TimelineScreen(
                                                 LoadedModelKind.EMBEDDING_GEMMA ->
                                                     "Embed · ${runtimeStatus.activeBackend?.label ?: ""}" +
                                                         if (isIdleWarm) " (Warm)" else ""
+                                                LoadedModelKind.PARAKEET_ASR ->
+                                                    "Parakeet · ${runtimeStatus.activeBackend?.label ?: ""}" +
+                                                        if (isIdleWarm) " (Warm)" else ""
                                                 LoadedModelKind.NONE -> ""
                                             },
                                             style = MaterialTheme.typography.labelSmall,
@@ -488,8 +503,7 @@ fun TimelineScreen(
                 ManualIndexingBar(
                     totalItems = items.size,
                     pendingCount = pendingCount,
-                    hasGemma = modelsConfigured.first,
-                    hasEmbed = modelsConfigured.second,
+                    requiredModels = requiredModels,
                     indexingState = indexingState,
                     isSearching = searchState.isSearching,
                     onToggleIndexing = onToggleIndexing,
@@ -772,7 +786,7 @@ fun TimelineScreen(
                                         style = MaterialTheme.typography.bodyMedium,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
-                                    if (!hasAnyModel && items.isEmpty()) {
+                                    if (!requiredModels.allReady && items.isEmpty()) {
                                         FilledTonalButton(onClick = onOpenModelSettings) {
                                             Text("Set Up AI Models")
                                         }
@@ -1091,14 +1105,13 @@ internal fun DeleteTimelineItemDialog(
 private fun ManualIndexingBar(
     totalItems: Int,
     pendingCount: Int,
-    hasGemma: Boolean,
-    hasEmbed: Boolean,
+    requiredModels: RequiredModelsStatus,
     indexingState: IndexingState,
     isSearching: Boolean,
     onToggleIndexing: (Boolean) -> Unit,
     onOpenModelSettings: () -> Unit,
 ) {
-    val modelsReady = hasGemma || hasEmbed
+    val modelsReady = requiredModels.allReady
     val isCancelling = indexingState.isRunning && indexingState.isCancelling
     val hasError = !indexingState.isRunning &&
         indexingState.phase == IndexingPhase.ERROR &&
@@ -1144,7 +1157,7 @@ private fun ManualIndexingBar(
                             isCancelling -> "Cancelling indexing…"
                             indexingState.isRunning -> indexingState.phase.label
                             hasError -> "Indexing stopped with error"
-                            !modelsReady -> "AI Models Not Set"
+                            !modelsReady -> "AI Models Required"
                             totalItems == 0 -> "Ready to index"
                             pendingCount > 0 -> "$pendingCount of $totalItems pending indexing"
                             else -> "All $totalItems captures indexed"
@@ -1157,9 +1170,7 @@ private fun ManualIndexingBar(
                         isCancelling -> indexingState.currentDetail.ifBlank { "Stopping active model…" }
                         indexingState.isRunning -> indexingState.currentDetail
                         hasError -> indexingState.lastError.orEmpty()
-                        !modelsReady -> "Add models in Settings to enable indexing."
-                        !hasGemma -> "EmbeddingGemma 2 ready · Add Gemma 4 E4B for transcription & Q&A."
-                        !hasEmbed -> "Gemma 4 E4B ready · Add EmbeddingGemma 2 for semantic search."
+                        !modelsReady -> "Missing in Settings: ${requiredModels.missingLabels.joinToString(", ")}."
                         else -> ""
                     }
                     if (subtitle.isNotBlank()) {
@@ -1211,7 +1222,7 @@ private fun ManualIndexingBar(
                         Spacer(modifier = Modifier.width(6.dp))
                         Text("Index ($pendingCount)")
                     }
-                } else if (hasGemma && totalItems > 0) {
+                } else if (modelsReady && totalItems > 0) {
                     FilledTonalButton(
                         onClick = { onToggleIndexing(true) },
                         enabled = !isSearching,

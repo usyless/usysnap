@@ -132,6 +132,7 @@ dependencies {
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.androidx.sqlite.bundled)
     implementation(libs.litertlm.android)
+    implementation(libs.litert.api)
     implementation(libs.litert.npu.runtime.mediatek)
 
     debugImplementation(libs.androidx.compose.ui.tooling)

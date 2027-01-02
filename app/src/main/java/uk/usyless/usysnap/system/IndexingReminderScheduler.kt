@@ -9,6 +9,7 @@ import android.content.Context
 import android.content.Intent
 import uk.usyless.usysnap.R
 import uk.usyless.usysnap.data.AppSettings
+import uk.usyless.usysnap.data.checkRequiredModels
 import uk.usyless.usysnap.ui.MainActivity
 import java.io.File
 import java.time.Instant
@@ -34,14 +35,12 @@ object IndexingReminderScheduler {
     private const val KEY_NEXT_TRIGGER_MS = "next_trigger_epoch_ms"
 
     /**
-     * Returns true when at least one `.litertlm` model file is configured and present on disk.
+     * Returns true when all three required models (Gemma 4 E4B, Text + Vision EmbeddingGemma 2,
+     * and Parakeet TDT 0.6B v3) are configured and present on disk.
      * Prevents nagging every 4 hours when the user cannot actually run on-device indexing yet.
      */
-    fun hasConfiguredModel(settings: AppSettings): Boolean {
-        val gemmaOk = !settings.gemmaModelPath.isNullOrBlank() && File(settings.gemmaModelPath).isFile
-        val embedOk = !settings.embeddingModelPath.isNullOrBlank() && File(settings.embeddingModelPath).isFile
-        return gemmaOk || embedOk
-    }
+    fun hasConfiguredModel(settings: AppSettings): Boolean =
+        checkRequiredModels(settings).allReady
 
     fun ensureChannel(context: Context) {
         val nm = context.getSystemService(NotificationManager::class.java) ?: return
@@ -194,7 +193,7 @@ object IndexingReminderScheduler {
         val notif = Notification.Builder(context, CHANNEL_INDEX_REMINDER)
             .setSmallIcon(R.drawable.ic_stat_snap)
             .setContentTitle(title)
-            .setContentText("Open UsySnap Mind Timeline to index with Gemma 4 & EmbeddingGemma 2.")
+            .setContentText("Open UsySnap Mind Timeline to index with Parakeet, Gemma 4 & EmbeddingGemma 2.")
             .setContentIntent(pi)
             .setAutoCancel(true)
             .setOnlyAlertOnce(true)

@@ -49,6 +49,11 @@ class SettingsRepository(private val context: Context) {
         val EMBEDDING_MODEL_SIGNATURE = stringPreferencesKey("embedding_model_signature")
         val EMBEDDING_MODEL_INFO_JSON = stringPreferencesKey("embedding_model_info_json")
         val EMBEDDING_BACKEND = stringPreferencesKey("embedding_backend")
+        val PARAKEET_MODEL_PATH = stringPreferencesKey("parakeet_model_path")
+        val PARAKEET_MODEL_NAME = stringPreferencesKey("parakeet_model_name")
+        val PARAKEET_MODEL_SIGNATURE = stringPreferencesKey("parakeet_model_signature")
+        val PARAKEET_MODEL_INFO_JSON = stringPreferencesKey("parakeet_model_info_json")
+        val PARAKEET_BACKEND = stringPreferencesKey("parakeet_backend")
         val TRANSCRIPTION_LANGUAGE = stringPreferencesKey("transcription_language")
         val DELETE_ORIGINAL_MODEL_AFTER_IMPORT = booleanPreferencesKey("delete_original_model_after_import")
         val INDEXING_REMINDER_ENABLED = booleanPreferencesKey("indexing_reminder_enabled")
@@ -102,6 +107,13 @@ class SettingsRepository(private val context: Context) {
                 } else {
                     AcceleratorBackend.GPU
                 },
+            parakeetModelPath = prefs[Keys.PARAKEET_MODEL_PATH],
+            parakeetModelName = prefs[Keys.PARAKEET_MODEL_NAME],
+            parakeetModelSignature = prefs[Keys.PARAKEET_MODEL_SIGNATURE],
+            parakeetModelInfoJson = prefs[Keys.PARAKEET_MODEL_INFO_JSON],
+            parakeetBackend = prefs[Keys.PARAKEET_BACKEND]
+                ?.let { runCatching { AcceleratorBackend.valueOf(it) }.getOrNull() }
+                ?: AcceleratorBackend.NPU,
             transcriptionLanguage = prefs[Keys.TRANSCRIPTION_LANGUAGE]?.takeIf { it.isNotBlank() } ?: "English",
             deleteOriginalModelAfterImport = prefs[Keys.DELETE_ORIGINAL_MODEL_AFTER_IMPORT] ?: false,
             indexingReminderEnabled = prefs[Keys.INDEXING_REMINDER_ENABLED] ?: true,
@@ -253,6 +265,45 @@ class SettingsRepository(private val context: Context) {
         context.settingsDataStore.edit { it[Keys.EMBEDDING_BACKEND] = backend.name }
     }
 
+    suspend fun setParakeetModel(
+        path: String?,
+        name: String?,
+        signature: String?,
+        infoJson: String? = null,
+    ) {
+        context.settingsDataStore.edit { prefs ->
+            if (path == null) {
+                prefs.remove(Keys.PARAKEET_MODEL_PATH)
+                prefs.remove(Keys.PARAKEET_MODEL_NAME)
+                prefs.remove(Keys.PARAKEET_MODEL_SIGNATURE)
+                prefs.remove(Keys.PARAKEET_MODEL_INFO_JSON)
+            } else {
+                prefs[Keys.PARAKEET_MODEL_PATH] = path
+                prefs[Keys.PARAKEET_MODEL_NAME] = name ?: path.substringAfterLast('/')
+                prefs[Keys.PARAKEET_MODEL_SIGNATURE] = signature.orEmpty()
+                if (infoJson != null) {
+                    prefs[Keys.PARAKEET_MODEL_INFO_JSON] = infoJson
+                } else {
+                    prefs.remove(Keys.PARAKEET_MODEL_INFO_JSON)
+                }
+            }
+        }
+    }
+
+    suspend fun setParakeetModelInfoJson(infoJson: String?) {
+        context.settingsDataStore.edit { prefs ->
+            if (infoJson == null) {
+                prefs.remove(Keys.PARAKEET_MODEL_INFO_JSON)
+            } else {
+                prefs[Keys.PARAKEET_MODEL_INFO_JSON] = infoJson
+            }
+        }
+    }
+
+    suspend fun setParakeetBackend(backend: AcceleratorBackend) {
+        context.settingsDataStore.edit { it[Keys.PARAKEET_BACKEND] = backend.name }
+    }
+
     suspend fun setTranscriptionLanguage(language: String) {
         val trimmed = language.trim().ifEmpty { "English" }
         context.settingsDataStore.edit { it[Keys.TRANSCRIPTION_LANGUAGE] = trimmed }
@@ -298,24 +349,28 @@ class SettingsRepository(private val context: Context) {
             prefs[Keys.BATTERY_STEP_SKIPPED] = restored.batteryStepSkipped
             prefs[Keys.GEMMA_BACKEND] = restored.gemmaBackend.name
             prefs[Keys.EMBEDDING_BACKEND] = restored.embeddingBackend.name
+            prefs[Keys.PARAKEET_BACKEND] = restored.parakeetBackend.name
             prefs[Keys.TRANSCRIPTION_LANGUAGE] = restored.transcriptionLanguage.trim().ifEmpty { "English" }
             prefs[Keys.DELETE_ORIGINAL_MODEL_AFTER_IMPORT] = restored.deleteOriginalModelAfterImport
             prefs[Keys.INDEXING_REMINDER_ENABLED] = restored.indexingReminderEnabled
             prefs[Keys.INDEXING_REMINDER_INTERVAL_HOURS] = restored.indexingReminderIntervalHours.coerceIn(1, 24)
             prefs[Keys.INDEXING_REMINDER_START_HOUR] = restored.indexingReminderStartHour.coerceIn(0, 23)
             prefs[Keys.INDEXING_REMINDER_END_HOUR] = restored.indexingReminderEndHour.coerceIn(0, 23)
-            // Keep existing local model paths if present, or restore only verified `.litertlm` files
-            // located strictly inside UsySnap's private `files/models/` directory.
-            val modelsDirCanonical = runCatching { File(context.filesDir, "models").canonicalFile }.getOrNull()
-            fun isVerifiedManagedModelPath(path: String?): Boolean {
-                if (path.isNullOrBlank() || modelsDirCanonical == null) return false
+            // Keep existing local model paths if present, or restore only verified model files
+            // located strictly inside UsySnap's private `models/` directories.
+            val allowedModelsDirs = listOfNotNull(
+                runCatching { File(context.filesDir, "models").canonicalFile }.getOrNull(),
+                runCatching { context.getExternalFilesDir("models")?.canonicalFile }.getOrNull(),
+            )
+            fun isVerifiedManagedModelPath(path: String?, expectedExtension: String): Boolean {
+                if (path.isNullOrBlank() || allowedModelsDirs.isEmpty()) return false
                 val file = File(path)
-                if (!file.isFile || !file.name.endsWith(".litertlm", ignoreCase = true)) return false
+                if (!file.isFile || !file.name.endsWith(expectedExtension, ignoreCase = true)) return false
                 val canonicalParent = runCatching { file.canonicalFile.parentFile }.getOrNull() ?: return false
-                return canonicalParent == modelsDirCanonical
+                return canonicalParent in allowedModelsDirs
             }
 
-            if (isVerifiedManagedModelPath(restored.gemmaModelPath)) {
+            if (isVerifiedManagedModelPath(restored.gemmaModelPath, ".litertlm")) {
                 val safePath = restored.gemmaModelPath!!
                 if (prefs[Keys.GEMMA_MODEL_PATH] != safePath ||
                     prefs[Keys.GEMMA_MODEL_SIGNATURE] != restored.gemmaModelSignature.orEmpty()
@@ -326,7 +381,7 @@ class SettingsRepository(private val context: Context) {
                 prefs[Keys.GEMMA_MODEL_NAME] = restored.gemmaModelName ?: safePath.substringAfterLast('/')
                 prefs[Keys.GEMMA_MODEL_SIGNATURE] = restored.gemmaModelSignature.orEmpty()
             }
-            if (isVerifiedManagedModelPath(restored.embeddingModelPath)) {
+            if (isVerifiedManagedModelPath(restored.embeddingModelPath, ".litertlm")) {
                 val safePath = restored.embeddingModelPath!!
                 if (prefs[Keys.EMBEDDING_MODEL_PATH] != safePath ||
                     prefs[Keys.EMBEDDING_MODEL_SIGNATURE] != restored.embeddingModelSignature.orEmpty()
@@ -336,6 +391,17 @@ class SettingsRepository(private val context: Context) {
                 prefs[Keys.EMBEDDING_MODEL_PATH] = safePath
                 prefs[Keys.EMBEDDING_MODEL_NAME] = restored.embeddingModelName ?: safePath.substringAfterLast('/')
                 prefs[Keys.EMBEDDING_MODEL_SIGNATURE] = restored.embeddingModelSignature.orEmpty()
+            }
+            if (isVerifiedManagedModelPath(restored.parakeetModelPath, ".tflite")) {
+                val safePath = restored.parakeetModelPath!!
+                if (prefs[Keys.PARAKEET_MODEL_PATH] != safePath ||
+                    prefs[Keys.PARAKEET_MODEL_SIGNATURE] != restored.parakeetModelSignature.orEmpty()
+                ) {
+                    prefs.remove(Keys.PARAKEET_MODEL_INFO_JSON)
+                }
+                prefs[Keys.PARAKEET_MODEL_PATH] = safePath
+                prefs[Keys.PARAKEET_MODEL_NAME] = restored.parakeetModelName ?: safePath.substringAfterLast('/')
+                prefs[Keys.PARAKEET_MODEL_SIGNATURE] = restored.parakeetModelSignature.orEmpty()
             }
         }
     }

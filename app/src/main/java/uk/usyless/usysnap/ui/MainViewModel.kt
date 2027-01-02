@@ -220,6 +220,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _embeddingModelInfo = MutableStateFlow<InspectedModelInfo?>(null)
     val embeddingModelInfo: StateFlow<InspectedModelInfo?> = _embeddingModelInfo.asStateFlow()
 
+    private val _parakeetModelInfo = MutableStateFlow<InspectedModelInfo?>(null)
+    val parakeetModelInfo: StateFlow<InspectedModelInfo?> = _parakeetModelInfo.asStateFlow()
+
     private val _availableModelFiles = MutableStateFlow<List<File>>(emptyList())
     val availableModelFiles: StateFlow<List<File>> = _availableModelFiles.asStateFlow()
 
@@ -231,6 +234,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var settingsTabVisible = false
     private var lastLazyInspectAttemptGemmaKey: String? = null
     private var lastLazyInspectAttemptEmbedKey: String? = null
+    private var lastLazyInspectAttemptParakeetKey: String? = null
 
     init {
         viewModelScope.launch {
@@ -295,6 +299,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _embeddingModelInfo.value = cached
             } else if (_embeddingModelInfo.value?.file?.absolutePath != ePath) {
                 _embeddingModelInfo.value = null
+            }
+        }
+
+        val pPath = current.parakeetModelPath
+        if (pPath == null) {
+            lastLazyInspectAttemptParakeetKey = null
+            _parakeetModelInfo.value = null
+        } else {
+            val cached = decodeCachedModelInfo(current.parakeetModelInfoJson, pPath, current.parakeetModelSignature)
+            if (cached != null) {
+                _parakeetModelInfo.value = cached
+            } else if (_parakeetModelInfo.value?.file?.absolutePath != pPath) {
+                _parakeetModelInfo.value = null
             }
         }
     }
@@ -365,6 +382,37 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         if (inspected != null && settings.value.embeddingModelPath == ePath) {
                             _embeddingModelInfo.value = inspected
                             container.settingsRepository.setEmbeddingModelInfoJson(encodeModelInfo(inspected))
+                        }
+                    }
+                }
+            }
+
+            val pPath = current.parakeetModelPath
+            if (pPath != null) {
+                val pKey = "$pPath|${current.parakeetModelSignature.orEmpty()}"
+                val exists = withContext(Dispatchers.IO) { File(pPath).exists() }
+                if (!exists) {
+                    _parakeetModelInfo.value = null
+                } else {
+                    val cached = decodeCachedModelInfo(
+                        current.parakeetModelInfoJson,
+                        pPath,
+                        current.parakeetModelSignature,
+                    )
+                    if (cached != null) {
+                        _parakeetModelInfo.value = cached
+                    } else if (lastLazyInspectAttemptParakeetKey != pKey) {
+                        lastLazyInspectAttemptParakeetKey = pKey
+                        val inspected = try {
+                            container.aiWorkerClient.inspectModelInWorker(pPath, current.parakeetModelName)
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (_: Throwable) {
+                            null
+                        }
+                        if (inspected != null && settings.value.parakeetModelPath == pPath) {
+                            _parakeetModelInfo.value = inspected
+                            container.settingsRepository.setParakeetModelInfoJson(encodeModelInfo(inspected))
                         }
                     }
                 }
@@ -702,7 +750,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     return@launch
                 }
                 if (inspected == null) {
-                    coordinator.showMessage("Could not read .litertlm model metadata.")
+                    coordinator.showMessage("Could not read ${slot.fileExtension} model metadata.")
                     return@launch
                 }
 
@@ -787,6 +835,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val previousSig = when (slot) {
             ModelSlot.GEMMA_LLM -> current.gemmaModelSignature
             ModelSlot.EMBEDDING -> current.embeddingModelSignature
+            ModelSlot.PARAKEET_ASR -> current.parakeetModelSignature
         }
 
         container.aiWorkerClient.shutdownWorkerAndWait()
@@ -821,6 +870,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     container.settingsRepository.setEmbeddingBackend(recommendedBackend)
                 }
             }
+
+            ModelSlot.PARAKEET_ASR -> {
+                lastLazyInspectAttemptParakeetKey = "${info.file.absolutePath}|${info.signature}"
+                _parakeetModelInfo.value = info
+                container.settingsRepository.setParakeetModel(
+                    path = info.file.absolutePath,
+                    name = info.displayName,
+                    signature = info.signature,
+                    infoJson = encodedInfo,
+                )
+                val recommendedBackend = if (ModelStorageManager.prefersNpuBackend(info.displayName, info.textBackends)) {
+                    AcceleratorBackend.NPU
+                } else {
+                    AcceleratorBackend.CPU
+                }
+                if (previousSig != info.signature || recommendedBackend == AcceleratorBackend.NPU) {
+                    container.settingsRepository.setParakeetBackend(recommendedBackend)
+                }
+            }
         }
 
         // Purge entire index whenever a model changes so everything is recreated cleanly
@@ -849,6 +917,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 when (slot) {
                     ModelSlot.GEMMA_LLM -> container.settingsRepository.setGemmaModel(null, null, null)
                     ModelSlot.EMBEDDING -> container.settingsRepository.setEmbeddingModel(null, null, null)
+                    ModelSlot.PARAKEET_ASR -> container.settingsRepository.setParakeetModel(null, null, null)
                 }
                 container.timelineRepository.purgeAllAiIndex()
                 coordinator.resetSearchForModelChange()
@@ -899,6 +968,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             container.aiWorkerClient.shutdownWorkerNow()
             container.settingsRepository.setEmbeddingBackend(backend)
+        }
+    }
+
+    fun setParakeetBackend(backend: AcceleratorBackend) {
+        if (indexingState.value.isRunning || searchState.value.isSearching || coordinator.isMaintenanceRunning) {
+            coordinator.showMessage("Stop active AI work before changing accelerator backend.")
+            return
+        }
+        viewModelScope.launch {
+            container.aiWorkerClient.shutdownWorkerNow()
+            container.settingsRepository.setParakeetBackend(backend)
         }
     }
 

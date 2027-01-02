@@ -40,6 +40,48 @@ object AudioChunker {
         val metrics: AudioSpeechEnhancer.EnhancementMetrics? = null,
     )
 
+    data class PreparedFloatAudio(
+        val mono16kSamples: FloatArray,
+        val hasDecodableAudio: Boolean,
+        val metrics: AudioSpeechEnhancer.EnhancementMetrics? = null,
+    )
+
+    /**
+     * Decodes any UsySnap recording (WAV/M4A) into 16 kHz mono 32-bit float samples for
+     * Parakeet TDT ASR, optionally running [AudioSpeechEnhancer] to level quiet `UNPROCESSED`
+     * mic captures and trim dead silence before 5-second sliding-window framing.
+     */
+    fun decodeToMono16kFloatForAsr(
+        file: File,
+        enhanceSpeech: Boolean = true,
+    ): PreparedFloatAudio {
+        val mono16kFloat = if (file.name.endsWith(".wav", ignoreCase = true)) {
+            decodeWavToMono16kFloat(file, antiAlias = true)
+        } else {
+            decodeCompressedToMono16kFloat(file, antiAlias = true)
+        }
+        if (mono16kFloat.isEmpty()) {
+            return PreparedFloatAudio(
+                mono16kSamples = FloatArray(0),
+                hasDecodableAudio = false,
+                metrics = null,
+            )
+        }
+        if (!enhanceSpeech) {
+            return PreparedFloatAudio(
+                mono16kSamples = mono16kFloat,
+                hasDecodableAudio = true,
+                metrics = null,
+            )
+        }
+        val enhanced = AudioSpeechEnhancer.enhance(mono16kFloat)
+        return PreparedFloatAudio(
+            mono16kSamples = enhanced.samples,
+            hasDecodableAudio = true,
+            metrics = enhanced.metrics,
+        )
+    }
+
     fun decodeAndChunkForTranscription(
         file: File,
         maxChunkSeconds: Int = MAX_CHUNK_SECONDS,

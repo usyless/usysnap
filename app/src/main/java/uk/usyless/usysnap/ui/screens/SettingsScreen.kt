@@ -84,6 +84,7 @@ fun SettingsScreen(
     setupStatus: SetupStatus,
     gemmaModelInfo: InspectedModelInfo?,
     embeddingModelInfo: InspectedModelInfo?,
+    parakeetModelInfo: InspectedModelInfo?,
     modelImportState: ModelImportState,
     backupTransferState: BackupTransferState,
     aiBusy: Boolean,
@@ -95,7 +96,7 @@ fun SettingsScreen(
     onScanModels: () -> Unit,
     onSelectGemmaBackend: (AcceleratorBackend) -> Unit,
     onSelectEmbeddingBackend: (AcceleratorBackend) -> Unit,
-    onChangeTranscriptionLanguage: (String) -> Unit,
+    onSelectParakeetBackend: (AcceleratorBackend) -> Unit,
     onToggleDeleteOriginalAfterImport: (Boolean) -> Unit,
     onPurgeAiIndex: () -> Unit,
     onToggleIndexingReminder: (Boolean) -> Unit,
@@ -155,7 +156,7 @@ fun SettingsScreen(
                             fontWeight = FontWeight.Bold,
                         )
                         Text(
-                            text = "Changing a model resets the AI index.",
+                            text = "All 3 models are required for indexing. Changing a model resets the AI index.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -196,9 +197,49 @@ fun SettingsScreen(
 
                     val modelControlsLocked = modelImportState.isImporting || backupTransferState.isRunning || aiBusy
 
+                    val parakeetDefaultBackend = if (
+                        settings.parakeetModelName == null && settings.parakeetModelPath == null ||
+                        ModelStorageManager.prefersNpuBackend(
+                            settings.parakeetModelName ?: settings.parakeetModelPath,
+                            parakeetModelInfo?.textBackends.orEmpty(),
+                        )
+                    ) {
+                        AcceleratorBackend.NPU
+                    } else {
+                        AcceleratorBackend.CPU
+                    }
+
+                    ModelSlotConfigBlock(
+                        slot = ModelSlot.PARAKEET_ASR,
+                        title = "Parakeet TDT 0.6B v3 (Voice Transcription · Required)",
+                        subtitleHint = "Auto-detects 25 European languages with punctuation & capitalization.",
+                        selectedName = settings.parakeetModelName,
+                        inspectedInfo = parakeetModelInfo,
+                        selectedBackend = settings.parakeetBackend,
+                        defaultBackend = parakeetDefaultBackend,
+                        downloadOptions = ModelStorageManager.PARAKEET_DOWNLOAD_LINKS,
+                        controlsLocked = modelControlsLocked,
+                        onPickFile = { onPickModelFile(ModelSlot.PARAKEET_ASR) },
+                        onScanFolder = {
+                            onScanModels()
+                            scanSlotDialog = ModelSlot.PARAKEET_ASR
+                        },
+                        onClear = { onClearModel(ModelSlot.PARAKEET_ASR) },
+                        onSelectBackend = onSelectParakeetBackend,
+                        onOpenUrl = { url ->
+                            try {
+                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                            } catch (_: Exception) {
+                                onCopyFeedback("Could not open browser")
+                            }
+                        },
+                    )
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+
                     ModelSlotConfigBlock(
                         slot = ModelSlot.GEMMA_LLM,
-                        title = "Gemma 4 E4B",
+                        title = "Gemma 4 E4B (OCR, Summaries & Chat · Required)",
                         selectedName = settings.gemmaModelName,
                         inspectedInfo = gemmaModelInfo,
                         selectedBackend = settings.gemmaBackend,
@@ -236,7 +277,8 @@ fun SettingsScreen(
 
                     ModelSlotConfigBlock(
                         slot = ModelSlot.EMBEDDING,
-                        title = "EmbeddingGemma 2",
+                        title = "EmbeddingGemma 2 (Text + Vision · Required)",
+                        subtitleHint = "Requires a Text + Vision (or Text + Vision + Audio) bundle. Text-only bundles are not supported.",
                         selectedName = settings.embeddingModelName,
                         inspectedInfo = embeddingModelInfo,
                         selectedBackend = settings.embeddingBackend,
@@ -258,28 +300,6 @@ fun SettingsScreen(
                             }
                         },
                     )
-
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-
-                    // Transcription language quick chips
-                    Text(
-                        text = "Transcription Language",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.primary,
-                    )
-                    val languages = listOf("English", "Spanish", "French", "German", "Japanese", "Chinese")
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        languages.forEach { lang ->
-                            FilterChip(
-                                selected = settings.transcriptionLanguage.equals(lang, ignoreCase = true),
-                                onClick = { onChangeTranscriptionLanguage(lang) },
-                                label = { Text(lang) },
-                            )
-                        }
-                    }
 
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
 
@@ -1120,17 +1140,20 @@ fun SettingsScreen(
         item { Spacer(modifier = Modifier.height(8.dp)) }
     }
 
-    // Dialog to select an already-dropped .litertlm file in app's models/ folder
+    // Dialog to select an already-dropped model file in app's models/ folder
     scanSlotDialog?.let { slot ->
+        val matchingFiles = availableModelFiles.filter {
+            it.name.endsWith(slot.fileExtension, ignoreCase = true)
+        }
         AlertDialog(
             onDismissRequest = { scanSlotDialog = null },
             title = { Text("Select ${slot.label} from Folder") },
             text = {
-                if (availableModelFiles.isEmpty()) {
-                    Text("No .litertlm files found in:\n$modelsDirectoryHint\n\nDownload a model from Hugging Face and either use Pick File or push it here via USB/ADB.")
+                if (matchingFiles.isEmpty()) {
+                    Text("No ${slot.fileExtension} files found in:\n$modelsDirectoryHint\n\nDownload a model from Hugging Face and either use Pick ${slot.fileExtension} or push it here via USB/ADB.")
                 } else {
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        availableModelFiles.forEach { file ->
+                        matchingFiles.forEach { file ->
                             Surface(
                                 shape = RoundedCornerShape(12.dp),
                                 color = MaterialTheme.colorScheme.surfaceContainerHigh,
@@ -1250,6 +1273,7 @@ fun SettingsScreen(
 private fun ModelSlotConfigBlock(
     slot: ModelSlot,
     title: String,
+    subtitleHint: String? = null,
     selectedName: String?,
     inspectedInfo: InspectedModelInfo?,
     selectedBackend: AcceleratorBackend,
@@ -1262,19 +1286,33 @@ private fun ModelSlotConfigBlock(
     onSelectBackend: (AcceleratorBackend) -> Unit,
     onOpenUrl: (String) -> Unit,
 ) {
+    val isMissingRequiredVision = slot == ModelSlot.EMBEDDING &&
+        inspectedInfo != null &&
+        inspectedInfo.error == null &&
+        !inspectedInfo.supportsVision
+    val isModelValid = inspectedInfo != null && inspectedInfo.error == null && !isMissingRequiredVision
+
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text(
             text = title,
             style = MaterialTheme.typography.titleSmall,
             fontWeight = FontWeight.SemiBold,
         )
+        if (!subtitleHint.isNullOrBlank()) {
+            Text(
+                text = subtitleHint,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
 
         Surface(
             shape = RoundedCornerShape(14.dp),
-            color = if (inspectedInfo != null && inspectedInfo.error == null) {
-                MaterialTheme.colorScheme.secondaryContainer
-            } else {
-                MaterialTheme.colorScheme.surfaceContainerHighest
+            color = when {
+                isMissingRequiredVision || inspectedInfo?.error != null ->
+                    MaterialTheme.colorScheme.errorContainer
+                isModelValid -> MaterialTheme.colorScheme.secondaryContainer
+                else -> MaterialTheme.colorScheme.surfaceContainerHighest
             },
             modifier = Modifier.fillMaxWidth(),
         ) {
@@ -1292,6 +1330,8 @@ private fun ModelSlotConfigBlock(
                         append(formatModelSize(inspectedInfo.fileSizeBytes))
                         if (inspectedInfo.error != null) {
                             append(" · Error: ${inspectedInfo.error}")
+                        } else if (isMissingRequiredVision) {
+                            append(" · Text-only bundle not supported — select a Text + Vision model.")
                         } else {
                             append(" · ${inspectedInfo.modalitiesSummary}")
                             inspectedInfo.embeddingDimension?.let { rawDim ->
@@ -1302,24 +1342,22 @@ private fun ModelSlotConfigBlock(
                                 }
                             }
                             if (slot == ModelSlot.EMBEDDING) {
-                                append(
-                                    if (inspectedInfo.supportsVision) {
-                                        " · Direct image + text embeddings"
-                                    } else {
-                                        " · Text embeddings (transcripts & OCR)"
-                                    },
-                                )
+                                append(" · Direct image + text embeddings")
                             }
                         }
                     }
                     Text(
                         text = details,
                         style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = if (isMissingRequiredVision || inspectedInfo.error != null) {
+                            MaterialTheme.colorScheme.onErrorContainer
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
                     )
                 } else {
                     Text(
-                        text = "Download a .litertlm bundle below, then pick it from storage.",
+                        text = "Download a ${slot.fileExtension} model below, then pick it from storage.",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -1338,7 +1376,7 @@ private fun ModelSlotConfigBlock(
                     modifier = Modifier.size(16.dp),
                 )
                 Spacer(modifier = Modifier.width(6.dp))
-                Text("Pick .litertlm")
+                Text("Pick ${slot.fileExtension}")
             }
             OutlinedButton(onClick = onScanFolder, enabled = !controlsLocked) {
                 Text("Scan Folder")

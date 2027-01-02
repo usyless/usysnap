@@ -587,6 +587,32 @@ class TimelineRepository(
         }
     }
 
+    suspend fun saveVoiceTranscript(
+        id: String,
+        transcript: String,
+        asrModelSignature: String,
+        status: ProcessingStatus,
+    ) = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            database.saveVoiceTranscript(
+                id = id,
+                transcript = transcript,
+                asrModelSignature = asrModelSignature,
+                status = status,
+            )
+            val now = System.currentTimeMillis()
+            updateItemInMemoryLocked(id) { existing ->
+                existing.copy(
+                    contentText = transcript,
+                    asrModelSignature = asrModelSignature,
+                    processingStatus = status,
+                    processingError = null,
+                    updatedAtEpochMs = now,
+                )
+            }
+        }
+    }
+
     suspend fun saveLlmExtraction(
         id: String,
         newTitle: String?,

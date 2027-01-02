@@ -44,7 +44,8 @@ import kotlin.math.sqrt
 
 enum class IndexingPhase(val label: String) {
     IDLE("Idle"),
-    EXTRACTING_GEMMA("Transcribing & analyzing with Gemma 4"),
+    TRANSCRIBING_PARAKEET("Transcribing voice notes with Parakeet TDT"),
+    EXTRACTING_GEMMA("Analyzing captures with Gemma 4"),
     EMBEDDING_VECTORS("Embedding timeline with EmbeddingGemma 2"),
     GENERATING_SUGGESTIONS("Refreshing Mind Space suggestions"),
     CANCELLING("Cancelling indexing…"),
@@ -115,10 +116,13 @@ private data class SuggestionItemDto(
 /**
  * Strictly manual, foreground-driven indexing pipeline.
  *
- * Never schedules background jobs or holds wake locks. Runs in three single-model phases:
- * 1. Gemma 4 E4B: transcribe voice notes (<=30s WAV chunks, official ASR prompt) + analyze screenshots.
- * 2. EmbeddingGemma 2 (after unloading Gemma 4): embed all extracted text chunks.
- * 3. Gemma 4 E4B (after unloading EmbeddingGemma 2): generate fresh Mind Space suggestions, then unload all.
+ * Never schedules background jobs or holds wake locks. Requires all three models (Parakeet TDT
+ * 0.6B v3, Gemma 4 E4B, and a Text + Vision EmbeddingGemma 2 bundle) and runs in three serialized
+ * single-model phases:
+ * 1. Parakeet TDT 0.6B v3: transcribe unindexed voice notes (5 s sliding windows on NPU/CPU/GPU).
+ * 2. Gemma 4 E4B (after unloading Parakeet): analyze transcripts, screenshots/photos, and text
+ *    notes + refresh Mind Space suggestions (never initializes Gemma 4's audio encoder).
+ * 3. EmbeddingGemma 2 (after unloading Gemma 4): embed text chunks + screenshot/photo pixels.
  */
 class TimelineIndexer(
     private val context: Context,
@@ -146,12 +150,18 @@ class TimelineIndexer(
 
         val gemmaPath = settings.gemmaModelPath?.takeIf { File(it).exists() }
         val embedPath = settings.embeddingModelPath?.takeIf { File(it).exists() }
+        val parakeetPath = settings.parakeetModelPath?.takeIf { File(it).exists() }
 
-        if (gemmaPath == null && embedPath == null) {
+        val missing = buildList {
+            if (gemmaPath == null) add("Gemma 4 E4B")
+            if (embedPath == null) add("EmbeddingGemma 2 (Text + Vision)")
+            if (parakeetPath == null) add("Parakeet TDT 0.6B v3")
+        }
+        if (missing.isNotEmpty()) {
             _state.value = IndexingState(
                 isRunning = false,
                 phase = IndexingPhase.ERROR,
-                lastError = "Configure Gemma 4 E4B and EmbeddingGemma 2 models in Settings first.",
+                lastError = "Configure all required AI models in Settings first (missing: ${missing.joinToString(", ")}).",
             )
             return
         }
@@ -160,15 +170,16 @@ class TimelineIndexer(
         _state.value = IndexingState(
             isRunning = true,
             isCancelling = false,
-            phase = if (forceSuggestionsRefresh) IndexingPhase.GENERATING_SUGGESTIONS else IndexingPhase.EXTRACTING_GEMMA,
+            phase = if (forceSuggestionsRefresh) IndexingPhase.GENERATING_SUGGESTIONS else IndexingPhase.TRANSCRIBING_PARAKEET,
             currentDetail = "Preparing timeline…",
         )
         synchronized(jobLock) {
             activeJob = scope.launch {
                 runPipeline(
                     settings = settings,
-                    gemmaPath = gemmaPath,
-                    embedPath = embedPath,
+                    gemmaPath = gemmaPath!!,
+                    embedPath = embedPath!!,
+                    parakeetPath = parakeetPath!!,
                     forceSuggestionsRefresh = forceSuggestionsRefresh,
                 )
             }
@@ -216,43 +227,178 @@ class TimelineIndexer(
 
     private suspend fun runPipeline(
         settings: AppSettings,
-        gemmaPath: String?,
-        embedPath: String?,
+        gemmaPath: String,
+        embedPath: String,
+        parakeetPath: String,
         forceSuggestionsRefresh: Boolean,
     ) {
         val newlyExtractedIds = LinkedHashSet<String>()
+        val failedAsrIds = HashSet<String>()
         try {
+            // Enforce Text + Vision EmbeddingGemma 2 (reject legacy text-only bundles)
+            if (!modelManager.modelSupportsVision(embedPath)) {
+                _state.value = IndexingState(
+                    isRunning = false,
+                    isCancelling = false,
+                    phase = IndexingPhase.ERROR,
+                    currentDetail = "Incompatible embedding model",
+                    lastError = "EmbeddingGemma 2 must support Text + Vision (text-only models are not allowed). Replace it in Settings.",
+                )
+                return
+            }
+
             // Re-sync with SQLite, recover any rows interrupted by a prior force-stop/crash,
             // and prune any missing voice notes or system-deleted screenshots before indexing.
             repository.load(recoverInterrupted = true)
-            val allItems = repository.items.value
+            val initialItems = repository.items.value
             val gemmaSig = settings.gemmaModelSignature.orEmpty()
             val embedSig = settings.embeddingModelSignature.orEmpty()
+            val parakeetSig = settings.parakeetModelSignature.orEmpty()
 
-            val itemsNeedingExtraction = if (gemmaPath != null) {
-                allItems.filter { item ->
+            // Phase 1: Parakeet TDT 0.6B v3 (strictly single-model: Gemma 4 & EmbeddingGemma unloaded)
+            val voiceNotesNeedingAsr = initialItems.filter { item ->
+                item.isVoiceNote && (
                     item.contentText.isNullOrBlank() ||
-                        item.llmModelSignature != gemmaSig ||
-                        item.processingStatus == ProcessingStatus.NONE ||
-                        item.processingStatus == ProcessingStatus.PROCESSING ||
-                        item.processingStatus == ProcessingStatus.FAILED
-                }
-            } else {
-                emptyList()
+                        item.asrModelSignature != parakeetSig ||
+                        (item.processingStatus == ProcessingStatus.FAILED && item.asrModelSignature != parakeetSig)
+                    )
             }
 
-            // Phase 1: Gemma 4 E4B (loaded ONCE for extraction + Mind Space insights, then unloaded!)
-            val hasExistingIndexedText = allItems.any { !it.contentText.isNullOrBlank() }
+            if (voiceNotesNeedingAsr.isNotEmpty()) {
+                _state.value = IndexingState(
+                    isRunning = true,
+                    phase = IndexingPhase.TRANSCRIBING_PARAKEET,
+                    completedCount = 0,
+                    totalCount = voiceNotesNeedingAsr.size,
+                    currentDetail = "Loading Parakeet TDT 0.6B v3 (${settings.parakeetBackend.label})…",
+                )
+
+                coroutineScope {
+                    var nextPrefetchedAudio: Deferred<AudioChunker.PreparedFloatAudio?>? =
+                        voiceNotesNeedingAsr.firstOrNull()?.let { first ->
+                            async(Dispatchers.Default) { prepareAudioForParakeet(first) }
+                        }
+                    try {
+                        modelManager.withParakeetAsr(
+                            modelPath = parakeetPath,
+                            preferredBackend = settings.parakeetBackend,
+                            reason = "Transcribing ${voiceNotesNeedingAsr.size} voice note(s)",
+                            unloadAfter = true,
+                        ) { parakeet ->
+                            voiceNotesNeedingAsr.forEachIndexed { idx, item ->
+                                currentCoroutineContext().ensureActive()
+                                val currentAudio = try {
+                                    nextPrefetchedAudio?.await()
+                                } finally {
+                                    nextPrefetchedAudio = voiceNotesNeedingAsr.getOrNull(idx + 1)?.let { upcoming ->
+                                        async(Dispatchers.Default) { prepareAudioForParakeet(upcoming) }
+                                    }
+                                }
+                                _state.value = _state.value.copy(
+                                    completedCount = idx,
+                                    totalCount = voiceNotesNeedingAsr.size,
+                                    currentDetail = "Transcribing \"${item.title}\" (${idx + 1}/${voiceNotesNeedingAsr.size})…",
+                                )
+                                repository.updateProcessingStatus(item.id, ProcessingStatus.PROCESSING)
+                                try {
+                                    val asrStartMs = System.currentTimeMillis()
+                                    val prepared = currentAudio ?: run {
+                                        val file = repository.audioFileFor(item)
+                                            ?: error("Audio file missing for ${item.title}")
+                                        require(file.exists()) { "Audio file not found: ${file.name}" }
+                                        AudioChunker.decodeToMono16kFloatForAsr(file, enhanceSpeech = true)
+                                    }
+                                    require(prepared.hasDecodableAudio) {
+                                        "Audio recording contained no decodable samples."
+                                    }
+                                    prepared.metrics?.let { m ->
+                                        Log.i(
+                                            TAG,
+                                            "Parakeet DSP[${item.id}]: peak=%.4f outRms=%.3f tilt=%.1fdB gain=%.1fdB samples=%d->%d"
+                                                .format(
+                                                    m.inputPeak,
+                                                    m.outputRms,
+                                                    m.spectralTiltDb,
+                                                    m.appliedGainDb,
+                                                    m.trimmedFromSamples,
+                                                    m.trimmedToSamples,
+                                                ),
+                                        )
+                                    }
+                                    val transcript = if (prepared.mono16kSamples.isEmpty()) {
+                                        ""
+                                    } else {
+                                        parakeet.transcribeMono16k(prepared.mono16kSamples) { winIdx, totalWins ->
+                                            if (totalWins > 1) {
+                                                _state.value = _state.value.copy(
+                                                    currentDetail = "Transcribing \"${item.title}\" (window ${winIdx + 1}/$totalWins)…",
+                                                )
+                                            }
+                                        }
+                                    }
+                                    currentCoroutineContext().ensureActive()
+                                    if (cancelRequested) throw CancellationException("Indexing cancelled")
+
+                                    val finalTranscript = transcript.trim().ifEmpty { NO_SPEECH_PLACEHOLDER }
+                                    repository.saveVoiceTranscript(
+                                        id = item.id,
+                                        transcript = finalTranscript,
+                                        asrModelSignature = parakeetSig,
+                                        status = ProcessingStatus.QUEUED,
+                                    )
+                                    Log.i(
+                                        TAG,
+                                        "Parakeet transcribed ${item.id} in ${System.currentTimeMillis() - asrStartMs} ms (${finalTranscript.length} chars)",
+                                    )
+                                } catch (ce: CancellationException) {
+                                    repository.updateProcessingStatus(item.id, ProcessingStatus.NONE)
+                                    throw ce
+                                } catch (e: Throwable) {
+                                    if (cancelRequested) {
+                                        repository.updateProcessingStatus(item.id, ProcessingStatus.NONE)
+                                        throw CancellationException("Indexing cancelled", e)
+                                    }
+                                    Log.e(TAG, "Parakeet transcription failed for ${item.id}", e)
+                                    failedAsrIds.add(item.id)
+                                    repository.updateProcessingStatus(
+                                        item.id,
+                                        ProcessingStatus.FAILED,
+                                        error = "Transcription failed: ${e.message ?: e.javaClass.simpleName}",
+                                    )
+                                }
+                            }
+                        }
+                    } finally {
+                        nextPrefetchedAudio?.cancel()
+                    }
+                }
+            }
+
+            currentCoroutineContext().ensureActive()
+
+            // Phase 2: Gemma 4 E4B (Parakeet is now guaranteed UNLOADED; Gemma 4 NEVER loads audio!)
+            val postAsrItems = repository.items.value
+            val itemsNeedingExtraction = postAsrItems.filter { item ->
+                if (item.id in failedAsrIds) return@filter false
+                if (item.isVoiceNote && item.contentText.isNullOrBlank()) return@filter false
+                item.contentText.isNullOrBlank() ||
+                    item.llmModelSignature != gemmaSig ||
+                    item.processingStatus == ProcessingStatus.NONE ||
+                    item.processingStatus == ProcessingStatus.QUEUED ||
+                    item.processingStatus == ProcessingStatus.PROCESSING ||
+                    item.processingStatus == ProcessingStatus.FAILED
+            }
+
+            val hasExistingIndexedText = postAsrItems.any { !it.contentText.isNullOrBlank() }
             val hasNeverGeneratedSuggestions = repository.suggestions.value.isEmpty() &&
                 repository.hiddenSuggestions.value.isEmpty()
-            val mayRefreshSuggestions = gemmaPath != null &&
-                (itemsNeedingExtraction.isNotEmpty() || forceSuggestionsRefresh ||
-                    (hasExistingIndexedText && hasNeverGeneratedSuggestions))
+            val mayRefreshSuggestions = itemsNeedingExtraction.isNotEmpty() ||
+                forceSuggestionsRefresh ||
+                (hasExistingIndexedText && hasNeverGeneratedSuggestions)
 
-            if (gemmaPath != null && (itemsNeedingExtraction.isNotEmpty() || mayRefreshSuggestions)) {
+            if (itemsNeedingExtraction.isNotEmpty() || mayRefreshSuggestions) {
                 val needsVision = itemsNeedingExtraction.any { it.isVisualMedia }
-                val needsAudio = itemsNeedingExtraction.any { it.isVoiceNote }
-                val maxTokens = if (needsVision || needsAudio) {
+                val maxTokens = if (needsVision) {
                     LiteRtModelManager.MULTIMODAL_MAX_TOKENS
                 } else {
                     LiteRtModelManager.INSIGHTS_MAX_TOKENS
@@ -277,31 +423,34 @@ class TimelineIndexer(
                 }
 
                 coroutineScope {
-                    // Overlap CPU media decoding of the first capture with Gemma 4 GPU initialization!
-                    var nextPrefetched: Deferred<PreparedMedia?>? = itemsNeedingExtraction.firstOrNull()?.let { first ->
-                        async(Dispatchers.Default) { prepareMediaForLlm(first) }
-                    }
+                    // Overlap CPU image decoding of the first visual capture with Gemma 4 GPU initialization
+                    var nextPrefetchedImage: Deferred<ByteArray?>? =
+                        itemsNeedingExtraction.firstOrNull()?.let { first ->
+                            if (first.isVisualMedia) async(Dispatchers.Default) { prepareImageForLlm(first) } else null
+                        }
                     try {
                         modelManager.withGemmaLlm(
                             modelPath = gemmaPath,
                             preferredBackend = settings.gemmaBackend,
                             reason = if (itemsNeedingExtraction.isNotEmpty()) {
-                                "Indexing ${itemsNeedingExtraction.size} capture(s)"
+                                "Analyzing ${itemsNeedingExtraction.size} capture(s)"
                             } else {
                                 "Generating Mind Space suggestions"
                             },
                             requireVision = needsVision,
-                            requireAudio = needsAudio,
                             maxNumTokens = maxTokens,
                             unloadAfter = true,
                         ) { gemma ->
                             itemsNeedingExtraction.forEachIndexed { idx, item ->
                                 currentCoroutineContext().ensureActive()
-                                val currentPrepared = try {
-                                    nextPrefetched?.await()
+                                val currentImageBytes = try {
+                                    nextPrefetchedImage?.await()
                                 } finally {
-                                    nextPrefetched = itemsNeedingExtraction.getOrNull(idx + 1)?.let { upcoming ->
-                                        async(Dispatchers.Default) { prepareMediaForLlm(upcoming) }
+                                    val upcoming = itemsNeedingExtraction.getOrNull(idx + 1)
+                                    nextPrefetchedImage = if (upcoming?.isVisualMedia == true) {
+                                        async(Dispatchers.Default) { prepareImageForLlm(upcoming) }
+                                    } else {
+                                        null
                                     }
                                 }
                                 _state.value = _state.value.copy(
@@ -309,7 +458,7 @@ class TimelineIndexer(
                                     totalCount = itemsNeedingExtraction.size,
                                     currentDetail = when (item.type) {
                                         TimelineItemType.VOICE_NOTE ->
-                                            "Transcribing \"${item.title}\" (${idx + 1}/${itemsNeedingExtraction.size})…"
+                                            "Summarizing voice note \"${item.title}\" (${idx + 1}/${itemsNeedingExtraction.size})…"
                                         TimelineItemType.SCREENSHOT ->
                                             "Reading screenshot \"${item.title}\" (${idx + 1}/${itemsNeedingExtraction.size})…"
                                         TimelineItemType.PHOTO ->
@@ -323,12 +472,10 @@ class TimelineIndexer(
                                 try {
                                     val itemStartMs = System.currentTimeMillis()
                                     when (item.type) {
-                                        TimelineItemType.VOICE_NOTE -> processVoiceNote(
+                                        TimelineItemType.VOICE_NOTE -> processTranscribedVoiceNote(
                                             item = item,
                                             gemma = gemma,
                                             settings = settings,
-                                            hasEmbeddingModel = embedPath != null,
-                                            prefetchedAudio = (currentPrepared as? PreparedMedia.Audio)?.audio,
                                         )
 
                                         TimelineItemType.SCREENSHOT,
@@ -336,25 +483,35 @@ class TimelineIndexer(
                                             item = item,
                                             gemma = gemma,
                                             settings = settings,
-                                            hasEmbeddingModel = embedPath != null,
-                                            prefetchedImageBytes = (currentPrepared as? PreparedMedia.Image)?.jpegBytes,
+                                            hasEmbeddingModel = true,
+                                            prefetchedImageBytes = currentImageBytes,
                                         )
 
                                         TimelineItemType.TEXT_NOTE -> processTextNote(
                                             item = item,
                                             gemma = gemma,
                                             settings = settings,
-                                            hasEmbeddingModel = embedPath != null,
+                                            hasEmbeddingModel = true,
                                         )
                                     }
                                     Log.i(TAG, "Extracted ${item.type.name} ${item.id} in ${System.currentTimeMillis() - itemStartMs} ms")
                                     newlyExtractedIds.add(item.id)
                                 } catch (ce: CancellationException) {
-                                    repository.updateProcessingStatus(item.id, ProcessingStatus.NONE)
+                                    val fallbackStatus = if (item.isVoiceNote && item.asrModelSignature == parakeetSig) {
+                                        ProcessingStatus.QUEUED
+                                    } else {
+                                        ProcessingStatus.NONE
+                                    }
+                                    repository.updateProcessingStatus(item.id, fallbackStatus)
                                     throw ce
                                 } catch (e: Throwable) {
                                     if (cancelRequested) {
-                                        repository.updateProcessingStatus(item.id, ProcessingStatus.NONE)
+                                        val fallbackStatus = if (item.isVoiceNote && item.asrModelSignature == parakeetSig) {
+                                            ProcessingStatus.QUEUED
+                                        } else {
+                                            ProcessingStatus.NONE
+                                        }
+                                        repository.updateProcessingStatus(item.id, fallbackStatus)
                                         throw CancellationException("Indexing cancelled", e)
                                     }
                                     Log.e(TAG, "Failed extracting item ${item.id}", e)
@@ -369,8 +526,6 @@ class TimelineIndexer(
                             currentCoroutineContext().ensureActive()
 
                             // Generate incremental Mind Space insights while Gemma 4 is already warm in GPU RAM.
-                            // On normal indexing runs, ONLY newly extracted items are scanned and merged into
-                            // existing active insights so older still-relevant insights are never wiped.
                             val latestIndexed = repository.items.value.filter { !it.contentText.isNullOrBlank() }
                             val stillNeverGenerated = repository.suggestions.value.isEmpty() &&
                                 repository.hiddenSuggestions.value.isEmpty()
@@ -394,28 +549,23 @@ class TimelineIndexer(
                             }
                         }
                     } finally {
-                        nextPrefetched?.cancel()
+                        nextPrefetchedImage?.cancel()
                     }
                 }
             }
 
             currentCoroutineContext().ensureActive()
 
-            // Phase 2: EmbeddingGemma 2 vector generation (Gemma 4 is now guaranteed UNLOADED)
+            // Phase 3: EmbeddingGemma 2 (Text + Vision) vector generation (Parakeet & Gemma 4 UNLOADED)
             val refreshedItems = repository.items.value
-            val embedSupportsVision = embedPath != null && modelManager.modelSupportsVision(embedPath)
-            val itemsNeedingEmbedding = if (embedPath != null) {
-                selectItemsNeedingEmbedding(
-                    items = refreshedItems,
-                    embedModelSignature = embedSig,
-                    embedSupportsVision = embedSupportsVision,
-                )
-            } else {
-                emptyList()
-            }
+            val itemsNeedingEmbedding = selectItemsNeedingEmbedding(
+                items = refreshedItems,
+                embedModelSignature = embedSig,
+                embedSupportsVision = true,
+            ).filterNot { it.id in failedAsrIds }
 
-            if (embedPath != null && itemsNeedingEmbedding.isNotEmpty()) {
-                val embedNeedsVision = embedSupportsVision && itemsNeedingEmbedding.any { it.isVisualMedia }
+            if (itemsNeedingEmbedding.isNotEmpty()) {
+                val embedNeedsVision = itemsNeedingEmbedding.any { it.isVisualMedia }
                 _state.value = IndexingState(
                     isRunning = true,
                     phase = IndexingPhase.EMBEDDING_VECTORS,
@@ -481,8 +631,7 @@ class TimelineIndexer(
                                 }
                             }
 
-                            // If the user loaded a vision-capable EmbeddingGemma 2 (e.g. 440M or 740M),
-                            // also embed the actual screenshot/photo pixels directly into the shared vector space!
+                            // Embed screenshot/photo pixels directly into the shared Text + Vision space
                             if (item.isVisualMedia && embedder.supportsVision) {
                                 val visionPixels = ((embedder.visionTokensPerImage ?: 140) * 9 * 256)
                                     .coerceIn(161_280, EMBED_VISION_MAX_PIXELS)
@@ -521,15 +670,10 @@ class TimelineIndexer(
                                     embedModelSignature = embedSig,
                                 )
                             } else {
-                                val reason = if (item.isVisualMedia && item.contentText.isNullOrBlank() && !embedder.supportsVision) {
-                                    "Requires Gemma 4 E4B or a vision-capable EmbeddingGemma 2 model."
-                                } else {
-                                    "No embeddable text or image content available."
-                                }
                                 repository.updateProcessingStatus(
                                     item.id,
                                     ProcessingStatus.FAILED,
-                                    error = reason,
+                                    error = "No embeddable text or image content available.",
                                 )
                             }
                         } catch (ce: CancellationException) {
@@ -556,21 +700,10 @@ class TimelineIndexer(
                 throw CancellationException("Indexing cancelled")
             }
 
-            val skippedMediaWithoutText = if (gemmaPath == null && embedPath != null) {
-                repository.items.value.count { item ->
-                    item.contentText.isNullOrBlank() &&
-                        item.processingStatus != ProcessingStatus.COMPLETED &&
-                        !(item.isVisualMedia && embedSupportsVision)
-                }
+            val completionDetail = if (failedAsrIds.isNotEmpty()) {
+                "Indexing finished (${failedAsrIds.size} voice note(s) failed transcription). Models unloaded."
             } else {
-                0
-            }
-            val completionDetail = when {
-                skippedMediaWithoutText > 0 && itemsNeedingEmbedding.isEmpty() ->
-                    "$skippedMediaWithoutText media item(s) need Gemma 4 E4B or a vision embedding model."
-                skippedMediaWithoutText > 0 ->
-                    "Indexing complete ($skippedMediaWithoutText media item(s) need Gemma 4 or a vision embedder)."
-                else -> "Indexing complete. Models unloaded."
+                "Indexing complete. Models unloaded."
             }
 
             _state.value = IndexingState(
@@ -618,98 +751,39 @@ class TimelineIndexer(
         }
     }
 
-    private sealed class PreparedMedia {
-        data class Audio(val audio: AudioChunker.PreparedTranscriptionAudio) : PreparedMedia()
-        data class Image(val jpegBytes: ByteArray) : PreparedMedia()
-    }
-
-    private fun prepareMediaForLlm(item: TimelineItem): PreparedMedia? = runCatching {
-        when (item.type) {
-            TimelineItemType.VOICE_NOTE -> {
-                val file = repository.audioFileFor(item)?.takeIf { it.exists() } ?: return null
-                PreparedMedia.Audio(AudioChunker.decodeAndChunkForTranscription(file, AudioChunker.MAX_CHUNK_SECONDS))
-            }
-            TimelineItemType.SCREENSHOT,
-            TimelineItemType.PHOTO -> {
-                val bytes = loadVisualJpegBytes(
-                    item = item,
-                    maxPixels = LLM_VISION_MAX_PIXELS,
-                    maxEdgePx = LLM_VISION_MAX_EDGE_PX,
-                    jpegQuality = LLM_VISION_JPEG_QUALITY,
-                ) ?: return null
-                PreparedMedia.Image(bytes)
-            }
-            TimelineItemType.TEXT_NOTE -> null
-        }
+    private fun prepareAudioForParakeet(item: TimelineItem): AudioChunker.PreparedFloatAudio? = runCatching {
+        val file = repository.audioFileFor(item)?.takeIf { it.exists() } ?: return null
+        AudioChunker.decodeToMono16kFloatForAsr(file, enhanceSpeech = true)
     }.getOrNull()
 
-    private suspend fun processVoiceNote(
+    private fun prepareImageForLlm(item: TimelineItem): ByteArray? = runCatching {
+        loadVisualJpegBytes(
+            item = item,
+            maxPixels = LLM_VISION_MAX_PIXELS,
+            maxEdgePx = LLM_VISION_MAX_EDGE_PX,
+            jpegQuality = LLM_VISION_JPEG_QUALITY,
+        )
+    }.getOrNull()
+
+    private suspend fun processTranscribedVoiceNote(
         item: TimelineItem,
         gemma: GemmaSessionRunner,
         settings: AppSettings,
-        hasEmbeddingModel: Boolean,
-        prefetchedAudio: AudioChunker.PreparedTranscriptionAudio? = null,
     ) {
-        val prepared = prefetchedAudio ?: run {
-            val file = repository.audioFileFor(item)
-                ?: error("Audio file missing for ${item.title}")
-            require(file.exists()) { "Audio file not found: ${file.name}" }
-            AudioChunker.decodeAndChunkForTranscription(file, AudioChunker.MAX_CHUNK_SECONDS)
-        }
-        require(prepared.hasDecodableAudio) { "Audio recording contained no decodable samples." }
-
-        prepared.metrics?.let { m ->
-            Log.i(
-                TAG,
-                "Audio DSP[${item.id}]: peak=%.4f outRms=%.3f tilt=%.1fdB eq=+%.1f/-%.1fdB denoise=%s gain=%.1fdB trim=%d->%d chunks=%d"
-                    .format(
-                        m.inputPeak,
-                        m.outputRms,
-                        m.spectralTiltDb,
-                        m.presenceBoostDb,
-                        m.mudTrimDb,
-                        m.appliedDenoise,
-                        m.appliedGainDb,
-                        m.trimmedFromSamples,
-                        m.trimmedToSamples,
-                        prepared.wavChunks.size,
-                    ),
-            )
-        }
-
-        val wavChunks = prepared.wavChunks
-        val transcriptParts = ArrayList<String>(wavChunks.size)
-        wavChunks.forEachIndexed { idx, wavBytes ->
-            currentCoroutineContext().ensureActive()
-            if (wavChunks.size > 1) {
-                _state.value = _state.value.copy(
-                    currentDetail = "Transcribing \"${item.title}\" (segment ${idx + 1}/${wavChunks.size})…",
-                )
-            }
-            val seg = gemma.transcribeAudioChunk(wavBytes, settings.transcriptionLanguage)
-            if (seg.isNotBlank()) {
-                transcriptParts.add(seg)
-            }
-        }
-
-        currentCoroutineContext().ensureActive()
-        if (cancelRequested) throw CancellationException("Indexing cancelled")
-
-        val rawTranscript = transcriptParts.joinToString(" ").trim()
-        if (rawTranscript.isEmpty()) {
+        val fullTranscript = item.contentText?.trim().orEmpty()
+        if (fullTranscript.isEmpty() || fullTranscript == NO_SPEECH_PLACEHOLDER) {
             repository.saveLlmExtraction(
                 id = item.id,
                 newTitle = null,
-                contentText = "(No speech detected)",
+                contentText = NO_SPEECH_PLACEHOLDER,
                 summary = null,
                 tags = emptyList(),
                 signals = ExtractedSignals(),
                 llmModelSignature = settings.gemmaModelSignature.orEmpty(),
-                status = if (hasEmbeddingModel) ProcessingStatus.QUEUED else ProcessingStatus.COMPLETED,
+                status = ProcessingStatus.QUEUED,
             )
             return
         }
-        val fullTranscript = rawTranscript
 
         val timestampLabel = FULL_TIME_FORMAT.format(
             Instant.ofEpochMilli(item.createdAtEpochMs).atZone(ZoneId.systemDefault()),
@@ -758,7 +832,7 @@ class TimelineIndexer(
                 ideas = extracted?.ideas?.filter { it.isNotBlank() } ?: emptyList(),
             ),
             llmModelSignature = settings.gemmaModelSignature.orEmpty(),
-            status = if (hasEmbeddingModel) ProcessingStatus.QUEUED else ProcessingStatus.COMPLETED,
+            status = ProcessingStatus.QUEUED,
         )
     }
 
@@ -1148,6 +1222,7 @@ class TimelineIndexer(
 
     companion object {
         private const val TAG = "TimelineIndexer"
+        private const val NO_SPEECH_PLACEHOLDER = "(No speech detected)"
         internal const val SUGGESTION_BATCH_SIZE = 6
         internal const val MAX_MANUAL_REFRESH_ITEMS = 24
         internal const val MAX_METADATA_INPUT_CHARS = 5_200

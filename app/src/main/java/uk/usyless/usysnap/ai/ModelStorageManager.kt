@@ -18,9 +18,14 @@ import java.io.FileOutputStream
 import java.io.RandomAccessFile
 import java.security.MessageDigest
 
-enum class ModelSlot(val prefix: String, val label: String) {
-    GEMMA_LLM("gemma4", "Gemma 4 E4B"),
-    EMBEDDING("embeddinggemma2", "EmbeddingGemma 2"),
+enum class ModelSlot(
+    val prefix: String,
+    val label: String,
+    val fileExtension: String,
+) {
+    GEMMA_LLM("gemma4", "Gemma 4 E4B", ".litertlm"),
+    EMBEDDING("embeddinggemma2", "EmbeddingGemma 2", ".litertlm"),
+    PARAKEET_ASR("parakeet_asr", "Parakeet TDT 0.6B v3", ".tflite"),
 }
 
 data class ModelDownloadOption(
@@ -41,14 +46,19 @@ data class InspectedModelInfo(
     val supportsAudio: Boolean,
     val embeddingDimension: Int?,
     val textBackends: List<BackendType>,
+    val isParakeetAsr: Boolean = false,
+    val detailSummary: String? = null,
     val error: String? = null,
 ) {
     val modalitiesSummary: String
-        get() = buildList {
-            if (supportsText) add("Text")
-            if (supportsVision) add("Vision")
-            if (supportsAudio) add("Audio")
-        }.joinToString(" · ").ifEmpty { "Unknown" }
+        get() = when {
+            isParakeetAsr -> detailSummary ?: "Audio ASR · 25 Languages"
+            else -> buildList {
+                if (supportsText) add("Text")
+                if (supportsVision) add("Vision")
+                if (supportsAudio) add("Audio")
+            }.joinToString(" · ").ifEmpty { "Unknown" }
+        }
 }
 
 /**
@@ -70,14 +80,19 @@ class ModelStorageManager(private val context: Context) {
 
     suspend fun scanAvailableModels(): List<File> = withContext(Dispatchers.IO) {
         modelsDir.listFiles()
-            ?.filter { it.isFile && it.name.endsWith(".litertlm", ignoreCase = true) && it.length() > 0L }
+            ?.filter {
+                it.isFile &&
+                    it.length() > 0L &&
+                    (it.name.endsWith(".litertlm", ignoreCase = true) ||
+                        it.name.endsWith(".tflite", ignoreCase = true))
+            }
             ?.sortedByDescending { it.lastModified() }
             ?: emptyList()
     }
 
     /**
-     * Copies a user-picked `.litertlm` URI into a staging file inside [modelsDir] using pure
-     * Java I/O (zero native LiteRT-LM libraries loaded in the main process).
+     * Copies a user-picked `.litertlm` or `.tflite` URI into a staging file inside [modelsDir]
+     * using pure Java I/O (zero native LiteRT libraries loaded in the main process).
      * Returns `(stagedFile, cleanDisplayName)`.
      */
     suspend fun copyModelUriToStaging(
@@ -88,14 +103,15 @@ class ModelStorageManager(private val context: Context) {
         var tmpFile: File? = null
         try {
             val (rawName, expectedSize) = queryDisplayNameAndSize(uri)
-            val safeBase = sanitizeFileName(rawName ?: "${slot.prefix}_model.litertlm")
-            val finalName = if (safeBase.endsWith(".litertlm", ignoreCase = true)) {
+            val ext = slot.fileExtension
+            val safeBase = sanitizeFileName(rawName ?: "${slot.prefix}_model$ext", fallbackExt = ext)
+            val finalName = if (safeBase.endsWith(ext, ignoreCase = true)) {
                 safeBase
             } else {
-                "$safeBase.litertlm"
+                "$safeBase$ext"
             }
 
-            val staging = File(modelsDir, "${slot.prefix}__importing.tmp")
+            val staging = File(modelsDir, "${slot.prefix}__importing.tmp$ext")
             tmpFile = staging
 
             context.contentResolver.openInputStream(uri)?.use { input ->
@@ -197,28 +213,80 @@ class ModelStorageManager(private val context: Context) {
         val cleanName = file.name
             .removePrefix("${ModelSlot.GEMMA_LLM.prefix}__")
             .removePrefix("${ModelSlot.EMBEDDING.prefix}__")
-        inspectModelFileInternal(file, displayNameOverride = cleanName)
+            .removePrefix("${ModelSlot.PARAKEET_ASR.prefix}__")
+        if (file.name.endsWith(".tflite", ignoreCase = true)) {
+            inspectParakeetTfliteFileInternal(file, displayNameOverride = cleanName)
+        } else {
+            inspectModelFileInternal(file, displayNameOverride = cleanName)
+        }
     }
 
     private fun validateSlot(slot: ModelSlot, info: InspectedModelInfo): String? {
-        if (info.error != null) return "Invalid .litertlm model: ${info.error}"
+        if (info.error != null) {
+            return if (slot == ModelSlot.PARAKEET_ASR) {
+                "Invalid Parakeet TDT .tflite model: ${info.error}"
+            } else {
+                "Invalid .litertlm model: ${info.error}"
+            }
+        }
         return when (slot) {
             ModelSlot.GEMMA_LLM -> {
-                if (info.modelType != ModelType.LLM) {
-                    "Selected file is ${info.modelType.name}, not a Gemma LLM (.litertlm)."
-                } else {
-                    null
+                when {
+                    info.isParakeetAsr -> "Selected file is a .tflite ASR model, not a Gemma 4 LLM (.litertlm)."
+                    info.modelType != ModelType.LLM ->
+                        "Selected file is ${info.modelType.name}, not a Gemma LLM (.litertlm)."
+                    else -> null
                 }
             }
 
             ModelSlot.EMBEDDING -> {
-                if (info.modelType != ModelType.EMBEDDING) {
-                    "Selected file is ${info.modelType.name}, not an EmbeddingGemma (.litertlm) model."
+                when {
+                    info.isParakeetAsr -> "Selected file is a .tflite ASR model, not an EmbeddingGemma 2 (.litertlm) model."
+                    info.modelType != ModelType.EMBEDDING ->
+                        "Selected file is ${info.modelType.name}, not an EmbeddingGemma 2 (.litertlm) model."
+                    !info.supportsText || !info.supportsVision ->
+                        "EmbeddingGemma 2 must support Text + Vision (text-only models are not supported)."
+                    else -> null
+                }
+            }
+
+            ModelSlot.PARAKEET_ASR -> {
+                if (!info.isParakeetAsr) {
+                    "Selected file is not a valid Parakeet TDT 0.6B v3 (.tflite) model."
                 } else {
                     null
                 }
             }
         }
+    }
+
+    private fun inspectParakeetTfliteFileInternal(
+        file: File,
+        displayNameOverride: String,
+    ): InspectedModelInfo {
+        val size = file.length()
+        val sig = computeFastSignature(file)
+        val (ok, detailOrError) = ParakeetAsrEngine.inspectTfliteModel(context, file.absolutePath)
+        val backends = if (prefersNpuBackend(displayNameOverride)) {
+            listOf(BackendType.NPU, BackendType.CPU)
+        } else {
+            listOf(BackendType.CPU, BackendType.GPU)
+        }
+        return InspectedModelInfo(
+            file = file,
+            displayName = displayNameOverride,
+            fileSizeBytes = size,
+            signature = sig,
+            modelType = ModelType.UNKNOWN,
+            supportsText = false,
+            supportsVision = false,
+            supportsAudio = ok,
+            embeddingDimension = null,
+            textBackends = backends,
+            isParakeetAsr = ok,
+            detailSummary = if (ok) detailOrError else null,
+            error = if (ok) null else (detailOrError ?: "Unsupported .tflite model"),
+        )
     }
 
     private fun inspectModelFileInternal(
@@ -285,8 +353,8 @@ class ModelStorageManager(private val context: Context) {
         return name to size
     }
 
-    private fun sanitizeFileName(raw: String): String =
-        raw.replace(Regex("[^a-zA-Z0-9._-]"), "_").take(80).ifEmpty { "model.litertlm" }
+    private fun sanitizeFileName(raw: String, fallbackExt: String = ".litertlm"): String =
+        raw.replace(Regex("[^a-zA-Z0-9._-]"), "_").take(80).ifEmpty { "model$fallbackExt" }
 
     private fun computeFastSignature(file: File): String {
         val len = file.length()
@@ -310,7 +378,7 @@ class ModelStorageManager(private val context: Context) {
         val GEMMA_DOWNLOAD_LINKS: List<ModelDownloadOption> = listOf(
             ModelDownloadOption(
                 title = "Gemma 4 E4B (LiteRT-LM)",
-                subtitle = "Audio + vision + text (~3.65 GB)",
+                subtitle = "Vision + text · summaries, OCR & chat (~3.65 GB)",
                 url = "https://huggingface.co/litert-community/gemma-4-E4B-it-litert-lm/resolve/main/gemma-4-E4B-it.litertlm?download=true",
                 repoUrl = "https://huggingface.co/litert-community/gemma-4-E4B-it-litert-lm",
             ),
@@ -325,21 +393,30 @@ class ModelStorageManager(private val context: Context) {
             ),
             ModelDownloadOption(
                 title = "EmbeddingGemma 2 Text + Vision 440M (GPU / CPU)",
-                subtitle = "Text + vision (~517 MB)",
+                subtitle = "Text + vision (~388 MB)",
                 url = "https://huggingface.co/litert-community/embeddinggemma-2-text-vision-440m-litert-lm/resolve/main/embeddinggemma-2-text-vision-440m.litertlm?download=true",
                 repoUrl = "https://huggingface.co/litert-community/embeddinggemma-2-text-vision-440m-litert-lm",
             ),
             ModelDownloadOption(
-                title = "EmbeddingGemma 2 Text 270M",
-                subtitle = "Text only (~230 MB)",
-                url = "https://huggingface.co/litert-community/embeddinggemma-2-text-270m-litert-lm/resolve/main/embeddinggemma-2-text-270m.litertlm?download=true",
-                repoUrl = "https://huggingface.co/litert-community/embeddinggemma-2-text-270m-litert-lm",
-            ),
-            ModelDownloadOption(
-                title = "EmbeddingGemma 2 Multimodal 740M",
-                subtitle = "Text + vision (~614 MB)",
+                title = "EmbeddingGemma 2 Multimodal 740M (GPU / CPU)",
+                subtitle = "Text + vision + audio (~485 MB)",
                 url = "https://huggingface.co/litert-community/embeddinggemma-2-740m-litert-lm/resolve/main/embeddinggemma-2-740m.litertlm?download=true",
                 repoUrl = "https://huggingface.co/litert-community/embeddinggemma-2-740m-litert-lm",
+            ),
+        )
+
+        val PARAKEET_DOWNLOAD_LINKS: List<ModelDownloadOption> = listOf(
+            ModelDownloadOption(
+                title = "Parakeet TDT 0.6B v3 · MT6993 NPU (Recommended)",
+                subtitle = "Dimensity 9500 NPU · 25 languages (~1.26 GB)",
+                url = "https://huggingface.co/timmyboy26/parakeet-tdt-0.6b-v3-LiteRT-NPU/resolve/main/parakeet_tdt_0.6b_v3_5s_f32_stateful_MediaTek_MT6993.tflite?download=true",
+                repoUrl = "https://huggingface.co/timmyboy26/parakeet-tdt-0.6b-v3-LiteRT-NPU",
+            ),
+            ModelDownloadOption(
+                title = "Parakeet TDT 0.6B v3 (CPU / GPU)",
+                subtitle = "INT8 stateful · 25 languages (~650 MB)",
+                url = "https://huggingface.co/litert-community/parakeet-tdt-0.6b-v3/resolve/main/parakeet_tdt_0.6b_v3_5s_i8_stateful.tflite?download=true",
+                repoUrl = "https://huggingface.co/litert-community/parakeet-tdt-0.6b-v3",
             ),
         )
 

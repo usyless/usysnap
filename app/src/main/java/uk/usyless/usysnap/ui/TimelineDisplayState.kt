@@ -90,7 +90,8 @@ fun buildTimelineDisplayState(
             val activeSettings = settings ?: AppSettings()
             val hasGemma = activeSettings.gemmaModelPath?.let { File(it).exists() } == true
             val hasEmbed = activeSettings.embeddingModelPath?.let { File(it).exists() } == true
-            base.filter { isItemUnindexed(it, activeSettings, hasGemma, hasEmbed) }
+            val hasParakeet = activeSettings.parakeetModelPath?.let { File(it).exists() } == true
+            base.filter { isItemUnindexed(it, activeSettings, hasGemma, hasEmbed, hasParakeet) }
         }
     }
 

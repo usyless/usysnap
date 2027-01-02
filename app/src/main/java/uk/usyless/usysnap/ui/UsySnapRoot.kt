@@ -98,6 +98,7 @@ fun UsySnapRoot(
     val backupTransferState by viewModel.backupTransferState.collectAsStateWithLifecycle()
     val gemmaModelInfo by viewModel.gemmaModelInfo.collectAsStateWithLifecycle()
     val embeddingModelInfo by viewModel.embeddingModelInfo.collectAsStateWithLifecycle()
+    val parakeetModelInfo by viewModel.parakeetModelInfo.collectAsStateWithLifecycle()
     val availableModelFiles by viewModel.availableModelFiles.collectAsStateWithLifecycle()
     val hardwareCapabilities by viewModel.hardwareCapabilities.collectAsStateWithLifecycle()
 
@@ -107,6 +108,8 @@ fun UsySnapRoot(
         settings.gemmaModelSignature,
         settings.embeddingModelPath,
         settings.embeddingModelSignature,
+        settings.parakeetModelPath,
+        settings.parakeetModelSignature,
     ) {
         countUnindexedItems(timelineItems, settings)
     }
@@ -249,6 +252,7 @@ fun UsySnapRoot(
                             setupStatus = setupStatus,
                             gemmaModelInfo = gemmaModelInfo,
                             embeddingModelInfo = embeddingModelInfo,
+                            parakeetModelInfo = parakeetModelInfo,
                             modelImportState = modelImportState,
                             backupTransferState = backupTransferState,
                             aiBusy = indexingState.isRunning || searchState.isSearching,
@@ -260,7 +264,7 @@ fun UsySnapRoot(
                             onScanModels = viewModel::scanModelsDirectory,
                             onSelectGemmaBackend = viewModel::setGemmaBackend,
                             onSelectEmbeddingBackend = viewModel::setEmbeddingBackend,
-                            onChangeTranscriptionLanguage = viewModel::setTranscriptionLanguage,
+                            onSelectParakeetBackend = viewModel::setParakeetBackend,
                             onToggleDeleteOriginalAfterImport = viewModel::setDeleteOriginalModelAfterImport,
                             onPurgeAiIndex = viewModel::purgeAiIndexManually,
                             onToggleIndexingReminder = viewModel::setIndexingReminderEnabled,

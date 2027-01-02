@@ -119,6 +119,7 @@ class UsySnapApp : Application() {
                     settings.indexingReminderIntervalHours,
                     settings.indexingReminderStartHour,
                     settings.indexingReminderEndHour,
+                    if (IndexingReminderScheduler.hasConfiguredModel(settings)) 1 else 0,
                 )
                 Triple(settings, unindexed, key)
             }.distinctUntilChanged { a, b ->

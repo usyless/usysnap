@@ -67,6 +67,7 @@ data class TimelineItem(
     val processingError: String? = null,
     val llmModelSignature: String? = null,
     val embedModelSignature: String? = null,
+    val asrModelSignature: String? = null,
 ) {
     val isVoiceNote: Boolean get() = type == TimelineItemType.VOICE_NOTE
     val isScreenshot: Boolean get() = type == TimelineItemType.SCREENSHOT
@@ -90,12 +91,73 @@ fun isItemUnindexed(
     settings: AppSettings,
     hasGemmaModel: Boolean = !settings.gemmaModelPath.isNullOrBlank() && java.io.File(settings.gemmaModelPath).exists(),
     hasEmbedModel: Boolean = !settings.embeddingModelPath.isNullOrBlank() && java.io.File(settings.embeddingModelPath).exists(),
+    hasParakeetModel: Boolean = !settings.parakeetModelPath.isNullOrBlank() && java.io.File(settings.parakeetModelPath).exists(),
 ): Boolean {
     if (item.processingStatus != ProcessingStatus.COMPLETED) return true
-    if (item.contentText.isNullOrBlank() && (hasGemmaModel || !item.isVisualMedia)) return true
+    if (item.contentText.isNullOrBlank()) return true
+    if (item.isVoiceNote && hasParakeetModel && item.asrModelSignature != settings.parakeetModelSignature) return true
     if (hasGemmaModel && item.llmModelSignature != settings.gemmaModelSignature) return true
     if (hasEmbedModel && item.embedModelSignature != settings.embeddingModelSignature) return true
     return false
+}
+
+data class RequiredModelsStatus(
+    val hasGemma: Boolean,
+    val hasEmbedFile: Boolean,
+    val embedMissingVision: Boolean,
+    val hasParakeet: Boolean,
+) {
+    val hasValidEmbed: Boolean get() = hasEmbedFile && !embedMissingVision
+    val allReady: Boolean get() = hasGemma && hasValidEmbed && hasParakeet
+
+    val missingLabels: List<String>
+        get() = buildList {
+            if (!hasGemma) add("Gemma 4 E4B")
+            if (!hasValidEmbed) {
+                add(
+                    if (embedMissingVision) {
+                        "EmbeddingGemma 2 (Text + Vision required)"
+                    } else {
+                        "EmbeddingGemma 2 (Text + Vision)"
+                    },
+                )
+            }
+            if (!hasParakeet) add("Parakeet TDT 0.6B v3")
+        }
+}
+
+/**
+ * Checks whether all three mandatory AI models (Gemma 4 E4B, Text + Vision EmbeddingGemma 2,
+ * and Parakeet TDT 0.6B v3) are present on disk and compatible.
+ */
+fun checkRequiredModels(
+    settings: AppSettings,
+    embedSupportsVisionOverride: Boolean? = null,
+): RequiredModelsStatus {
+    val hasGemma = !settings.gemmaModelPath.isNullOrBlank() && java.io.File(settings.gemmaModelPath).isFile
+    val hasEmbedFile = !settings.embeddingModelPath.isNullOrBlank() && java.io.File(settings.embeddingModelPath).isFile
+    val hasParakeet = !settings.parakeetModelPath.isNullOrBlank() && java.io.File(settings.parakeetModelPath).isFile
+
+    val embedMissingVision = if (!hasEmbedFile) {
+        false
+    } else if (embedSupportsVisionOverride != null) {
+        !embedSupportsVisionOverride
+    } else {
+        val infoJson = settings.embeddingModelInfoJson
+        if (!infoJson.isNullOrBlank() && infoJson.contains("\"supportsVision\":false")) {
+            true
+        } else {
+            val lower = (settings.embeddingModelName ?: settings.embeddingModelPath).orEmpty().lowercase()
+            lower.contains("text-270m") || lower.contains("text_270m")
+        }
+    }
+
+    return RequiredModelsStatus(
+        hasGemma = hasGemma,
+        hasEmbedFile = hasEmbedFile,
+        embedMissingVision = embedMissingVision,
+        hasParakeet = hasParakeet,
+    )
 }
 
 fun countUnindexedItems(
@@ -103,7 +165,8 @@ fun countUnindexedItems(
     settings: AppSettings,
     hasGemmaModel: Boolean = !settings.gemmaModelPath.isNullOrBlank() && java.io.File(settings.gemmaModelPath).exists(),
     hasEmbedModel: Boolean = !settings.embeddingModelPath.isNullOrBlank() && java.io.File(settings.embeddingModelPath).exists(),
-): Int = items.count { isItemUnindexed(it, settings, hasGemmaModel, hasEmbedModel) }
+    hasParakeetModel: Boolean = !settings.parakeetModelPath.isNullOrBlank() && java.io.File(settings.parakeetModelPath).exists(),
+): Int = items.count { isItemUnindexed(it, settings, hasGemmaModel, hasEmbedModel, hasParakeetModel) }
 
 data class TimelineChunk(
     val id: Long = 0L,

@@ -220,6 +220,11 @@ data class AppSettings(
     val embeddingModelSignature: String? = null,
     val embeddingModelInfoJson: String? = null,
     val embeddingBackend: AcceleratorBackend = AcceleratorBackend.GPU,
+    val parakeetModelPath: String? = null,
+    val parakeetModelName: String? = null,
+    val parakeetModelSignature: String? = null,
+    val parakeetModelInfoJson: String? = null,
+    val parakeetBackend: AcceleratorBackend = AcceleratorBackend.NPU,
     val transcriptionLanguage: String = "English",
     val deleteOriginalModelAfterImport: Boolean = false,
     // Unindexed reminder notification settings (default: every 4h between 12:00 and 00:00)

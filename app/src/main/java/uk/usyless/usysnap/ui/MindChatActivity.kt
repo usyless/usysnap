@@ -525,6 +525,9 @@ private fun MindChatScreenContent(
                                         LoadedModelKind.EMBEDDING_GEMMA ->
                                             "Embed · ${runtimeStatus.activeBackend?.label ?: ""}" +
                                                 if (isIdleWarm) " (Warm)" else ""
+                                        LoadedModelKind.PARAKEET_ASR ->
+                                            "Parakeet · ${runtimeStatus.activeBackend?.label ?: ""}" +
+                                                if (isIdleWarm) " (Warm)" else ""
                                         LoadedModelKind.NONE -> ""
                                     },
                                     style = MaterialTheme.typography.labelSmall,

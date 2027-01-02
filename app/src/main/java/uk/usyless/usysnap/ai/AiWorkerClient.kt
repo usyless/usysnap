@@ -260,7 +260,7 @@ class AiWorkerClient(
         _indexingState.value = IndexingState(
             isRunning = true,
             isCancelling = false,
-            phase = if (forceSuggestionsRefresh) IndexingPhase.GENERATING_SUGGESTIONS else IndexingPhase.EXTRACTING_GEMMA,
+            phase = if (forceSuggestionsRefresh) IndexingPhase.GENERATING_SUGGESTIONS else IndexingPhase.TRANSCRIBING_PARAKEET,
             currentDetail = "Starting isolated AI worker…",
         )
         scope.launch {

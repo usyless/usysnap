@@ -46,6 +46,10 @@ data class AiSettingsPayload(
     val embeddingModelName: String? = null,
     val embeddingModelSignature: String? = null,
     val embeddingBackend: AcceleratorBackend = AcceleratorBackend.GPU,
+    val parakeetModelPath: String? = null,
+    val parakeetModelName: String? = null,
+    val parakeetModelSignature: String? = null,
+    val parakeetBackend: AcceleratorBackend = AcceleratorBackend.NPU,
     val transcriptionLanguage: String = "English",
 ) {
     fun toAppSettings(): AppSettings = AppSettings(
@@ -57,6 +61,10 @@ data class AiSettingsPayload(
         embeddingModelName = embeddingModelName,
         embeddingModelSignature = embeddingModelSignature,
         embeddingBackend = embeddingBackend,
+        parakeetModelPath = parakeetModelPath,
+        parakeetModelName = parakeetModelName,
+        parakeetModelSignature = parakeetModelSignature,
+        parakeetBackend = parakeetBackend,
         transcriptionLanguage = transcriptionLanguage,
     )
 
@@ -70,6 +78,10 @@ data class AiSettingsPayload(
             embeddingModelName = settings.embeddingModelName,
             embeddingModelSignature = settings.embeddingModelSignature,
             embeddingBackend = settings.embeddingBackend,
+            parakeetModelPath = settings.parakeetModelPath,
+            parakeetModelName = settings.parakeetModelName,
+            parakeetModelSignature = settings.parakeetModelSignature,
+            parakeetBackend = settings.parakeetBackend,
             transcriptionLanguage = settings.transcriptionLanguage,
         )
     }
@@ -202,6 +214,8 @@ data class InspectedModelPayload(
     val supportsAudio: Boolean,
     val embeddingDimension: Int? = null,
     val textBackendNames: List<String> = emptyList(),
+    val isParakeetAsr: Boolean = false,
+    val detailSummary: String? = null,
     val error: String? = null,
 ) {
     fun toDomain(): InspectedModelInfo = InspectedModelInfo(
@@ -215,6 +229,8 @@ data class InspectedModelPayload(
         supportsAudio = supportsAudio,
         embeddingDimension = embeddingDimension,
         textBackends = textBackendNames.mapNotNull { runCatching { BackendType.valueOf(it) }.getOrNull() },
+        isParakeetAsr = isParakeetAsr,
+        detailSummary = detailSummary,
         error = error,
     )
 
@@ -230,6 +246,8 @@ data class InspectedModelPayload(
             supportsAudio = info.supportsAudio,
             embeddingDimension = info.embeddingDimension,
             textBackendNames = info.textBackends.map { it.name },
+            isParakeetAsr = info.isParakeetAsr,
+            detailSummary = info.detailSummary,
             error = info.error,
         )
     }

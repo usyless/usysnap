@@ -145,7 +145,7 @@ class AiWorkerService : Service() {
                     val stateToSend = if (indexingStartPending && !indexer.state.value.isRunning) {
                         IndexingState(
                             isRunning = true,
-                            phase = IndexingPhase.EXTRACTING_GEMMA,
+                            phase = IndexingPhase.TRANSCRIBING_PARAKEET,
                             currentDetail = "Preparing timeline for indexing…",
                         )
                     } else {
@@ -232,7 +232,7 @@ class AiWorkerService : Service() {
                     indexingStartPending = true
                     IndexingState(
                         isRunning = true,
-                        phase = IndexingPhase.EXTRACTING_GEMMA,
+                        phase = IndexingPhase.TRANSCRIBING_PARAKEET,
                         currentDetail = "Starting on-device indexing…",
                     )
                 }
@@ -295,7 +295,7 @@ class AiWorkerService : Service() {
                 promoteOrUpdateForeground(
                     IndexingState(
                         isRunning = true,
-                        phase = IndexingPhase.EXTRACTING_GEMMA,
+                        phase = if (req.forceSuggestionsRefresh) IndexingPhase.GENERATING_SUGGESTIONS else IndexingPhase.TRANSCRIBING_PARAKEET,
                         currentDetail = "Preparing timeline for indexing…",
                     ),
                 )

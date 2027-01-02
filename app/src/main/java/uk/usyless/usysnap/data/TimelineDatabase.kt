@@ -49,7 +49,7 @@ class TimelineDatabase private constructor(
                     error("Cannot downgrade TimelineDatabase from v$currentVersion to v$DB_VERSION")
                 }
 
-                currentVersion < DB_VERSION || !isV3SchemaCompleteLocked(conn) -> {
+                currentVersion < DB_VERSION || !isV4SchemaCompleteLocked(conn) -> {
                     // Re-check version & schema columns inside BEGIN IMMEDIATE so concurrent
                     // main-process and :ai startups never race DROP TABLE or ALTER TABLE.
                     inWriteTransactionLocked(conn) {
@@ -70,6 +70,7 @@ class TimelineDatabase private constructor(
                             else -> {
                                 ensureSavedChatsTableLocked(conn)
                                 ensureSuggestionsSchemaLocked(conn)
+                                ensureAsrModelSigColumnLocked(conn)
                             }
                         }
                     }
@@ -90,7 +91,7 @@ class TimelineDatabase private constructor(
             if (stmt.step()) stmt.getLong(0).toInt() else 0
         }
 
-    private fun isV3SchemaCompleteLocked(conn: SQLiteConnection): Boolean {
+    private fun isV4SchemaCompleteLocked(conn: SQLiteConnection): Boolean {
         var hasStandaloneCol = false
         conn.prepare("PRAGMA table_info(saved_chats)").use { stmt ->
             while (stmt.step()) {
@@ -111,7 +112,18 @@ class TimelineDatabase private constructor(
                 }
             }
         }
-        return hasDismissedAtCol
+        if (!hasDismissedAtCol) return false
+
+        var hasAsrModelSigCol = false
+        conn.prepare("PRAGMA table_info(timeline_items)").use { stmt ->
+            while (stmt.step()) {
+                if (stmt.getText(1) == "asr_model_sig") {
+                    hasAsrModelSigCol = true
+                    break
+                }
+            }
+        }
+        return hasAsrModelSigCol
     }
 
     private fun recreateSchemaInTxLocked(conn: SQLiteConnection) {
@@ -147,7 +159,8 @@ class TimelineDatabase private constructor(
                     processing_status TEXT NOT NULL DEFAULT 'NONE',
                     processing_error TEXT,
                     llm_model_sig TEXT,
-                    embed_model_sig TEXT
+                    embed_model_sig TEXT,
+                    asr_model_sig TEXT
                 )
                 """.trimIndent(),
             )
@@ -219,19 +232,32 @@ class TimelineDatabase private constructor(
         ensureSavedChatsTableLocked(conn)
         ensureSuggestionsSchemaLocked(conn)
 
-        val version = fromVersion
-        // Add future non-destructive migrations here as DB_VERSION increases, e.g.:
-        // var version = fromVersion
-        // if (version == 3) {
-        //     conn.execSQL("ALTER TABLE timeline_items ADD COLUMN ...")
-        //     version = 4
-        // }
+        var version = fromVersion
+        if (version == 3) {
+            ensureAsrModelSigColumnLocked(conn)
+            version = 4
+        }
 
         check(version == DB_VERSION) {
             "Missing incremental migration path in TimelineDatabase from v$version to v$DB_VERSION. " +
                 "Add non-destructive ALTER TABLE migrations in migrateSchemaInTxLocked()."
         }
         conn.execSQL("PRAGMA user_version = $DB_VERSION")
+    }
+
+    private fun ensureAsrModelSigColumnLocked(conn: SQLiteConnection) {
+        var hasAsrModelSigCol = false
+        conn.prepare("PRAGMA table_info(timeline_items)").use { stmt ->
+            while (stmt.step()) {
+                if (stmt.getText(1) == "asr_model_sig") {
+                    hasAsrModelSigCol = true
+                    break
+                }
+            }
+        }
+        if (!hasAsrModelSigCol) {
+            conn.execSQL("ALTER TABLE timeline_items ADD COLUMN asr_model_sig TEXT")
+        }
     }
 
     private fun ensureSavedChatsTableLocked(conn: SQLiteConnection) {
@@ -368,6 +394,7 @@ class TimelineDatabase private constructor(
             stmt.bindTextOrNull(21, item.processingError)
             stmt.bindTextOrNull(22, item.llmModelSignature)
             stmt.bindTextOrNull(23, item.embedModelSignature)
+            stmt.bindTextOrNull(24, item.asrModelSignature)
             stmt.step()
         }
     }
@@ -431,6 +458,43 @@ class TimelineDatabase private constructor(
                 stmt.bindText(4, ProcessingStatus.PROCESSING.name)
                 stmt.step()
             }
+        }
+    }
+
+    fun saveVoiceTranscript(
+        id: String,
+        transcript: String,
+        asrModelSignature: String,
+        status: ProcessingStatus,
+    ) = withDb { conn ->
+        inWriteTransactionLocked(conn) {
+            val existing = getItemByIdLocked(conn, id) ?: return@inWriteTransactionLocked
+            val updated = existing.copy(
+                contentText = transcript,
+                asrModelSignature = asrModelSignature,
+                processingStatus = status,
+                processingError = null,
+                updatedAtEpochMs = System.currentTimeMillis(),
+            )
+            conn.prepare(
+                """
+                UPDATE timeline_items
+                SET content_text = ?,
+                    asr_model_sig = ?,
+                    processing_status = ?,
+                    processing_error = NULL,
+                    updated_at_ms = ?
+                WHERE id = ?
+                """.trimIndent(),
+            ).use { stmt ->
+                stmt.bindText(1, updated.contentText.orEmpty())
+                stmt.bindText(2, asrModelSignature)
+                stmt.bindText(3, updated.processingStatus.name)
+                stmt.bindLong(4, updated.updatedAtEpochMs)
+                stmt.bindText(5, id)
+                stmt.step()
+            }
+            syncFtsLocked(conn, updated)
         }
     }
 
@@ -820,6 +884,7 @@ class TimelineDatabase private constructor(
                     processing_error = NULL,
                     llm_model_sig = NULL,
                     embed_model_sig = NULL,
+                    asr_model_sig = NULL,
                     updated_at_ms = ?
                 """.trimIndent(),
             ).use { stmt ->
@@ -1161,6 +1226,7 @@ class TimelineDatabase private constructor(
             processingError = getTextOrNull(20),
             llmModelSignature = getTextOrNull(21),
             embedModelSignature = getTextOrNull(22),
+            asrModelSignature = getTextOrNull(23),
         )
     }
 
@@ -1174,7 +1240,7 @@ class TimelineDatabase private constructor(
     companion object {
         private const val DB_NAME = "usysnap_timeline.db"
         private const val BUNDLED_FTS5_MIN_VERSION = 3
-        private const val DB_VERSION = 3
+        private const val DB_VERSION = 4
         const val SUGGESTION_RETENTION_DAYS = 30
         const val SUGGESTION_RETENTION_MS = SUGGESTION_RETENTION_DAYS * 86_400_000L
         const val MAX_ACTIVE_SUGGESTIONS = 50
@@ -1186,7 +1252,7 @@ class TimelineDatabase private constructor(
                 audio_file_name, duration_ms, file_size_bytes, audio_meta_json,
                 media_uri, local_image_file_name, thumb_file_name, image_width, image_height,
                 content_text, summary, tags_json, signals_json,
-                processing_status, processing_error, llm_model_sig, embed_model_sig
+                processing_status, processing_error, llm_model_sig, embed_model_sig, asr_model_sig
             FROM timeline_items
         """
 
@@ -1196,8 +1262,8 @@ class TimelineDatabase private constructor(
                 audio_file_name, duration_ms, file_size_bytes, audio_meta_json,
                 media_uri, local_image_file_name, thumb_file_name, image_width, image_height,
                 content_text, summary, tags_json, signals_json,
-                processing_status, processing_error, llm_model_sig, embed_model_sig
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                processing_status, processing_error, llm_model_sig, embed_model_sig, asr_model_sig
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 type = excluded.type,
                 title = excluded.title,
@@ -1220,7 +1286,8 @@ class TimelineDatabase private constructor(
                 processing_status = excluded.processing_status,
                 processing_error = excluded.processing_error,
                 llm_model_sig = excluded.llm_model_sig,
-                embed_model_sig = excluded.embed_model_sig
+                embed_model_sig = excluded.embed_model_sig,
+                asr_model_sig = excluded.asr_model_sig
         """
 
         private val SEARCH_STOP_WORDS = setOf(

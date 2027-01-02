@@ -10,6 +10,7 @@ coroutines = "1.11.0"
 serialization = "1.13.0"
 sqlite = "2.7.1"
 litertlm = "0.21.0"
+litert = "2.5.0"
 litertNpuMediatek = "2.5.0"
 junit = "4.13.2"
 
@@ -31,6 +32,7 @@ kotlinx-coroutines-test = { group = "org.jetbrains.kotlinx", name = "kotlinx-cor
 kotlinx-serialization-json = { group = "org.jetbrains.kotlinx", name = "kotlinx-serialization-json", version.ref = "serialization" }
 androidx-sqlite-bundled = { group = "androidx.sqlite", name = "sqlite-bundled", version.ref = "sqlite" }
 litertlm-android = { group = "com.google.ai.edge.litertlm", name = "litertlm-android", version.ref = "litertlm" }
+litert-api = { group = "com.google.ai.edge.litert", name = "litert-api", version.ref = "litert" }
 litert-npu-runtime-mediatek = { group = "com.google.ai.edge.litert", name = "litert-npu-runtime-mediatek", version.ref = "litertNpuMediatek" }
 junit = { group = "junit", name = "junit", version.ref = "junit" }
 

@@ -24,6 +24,7 @@ import uk.usyless.usysnap.data.SuggestionCategory
 import uk.usyless.usysnap.data.TimelineItem
 import uk.usyless.usysnap.data.TimelineItemType
 import uk.usyless.usysnap.data.TimelineSuggestion
+import uk.usyless.usysnap.data.checkRequiredModels
 import uk.usyless.usysnap.data.countUnindexedItems
 import uk.usyless.usysnap.data.isItemUnindexed
 import java.time.Instant
@@ -178,13 +179,49 @@ class FeaturesTest {
     }
 
     @Test
-    fun reminderSchedulerDetectsConfiguredModels() {
+    fun reminderSchedulerRequiresAllThreeMandatoryModels() {
         assertFalse(IndexingReminderScheduler.hasConfiguredModel(AppSettings()))
-        val tmp = File.createTempFile("usysnap-model-check-", ".litertlm")
+        val gemmaTmp = File.createTempFile("usysnap-gemma-", ".litertlm")
+        val embedTmp = File.createTempFile("usysnap-embed-vision-440m-", ".litertlm")
+        val textOnlyEmbedTmp = File.createTempFile("embeddinggemma-2-text-270m-", ".litertlm")
+        val parakeetTmp = File.createTempFile("usysnap-parakeet-", ".tflite")
         try {
-            assertTrue(IndexingReminderScheduler.hasConfiguredModel(AppSettings(gemmaModelPath = tmp.absolutePath)))
+            // Partial model sets are not ready
+            assertFalse(IndexingReminderScheduler.hasConfiguredModel(AppSettings(gemmaModelPath = gemmaTmp.absolutePath)))
+            assertFalse(
+                IndexingReminderScheduler.hasConfiguredModel(
+                    AppSettings(
+                        gemmaModelPath = gemmaTmp.absolutePath,
+                        embeddingModelPath = embedTmp.absolutePath,
+                    ),
+                ),
+            )
+            // Text-only EmbeddingGemma 2 is rejected even when all 3 paths exist
+            val textOnlyStatus = checkRequiredModels(
+                AppSettings(
+                    gemmaModelPath = gemmaTmp.absolutePath,
+                    embeddingModelPath = textOnlyEmbedTmp.absolutePath,
+                    embeddingModelName = "embeddinggemma-2-text-270m.litertlm",
+                    parakeetModelPath = parakeetTmp.absolutePath,
+                ),
+            )
+            assertTrue(textOnlyStatus.embedMissingVision)
+            assertFalse(textOnlyStatus.allReady)
+
+            // All 3 models present with Text + Vision EmbeddingGemma 2 -> ready
+            val fullSettings = AppSettings(
+                gemmaModelPath = gemmaTmp.absolutePath,
+                embeddingModelPath = embedTmp.absolutePath,
+                embeddingModelName = "embeddinggemma-2-text-vision-440m_MT6993_FP16SAFE.litertlm",
+                parakeetModelPath = parakeetTmp.absolutePath,
+            )
+            assertTrue(IndexingReminderScheduler.hasConfiguredModel(fullSettings))
+            assertTrue(checkRequiredModels(fullSettings).allReady)
         } finally {
-            tmp.delete()
+            gemmaTmp.delete()
+            embedTmp.delete()
+            textOnlyEmbedTmp.delete()
+            parakeetTmp.delete()
         }
     }
 
@@ -246,6 +283,7 @@ class FeaturesTest {
         val settings = AppSettings(
             gemmaModelSignature = "gemma-v1",
             embeddingModelSignature = "embed-v1",
+            parakeetModelSignature = "parakeet-v1",
         )
         val unindexedTextNote = TimelineItem(
             id = "note-1",
@@ -274,20 +312,34 @@ class FeaturesTest {
             createdAtEpochMs = refMs,
             contentText = "Hello",
             processingStatus = ProcessingStatus.COMPLETED,
-            llmModelSignature = "gemma-old",
+            llmModelSignature = "gemma-v1",
             embedModelSignature = "embed-v1",
+            asrModelSignature = "parakeet-old",
+        )
+        val indexedVoice = TimelineItem(
+            id = "voice-2",
+            type = TimelineItemType.VOICE_NOTE,
+            title = "Fresh note",
+            createdAtEpochMs = refMs,
+            contentText = "Hello world.",
+            processingStatus = ProcessingStatus.COMPLETED,
+            llmModelSignature = "gemma-v1",
+            embedModelSignature = "embed-v1",
+            asrModelSignature = "parakeet-v1",
         )
 
-        assertTrue(isItemUnindexed(unindexedTextNote, settings, hasGemmaModel = true, hasEmbedModel = true))
-        assertFalse(isItemUnindexed(indexedPhoto, settings, hasGemmaModel = true, hasEmbedModel = true))
-        assertTrue(isItemUnindexed(staleVoice, settings, hasGemmaModel = true, hasEmbedModel = true))
+        assertTrue(isItemUnindexed(unindexedTextNote, settings, hasGemmaModel = true, hasEmbedModel = true, hasParakeetModel = true))
+        assertFalse(isItemUnindexed(indexedPhoto, settings, hasGemmaModel = true, hasEmbedModel = true, hasParakeetModel = true))
+        assertTrue(isItemUnindexed(staleVoice, settings, hasGemmaModel = true, hasEmbedModel = true, hasParakeetModel = true))
+        assertFalse(isItemUnindexed(indexedVoice, settings, hasGemmaModel = true, hasEmbedModel = true, hasParakeetModel = true))
         assertEquals(
             2,
             countUnindexedItems(
-                listOf(unindexedTextNote, indexedPhoto, staleVoice),
+                listOf(unindexedTextNote, indexedPhoto, staleVoice, indexedVoice),
                 settings,
                 hasGemmaModel = true,
                 hasEmbedModel = true,
+                hasParakeetModel = true,
             ),
         )
     }
@@ -461,10 +513,9 @@ class FeaturesTest {
         )
         assertEquals(listOf("shot-1", "photo-1", "note-1", "shot-ocr"), visionSelection.map { it.id })
 
-        // Vision-embedded screenshot without Gemma 4 is considered indexed when only embedder is configured
+        // Completed visual capture without OCR text is still considered unindexed under the 3-model architecture
         val embedOnlySettings = AppSettings(embeddingModelSignature = "embed-vision-440m")
-        assertFalse(isItemUnindexed(completedVisual, embedOnlySettings, hasGemmaModel = false, hasEmbedModel = true))
-        assertTrue(isItemUnindexed(completedVisual, embedOnlySettings, hasGemmaModel = true, hasEmbedModel = true))
+        assertTrue(isItemUnindexed(completedVisual, embedOnlySettings, hasGemmaModel = true, hasEmbedModel = true, hasParakeetModel = true))
     }
 
     @Test

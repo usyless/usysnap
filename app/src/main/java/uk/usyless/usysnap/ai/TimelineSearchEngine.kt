@@ -440,7 +440,6 @@ class TimelineSearchEngine(
                 preferredBackend = settings.gemmaBackend,
                 reason = "Answering Mind Space query",
                 requireVision = false,
-                requireAudio = false,
                 maxNumTokens = LiteRtModelManager.CHAT_MAX_TOKENS,
                 // Keep Gemma 4 + KV cache temporarily warm for follow-up questions!
                 unloadAfter = false,
@@ -587,7 +586,6 @@ class TimelineSearchEngine(
                 preferredBackend = settings.gemmaBackend,
                 reason = "Standalone Gemma 4 chat",
                 requireVision = false,
-                requireAudio = false,
                 maxNumTokens = LiteRtModelManager.CHAT_MAX_TOKENS,
                 // Keep Gemma 4 + KV cache temporarily warm for follow-up turns
                 unloadAfter = false,

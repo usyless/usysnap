@@ -79,6 +79,7 @@ import uk.usyless.usysnap.data.SuggestionCategory
 import uk.usyless.usysnap.data.TimelineItem
 import uk.usyless.usysnap.data.TimelineItemType
 import uk.usyless.usysnap.data.TimelineSuggestion
+import uk.usyless.usysnap.data.checkRequiredModels
 import uk.usyless.usysnap.system.DateTimeHintParser
 import uk.usyless.usysnap.system.ScheduleIntentHelper
 import uk.usyless.usysnap.ui.screens.TIMELINE_FULL_DATE_FORMAT
@@ -123,8 +124,14 @@ class InsightsActivity : ComponentActivity() {
                 val searchState by coordinator.searchState.collectAsStateWithLifecycle()
 
                 val itemsById = remember(timelineItems) { timelineItems.associateBy { it.id } }
-                val hasGemma = remember(settings.gemmaModelPath) {
-                    settings.gemmaModelPath?.let { File(it).exists() } == true
+                val hasGemma = remember(
+                    settings.gemmaModelPath,
+                    settings.embeddingModelPath,
+                    settings.embeddingModelName,
+                    settings.embeddingModelInfoJson,
+                    settings.parakeetModelPath,
+                ) {
+                    checkRequiredModels(settings).allReady
                 }
                 val hasIndexedItems = remember(timelineItems) {
                     timelineItems.any { !it.contentText.isNullOrBlank() }

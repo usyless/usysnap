@@ -59,6 +59,10 @@ private data class BackupSettingsDto(
     val embeddingModelName: String? = null,
     val embeddingModelSignature: String? = null,
     val embeddingBackend: AcceleratorBackend = AcceleratorBackend.GPU,
+    val parakeetModelPath: String? = null,
+    val parakeetModelName: String? = null,
+    val parakeetModelSignature: String? = null,
+    val parakeetBackend: AcceleratorBackend = AcceleratorBackend.NPU,
     val transcriptionLanguage: String = "English",
     val deleteOriginalModelAfterImport: Boolean = false,
     val indexingReminderEnabled: Boolean = true,
@@ -88,6 +92,10 @@ private data class BackupSettingsDto(
         embeddingModelName = embeddingModelName,
         embeddingModelSignature = embeddingModelSignature,
         embeddingBackend = embeddingBackend,
+        parakeetModelPath = parakeetModelPath,
+        parakeetModelName = parakeetModelName,
+        parakeetModelSignature = parakeetModelSignature,
+        parakeetBackend = parakeetBackend,
         transcriptionLanguage = transcriptionLanguage,
         deleteOriginalModelAfterImport = deleteOriginalModelAfterImport,
         indexingReminderEnabled = indexingReminderEnabled,
@@ -119,6 +127,10 @@ private data class BackupSettingsDto(
             embeddingModelName = s.embeddingModelName,
             embeddingModelSignature = s.embeddingModelSignature,
             embeddingBackend = s.embeddingBackend,
+            parakeetModelPath = s.parakeetModelPath,
+            parakeetModelName = s.parakeetModelName,
+            parakeetModelSignature = s.parakeetModelSignature,
+            parakeetBackend = s.parakeetBackend,
             transcriptionLanguage = s.transcriptionLanguage,
             deleteOriginalModelAfterImport = s.deleteOriginalModelAfterImport,
             indexingReminderEnabled = s.indexingReminderEnabled,
@@ -155,6 +167,7 @@ private data class BackupTimelineItemDto(
     val processingError: String? = null,
     val llmModelSignature: String? = null,
     val embedModelSignature: String? = null,
+    val asrModelSignature: String? = null,
 ) {
     fun toDomain(
         resolvedAudioFileName: String?,
@@ -185,6 +198,7 @@ private data class BackupTimelineItemDto(
         processingError = processingError,
         llmModelSignature = llmModelSignature,
         embedModelSignature = embedModelSignature,
+        asrModelSignature = asrModelSignature,
     )
 
     companion object {
@@ -214,6 +228,7 @@ private data class BackupTimelineItemDto(
                 processingError = item.processingError,
                 llmModelSignature = item.llmModelSignature,
                 embedModelSignature = item.embedModelSignature,
+                asrModelSignature = item.asrModelSignature,
             )
     }
 }
